@@ -84,5 +84,11 @@ visual:
   min_fill_ratio: 0.3
 
 deployment:
-  # the person who approves production must not be the person who asked for the dashboard
+  # Four-eyes is the owner's rule, not a setting (ADR 0026): nobody who submitted a version or saved its draft
+  # approves or publishes it, and whoever approved it for PROD does not publish it. The key is kept so the rule
+  # is visible here; `false` is ignored, logged, and audited as policy:override_ignored.
   four_eyes_for_prod: true
+  # What a PROD dashboard may read: relations in these schemas, of datasets that are certified. A version
+  # reading anything else (bi_dev, where generated models are built) is refused at Approve for PROD, with the
+  # relation named. From 2026-10-24 on: a version already in PROD is flagged, not moved.
+  governed_schemas: [bi]

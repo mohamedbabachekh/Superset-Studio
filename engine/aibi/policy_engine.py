@@ -12,15 +12,18 @@ cannot create in. Neither layer trusts the other to be enough.
 from __future__ import annotations
 
 import fnmatch
+import logging
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Iterable, Optional
 
 import sqlglot
 from sqlglot import exp
 
-from .models import RESTRICTED_CLASSIFICATIONS, DatasetDef, MetricDef
+from .models import RESTRICTED_CLASSIFICATIONS, DatasetDef, MetricDef, ProjectVersion
 from .registry import Registry
+
+log = logging.getLogger("aibi.policy")
 
 
 class PolicyError(Exception):
@@ -57,6 +60,19 @@ _WRITE_NODES = tuple(node for node in (getattr(exp, name, None) for name in (
 )) if node is not None)
 
 _APPROVAL_CAPABILITY = {"UAT": "bi.approve_uat", "PROD": "bi.approve_prod"}
+
+# The decisions taken on a version, what each needs, and the gates it may be taken from (ADR 0026). Approve for
+# UAT also resumes from APPROVED_FOR_UAT: a call interrupted between the approval and the move into UAT. Approve
+# for PROD stops at APPROVED_FOR_PROD, and Publish is the next person's.
+DECISIONS = {"approve_uat": "bi.approve_uat", "approve_prod": "bi.approve_prod", "publish": "bi.publish",
+             "reject": "bi.reject"}
+_DECIDED_FROM = {"approve_uat": ("READY_FOR_REVIEW", "APPROVED_FOR_UAT"), "approve_prod": ("UAT",),
+                 "publish": ("APPROVED_FOR_PROD",), "reject": ("READY_FOR_REVIEW", "UAT", "APPROVED_FOR_PROD")}
+_WORDS = {"approve_uat": "approve it for UAT", "approve_prod": "approve it for PROD", "publish": "publish it",
+          "reject": "send it back"}
+# The refusals that are about where the version stands, not about who asks: the act raises them as a lifecycle
+# error (409), the others as a policy error (403). explain() gives the same sentence for both.
+STATE_CODES = ("status", "validation")
 
 
 def _combine(predicates: list[str], operator: str) -> Optional[str]:
@@ -343,14 +359,148 @@ class PolicyEngine:
         return dataset.relation if dataset else model
 
     # ── approvals ───────────────────────────────────────────────────────────────────────────────────────────
-    def require_approver(self, identity: Identity, target: str, created_by: str) -> None:
+    def policy_values(self) -> dict[str, Any]:
+        """The decision rules in force, as an approval record carries them. Four-eyes is not a switch: a
+        `four_eyes_for_prod: false` in policies.yaml is ignored, and said so in `overrides_ignored`, which the
+        lifecycle audits as policy:override_ignored. The rule is the owner's (ADR 0026), not a setting."""
+        deployment = self.registry.policies.get("deployment", {}) or {}
+        ignored = []
+        if deployment.get("four_eyes_for_prod", True) is not True:
+            ignored.append(f"deployment.four_eyes_for_prod: {deployment.get('four_eyes_for_prod')!r} is ignored; "
+                           "four-eyes cannot be switched off")
+            log.warning("policies.yaml sets four_eyes_for_prod to %r; it is ignored, four-eyes always holds",
+                        deployment.get("four_eyes_for_prod"))
+        return {"four_eyes_for_prod": True,
+                "requester_and_contributors_never_decide": True,
+                "publisher_is_not_the_prod_approver": True,
+                "prod_reads_only_governed_data": True,
+                "governed_schemas": list(deployment.get("governed_schemas") or ["bi"]),
+                "overrides_ignored": ignored}
+
+    @staticmethod
+    def _not_maker(identity: Identity, created_by: str, contributors: Iterable[str], version: str,
+                   verb: str) -> Optional[PolicyError]:
+        if identity.user == created_by:
+            return PolicyError(f"{identity.user} submitted version {version}: a second person, who did not make "
+                               f"it, must {verb}", "four_eyes")
+        if identity.user in set(contributors):
+            return PolicyError(f"{identity.user} saved a draft of version {version}: a second person, who did "
+                               f"not make it, must {verb}", "four_eyes")
+        return None
+
+    def _approver_problem(self, identity: Identity, target: str, created_by: str, contributors: Iterable[str],
+                          version: str = "") -> Optional[PolicyError]:
         if identity.type != "human":
-            raise PolicyError("only a person can approve a promotion", "not_human")
-        self.require(identity, _APPROVAL_CAPABILITY[target])
-        four_eyes = self.registry.policies.get("deployment", {}).get("four_eyes_for_prod", True)
-        if target == "PROD" and four_eyes and identity.user == created_by:
-            raise PolicyError("production needs a second person: the requester cannot approve their own "
-                              "dashboard", "four_eyes")
+            return PolicyError("only a person can approve a promotion", "not_human")
+        capability = _APPROVAL_CAPABILITY[target]
+        if capability not in identity.capabilities:
+            return PolicyError(f"{identity.user} may not do this (it needs {capability})", "missing_capability")
+        return self._not_maker(identity, created_by, contributors, version or "this version",
+                               f"approve it for {target}")
+
+    def require_approver(self, identity: Identity, target: str, created_by: str,
+                         contributors: Iterable[str] = (), version: str = "") -> None:
+        """A person, holding the target's approval, who neither submitted the version nor saved its draft —
+        at UAT as at PROD."""
+        problem = self._approver_problem(identity, target, created_by, contributors, version)
+        if problem is not None:
+            raise problem
+
+    def _publisher_problem(self, identity: Identity, created_by: str, contributors: Iterable[str],
+                           prod_approver: Optional[str], version: str = "") -> Optional[PolicyError]:
+        if identity.type != "human":
+            return PolicyError("only a person can publish a version", "not_human")
+        if "bi.publish" not in identity.capabilities:
+            return PolicyError(f"{identity.user} may not do this (it needs bi.publish)", "missing_capability")
+        made = self._not_maker(identity, created_by, contributors, version or "this version", "publish it")
+        if made is not None:
+            return made
+        if prod_approver is not None and identity.user == prod_approver:
+            return PolicyError(f"{identity.user} approved version {version or 'this version'} for PROD: another "
+                               "person must publish it", "publisher_is_approver")
+        return None
+
+    def require_publisher(self, identity: Identity, created_by: str, contributors: Iterable[str] = (),
+                          prod_approver: Optional[str] = None, version: str = "") -> None:
+        """A person holding bi.publish, who did not make the version and did not approve it for PROD."""
+        problem = self._publisher_problem(identity, created_by, contributors, prod_approver, version)
+        if problem is not None:
+            raise problem
+
+    @staticmethod
+    def prod_approver(record: ProjectVersion) -> Optional[str]:
+        """Who approved the version for PROD, the last time it was."""
+        return next((a.by for a in reversed(record.approvals) if a.target == "PROD" and a.decision == "approved"),
+                    None)
+
+    def ungoverned(self, record: ProjectVersion) -> list[str]:
+        """What the version reads that PROD may not: a relation outside the governed schemas, or a dataset
+        that is not certified. Each is named as a reviewer would look it up."""
+        governed = self.policy_values()["governed_schemas"]
+        found = []
+        for dataset_id in record.dataset_versions:
+            dataset = self.registry.datasets.get(dataset_id)
+            if dataset is None:
+                found.append(f"{dataset_id} (no longer a registered dataset)")
+                continue
+            why = []
+            if not dataset.certified:
+                why.append("not certified")
+            if dataset.environment != "prod" or (dataset.db_schema and dataset.db_schema not in governed):
+                why.append("outside the governed schema " + ", ".join(governed))
+            if why:
+                found.append(f"{dataset.relation} (dataset {dataset.id}: {', '.join(why)})")
+        return found
+
+    def judge(self, identity: Identity, action: str, record: Optional[ProjectVersion],
+              latest: Optional[str] = None) -> Optional[PolicyError]:
+        """Why `identity` may not take this decision on this version, or None when the engine would take it.
+        The lifecycle raises exactly this before it acts, so a refusal and its explanation cannot differ.
+        What it cannot know without the BI engine (drift, the access set there, the package on disk) the act
+        checks afterwards, on its own. `latest`: the project's latest version, when the caller knows it."""
+        if action not in DECISIONS:
+            return PolicyError(f"{action} is not a decision taken on a version", "unknown_action")
+        if record is None:
+            return PolicyError("there is no version to decide on", "status")
+        version = record.version
+        if latest is not None and latest != version:
+            return PolicyError(f"version {version} was superseded by {latest}: only the latest version is decided "
+                               "on", "status")
+        if identity.type != "human":
+            return PolicyError("only a person can approve a promotion" if action.startswith("approve")
+                               else f"only a person can {_WORDS[action]}", "not_human")
+        capability = DECISIONS[action]
+        if capability not in identity.capabilities:
+            return PolicyError(f"{identity.user} may not do this (it needs {capability})", "missing_capability")
+        if record.status not in _DECIDED_FROM[action]:
+            return PolicyError(f"{record.project_id} {version} is {record.status}; to {_WORDS[action]} it needs "
+                               f"{' or '.join(_DECIDED_FROM[action])}", "status")
+        if action == "reject":
+            return None
+        if not record.validation.get("passed"):
+            return PolicyError("unvalidated assets are not deployed: this version's validation did not pass",
+                               "validation")
+        if action == "publish":
+            problem = self._publisher_problem(identity, record.created_by, record.contributors,
+                                              self.prod_approver(record), version)
+        else:
+            problem = self._approver_problem(identity, "UAT" if action == "approve_uat" else "PROD",
+                                             record.created_by, record.contributors, version)
+        if problem is not None:
+            return problem
+        if action in ("approve_prod", "publish"):
+            outside = self.ungoverned(record)
+            if outside:
+                return PolicyError("PROD reads only governed, certified data, and this version reads "
+                                   + "; ".join(outside), "ungoverned")
+        return None
+
+    def explain(self, identity: Identity, action: str, record: Optional[ProjectVersion],
+                latest: Optional[str] = None) -> Optional[str]:
+        """None when the engine would accept the decision, else the sentence it would refuse it with. The Studio
+        shows a control only on None, and prints this sentence otherwise."""
+        refusal = self.judge(identity, action, record, latest)
+        return None if refusal is None else str(refusal)
 
     # ── theme ───────────────────────────────────────────────────────────────────────────────────────────────
     def restricted(self, dataset: DatasetDef) -> list[str]:

@@ -12,9 +12,10 @@ here yet is listed at the end, and nothing below claims otherwise.
 **Superset is the interface** (chapter 3). The engine has no page of its own: what it produces is a Superset
 dashboard, and what it knows — the gate each project stands at, the checks of every validation, the audit
 trail, data quality, what a change would touch, releases, dbt's documentation — is shown in Superset too,
-through a SharpSight menu in Superset's own top bar, tags and badges in Superset's own lists, and five ordinary
-Superset dashboards. A dashboard is asked for and
-approved on the command line.
+through a SharpSight menu in Superset's own top bar, tags and badges in Superset's own lists, five ordinary
+Superset dashboards, and SharpSight's own pages under that same top bar: the Projects page, the Studio and the
+Data models page. A dashboard is drafted, submitted, approved and published in the Studio
+([ADR 0026](adr/0026-three-steps-two-modes.md)); the command line does the same, verb for verb.
 
 ---
 
@@ -45,10 +46,23 @@ dashboard at `http://127.0.0.1:3002/superset/dashboard/cem-qoe-overview/`.
 Then, as two other people:
 
 ```bash
-bash ai-bi.sh approve cem-qoe UAT                                  # lead.reviewer
-bash ai-bi.sh approve cem-qoe PROD "checked in UAT with the CEM team"   # release.manager
-bash ai-bi.sh audit cem-qoe                                        # everything that was done, and by whom
+bash ai-bi.sh approve cem-qoe UAT                                       # lead.reviewer: Live in UAT
+bash ai-bi.sh approve cem-qoe PROD "checked in UAT with the CEM team"   # lead.reviewer: approved, not yet published
+bash ai-bi.sh publish cem-qoe PROD                                      # release.manager: Live in PROD
+bash ai-bi.sh audit cem-qoe                                             # everything that was done, and by whom
 ```
+
+Each decision prints the version and the sha256 of its package **before** it is sent, and sends both: the
+engine refuses (409) a version that is no longer the latest, or a package that changed since. `publish` is a
+run: the call answers with a run id, and the command follows it to its end. A version that should not go on
+is sent back with a comment — `bash ai-bi.sh reject cem-qoe "the ranking reads last week"` — and is a Draft
+again. `bash ai-bi.sh deploy <project> <version> --to <target>` still works: it is `publish` to that target.
+
+**On the command line, separation of duties rests on trust.** The script names each person itself, with the
+command line's token (`AIBI_API_TOKEN`), and that token may name anyone. The engine still applies every rule
+to the name it is given — the requester cannot approve PROD, the PROD approver cannot publish — and the audit
+records that the decision came from the command line; what it cannot know is who typed it. In the Studio the
+person is the one signed in to Superset, and nothing else (chapter 3).
 
 Two more, for housekeeping:
 
@@ -60,8 +74,19 @@ bash ai-bi.sh people                     # every Superset account given the Shar
 bash ai-bi.sh compatibility              # the compatibility matrix, beside the versions actually running
 bash ai-bi.sh validate cem-qoe            # what was edited in Superset since: taken, refused, set back
 bash ai-bi.sh commit cem-qoe "weekly"    # take it: a new version, validated, awaiting review
-bash ai-bi.sh where                      # where to look in Superset: the menu's six entries, and who sees which
+bash ai-bi.sh where                      # where to look in Superset: the menu's entries, and who sees which
 # the same two, for a developer signed in to Superset: SQL ▸ SQL Lab, the SharpSight panel on the right
+bash ai-bi.sh restore cem-qoe 1.0.0      # the dashboard put back as a version specified it (release.manager)
+bash ai-bi.sh help                       # every verb, one line each
+```
+
+And for whoever changes the registry or the dbt project (chapter 7):
+
+```bash
+bash ai-bi.sh check                      # the registry loaded and cross-checked, dbt's project parsed: seconds, engine untouched
+bash ai-bi.sh reload                     # the running engine reads the registry again — or keeps its own, and says why
+bash ai-bi.sh dbt-build                  # the governed dbt build, then the build-status file it writes
+bash ai-bi.sh metric new cem.dropped_calls --on cem.qoe_site_daily   # a metric's file, every field but its expression
 ```
 
 | | |
@@ -122,9 +147,38 @@ DRAFT → AI_GENERATED → VALIDATING → READY_FOR_REVIEW → APPROVED_FOR_UAT 
 | `VALIDATING` | steps 12–19 | the engine |
 | `VALIDATION_FAILED` | anything in steps 12–19 stops the run, or the generated dbt model does not compile, build or pass its tests | the engine |
 | `READY_FOR_REVIEW` | every check passed; the version is committed and its package cut | the engine |
-| `APPROVED_FOR_UAT` → `UAT` | a reviewer approves; then the package is checked against the checksum recorded when it was cut | a person, then the system |
-| `UAT_FAILED` | that check fails, or the version is rejected in UAT | the system, or a person |
-| `APPROVED_FOR_PROD` → `PROD` | a second person approves; then the dashboard is published and every role is asked what it gets | a person, then the system |
+| `APPROVED_FOR_UAT` → `UAT` | a reviewer approves for UAT; then, in the same call, the package is checked against the checksum recorded when it was cut | a person, then the system |
+| `UAT_FAILED` | that check fails, or the version is sent back from UAT | the system, or a person |
+| `APPROVED_FOR_PROD` | a reviewer approves for PROD — confirmed, with a comment — and nothing is published yet | a person |
+| `PROD` | a release manager, a different person, publishes: the dashboard is published and every role is asked what it gets | a person, then the system |
+
+### What people see: three steps
+
+Nobody is asked to read those gates. The Studio, the Projects page and the command line show **three steps**,
+mapped once in the engine (`STEP`, in `aibi/models.py`) and carried in every payload as `step` and
+`step_detail`; the gate stays underneath, and Engineer mode shows it on hover.
+
+| Step | The gates under it | What the detail line says |
+|---|---|---|
+| **Draft** | no version yet, `DRAFT`, `AI_GENERATED`, `VALIDATING`, `VALIDATION_FAILED`, `UAT_FAILED` | « Checking… », « Checks found 2 problems », « Sent back by lead.reviewer: … » |
+| **In review** | `READY_FOR_REVIEW`, the latest version only | « Waiting for a reviewer » |
+| **Live · UAT** | `APPROVED_FOR_UAT`, `UAT`, `APPROVED_FOR_PROD` | for `APPROVED_FOR_PROD`: « approved for PROD by …, waiting to be published » |
+| **Live · PROD** | `PROD` | |
+
+An older `READY_FOR_REVIEW` version is shown « Superseded by <v> »: a rule of display, not a gate.
+
+| What a person does | Who | Command line |
+|---|---|---|
+| Save (the checks run on every save: there is no separate Validate) | a developer | — |
+| Submit for review: a version, committed, tagged, packaged, In review | a developer (`bi.generate`) | `commit <project>` |
+| Approve for UAT: Live in UAT, in the same call | a reviewer (`bi.approve_uat`) | `approve <project> UAT` |
+| Approve for PROD: confirmed, with a comment and the person's password | a reviewer (`bi.approve_prod`) | `approve <project> PROD "…"` |
+| Publish to PROD, or to another Superset | a release manager (`bi.publish`) | `publish <project> PROD\|<target>` |
+| Send back, with a comment: Draft again | a reviewer or a release manager (`bi.reject`) | `reject <project> "…"` |
+
+Nobody who made a version — its requester, or anyone who saved its draft — approves or publishes it, and
+the person who approved it for PROD does not publish it. So reaching PROD takes three people, and this kit has
+one account for each: `dev.user`, `lead.reviewer`, `release.manager`.
 
 A version is written only by a run that reached `READY_FOR_REVIEW` — there is still no half-valid *version* for
 a reviewer to find. A run stopped earlier leaves its record on the **project**: `last_attempt` in
@@ -155,12 +209,29 @@ shown there, by Superset's own means.
 | **SharpSight ▸ Impact Analysis** | what a change would touch: dashboards and charts per dataset and per metric; every use of each — dataset, model, metric, dimension, chart, dashboard, gate — to search; dbt's lineage upstream | the same |
 | **SharpSight ▸ Releases** | every approval and rejection, by whom, with its comment; the package and commit of each version and the gate it stands at; the way through the release gates | the same |
 | **SharpSight ▸ Audit trail** | every action, by whom, how it ended; refusals and errors counted; actions per day; whether the chain was intact when it was published | the same |
-| **SharpSight ▸ Data models (dbt)** | dbt's own documentation site — models, columns, tests, the lineage graph — behind Superset's sign-in | one route added to Superset, serving the file `dbt docs generate` writes |
+| **SharpSight ▸ Projets** | every project, its step, and first what waits on the person reading | a page of SharpSight's under Superset's top bar |
+| **SharpSight ▸ Modèles de données (dbt)** | `/sharpsight/data-models/`: the last dbt build and its tests, the metrics catalogue (searched by metric, synonym or table name), lineage from a dashboard down to its source, how to change a model or a metric — and dbt's own site, in a frame below Superset's top bar | a page of SharpSight's; dbt's site is still served at `/sharpsight/dbt-docs/` for that frame, and nothing links there directly |
 
 `bash ai-bi.sh where` prints the addresses.
 
-**Asking and approving are on the command line** — `ai-bi.sh request "…"`, `ai-bi.sh approve <project> UAT|PROD`
-(chapter 1). That is a choice, made on 2026-10-04: no screen of ours, not even one under Superset's address.
+**Deciding happens in the Studio** since 2026-10-24 ([ADR 0026](adr/0026-three-steps-two-modes.md)): a
+reviewer sees Approve for UAT or Approve for PROD with what changed, a release manager sees Publish to PROD
+or to <target>, each button only when the engine would accept it, and the reason in words when it would not.
+The command line keeps every verb (chapter 1).
+
+### Two modes in the Studio
+
+One switch, « Analyst | Engineer », in the Studio's header; **Analyst** is the default. It is kept by the
+engine for each person (`GET`/`PUT /me/preferences`), so it follows them to another browser. A mode decides
+what is shown, never what is allowed.
+
+| | |
+|---|---|
+| **Analyst** | the step and its detail line, Preview, the save state (« Saved · checks passed », « Saved · 2 problems »), Submit for review, and a ⋯ menu with Discard draft. The canvas at the template's widths; tiles by their titles; « + Add a chart here » in a free slot; « Remove chart », with Undo, where the slot may be empty. One inspector: title, description, top N, and « Where this number comes from » — metric, dataset, dbt model, source, with the real test result. The copilot |
+| **Engineer** | adds the inspector's data fields (metric, breakdown, chart type, dataset), the Filters, Interactions and Parameters tabs, row order and « Reset layout to the template », the Data screen (datasets, columns, lineage, tests, metrics) and the Versions screen (every version with its step and approvals, what changed, the report, Export (.ssbi), Publish to <target>, Restore) |
+
+A reviewer with a decision to take gets the Review panel in place of the copilot, in either mode; a release
+manager gets the Publish panel. `?review=1` opens the Studio with that panel showing.
 
 ### Editing in Superset, then validate and commit
 
@@ -290,8 +361,10 @@ extension's source:
 - Superset holds a token **of its own** (`AIBI_SUPERSET_GATEWAY_TOKEN`), not the one the command line uses.
   With it the engine answers four calls — the projects, a validation, a commit, a run — and refuses every
   other (403), whoever is named: approving, rejecting, restoring, the audit trail, a new request. So a fault in
-  the extension, another extension, or Superset itself cannot approve with the only secret Superset has, and
-  the rule that PROD needs a second person cannot be gone round from there. Approvals stay on the command line.
+  the extension, another extension, or Superset itself cannot approve with that secret. The Studio's decisions
+  travel with a **third** token, `AIBI_SUPERSET_DECISION_TOKEN`, which reaches the decision routes and nothing
+  else, for an account the engine has pinned, with a password asked again at Approve for PROD and at every
+  Publish ([ADR 0026](adr/0026-three-steps-two-modes.md)).
 - A commit needs Superset's CSRF token. Flask-AppBuilder exempts an API from that protection unless told
   otherwise, and Superset's `@api` for extensions does not tell it: as first written, a POST carrying a
   developer's session cookie and no token started a commit. `csrf_exempt = False`; `check-adapter` sends the
@@ -334,11 +407,11 @@ is no second renderer, no second chart editor, no second SQL Lab here.
 | | |
 |---|---|
 | the canvas, two modes | **Compose** — the draft's rows, each tile a photograph of that chart — cut out of one picture of the real dashboard (`aibi/picture.py`), because Superset's own screenshot endpoints cannot work in this image. *Preview* opens it in a tab. **Live** — Superset's own standalone dashboard framed inside the workspace, with a box over each chart read from that page's own DOM: real charts, real data, no second renderer. A draft is not in it until it is committed, and the mode says so |
-| what may be moved | the rows, in order; a chart's place on its row; a chart's width, taking from its neighbour, never below the template's minimum; a row's height. A chart may not leave its section — it has an owner and filters of its own — and with every template today being one row per section, that means it stays on its row |
+| what may be moved | what `aibi/layout.py`'s `allowed_moves()` serves, which is what the commit's visual QA accepts: the rows, in order, and « Reset layout to the template », in Engineer mode. A width, a height and « take off the dashboard » are not offered today, because visual QA refuses them. A chart may not leave its section — it has an owner and filters of its own |
 | the inspector | what a specification carries for that chart (a title, what it is for, a top N, a time grain, an order, a number format) and its governance: the metric, its definition, its owner, whether it is certified; the dataset, its owner, its domain, its grain; the slot's purpose and what it accepts |
 | the draft | the third state (§50.2): what a person is editing, kept with the project, saved a moment after each change, carrying a token so that two people with the page open cannot overwrite each other silently (§50.3) |
-| validate | the engine's own Level 1 report on the draft, in the drawer — the layout, the slots, the visualizations, the metrics, the datasets, this person's clearance for each. It touches nothing in Superset |
-| commit | the draft becomes a version **through the pipeline every other commit goes through**: the ten quality gates, Superset, visual QA, git, a package. Nothing here approves, and nothing here promotes |
+| the checks | the engine's own Level 1 report on the draft, run by every save and returned with it — the layout, the slots, the visualizations, the metrics, the datasets, this person's clearance for each. It touches nothing in Superset, and there is no separate Validate |
+| commit | « Submit for review »: the draft becomes a version **through the pipeline every other commit goes through**: the ten quality gates, Superset, visual QA, git, a package. Approving and publishing are the Review and Publish panels', for other people (chapter 2) |
 | the library | the chart kinds the registry approves, grouped by what they are for, each saying which of this template's slots accept it and whether it is installed in this BI engine. One drags onto a row, or is clicked |
 | the dashboard's own inspector | with nothing selected: its title, description and owner; its **filters** — the columns the template allows, on datasets it already uses, with how many it allows; its **security** — who may open the dashboard this becomes and the row-level rules that follow; and its layout |
 | adding a chart | a gallery: a free slot of the template, a governed metric, a type the slot accepts. What comes back is a **proposal**, not a change — the registry chooses the dataset and refuses what cannot be drawn that way |
@@ -370,7 +443,7 @@ Its section 38 lists fourteen things for one `sharpsight-bi.supx`. On Superset 6
 | 7 | Commit command | **done** — panel, command, command line |
 | 8 | dbt status panel | as a dashboard: *Data Quality* (models, every test); dbt's own documentation under the menu |
 | 9 | Impact Analysis view | **done**, as a Superset dashboard |
-| 10 | Release / deployment panel | as a dashboard: *Releases*. Approving is on the command line, on purpose |
+| 10 | Release / deployment panel | **in the Studio**: the Review panel and the Publish panel (ADR 0026); *Releases* as a dashboard |
 | 11 | One custom telecom visualization | **not built**: compiled into Superset's frontend — a rebuild of it |
 | 12 | SharpSight theme | **done** — SharpSight's colours lead; a client's are a brand |
 | 13 | One backend extension API | **done** — `/extensions/sharpsight/bi/` |
@@ -629,10 +702,13 @@ of every gate before it. `state` (DEV, UAT, PROD) is derived from the gate.
 |---|---|---|
 | `READY_FOR_REVIEW` (DEV) | the AI and the developer | a version exists only if validation passed. Its `.ssbi` package is cut here, once — a reviewer can download what they are about to approve |
 | → `APPROVED_FOR_UAT` → `UAT` | a reviewer (`bi.approve_uat`), a person | validation passed **and** the dashboard in Superset is still the one that was validated: its content is fingerprinted, its roles and row-level rules are compared with SharpSight's, and anything changed by hand afterwards is refused. Then the package on disk is checked against the checksum recorded when it was cut; a file that changed sends the version to `UAT_FAILED` |
-| → `APPROVED_FOR_PROD` → `PROD` | a release manager (`bi.approve_prod`), a **second** person | explicit confirmation and a comment; the package's checksum is verified again. The dashboard is published, certified and locked against editing — then every role's probe account is asked what it gets on screen, in a file it exports and by a direct address, and the publication is withdrawn (back to `UAT`) if Superset's answer is not SharpSight's |
+| → `APPROVED_FOR_PROD` | a reviewer (`bi.approve_prod`), not the requester nor anyone who saved the draft | explicit confirmation, a comment, and in the Studio the person's password. Refused when a chart reads a relation outside the governed schema or a dataset that is not certified, with the relation named. Nothing is published yet |
+| → `PROD` | a release manager (`bi.publish`), not the PROD approver | the package's checksum is verified again. The dashboard is published, certified and locked against editing — then every role's probe account is asked what it gets on screen, in a file it exports and by a direct address, and the publication is withdrawn (back to `UAT`) if Superset's answer is not SharpSight's. A run, under the engine's one lock: a second attempt meanwhile is refused (409) |
 
-The approval and the deployment are two records: `APPROVED_FOR_…` is the person's decision, written before
+The approval and the publication are separate records: `APPROVED_FOR_…` is a person's decision, written before
 anything is done on the strength of it; `UAT` and `PROD` are the system's, written when its own checks passed.
+Every attempt to approve, send back or publish is recorded, accepted or refused, with the channel it came from
+(Superset or the command line), the version and its sha256.
 
 A deployment to another Superset (`bash ai-bi.sh deploy`) carries the audience and the row-level rules
 itself, since an export holds neither: the `sharpsight_<role>` roles are ensured there and granted the
@@ -687,8 +763,9 @@ and `GET /audit/verify` says where. Secrets are scrubbed; rows of data never ent
 | the Superset account `sharpsight-ai` | the AI service | Admin **in this DEV Superset** — it creates the BI connection, the roles and the row-level rules |
 | the Superset accounts `sharpsight-probe-*` | nobody: a random password is set for the seconds a probe lasts, then the account is switched off | Superset's base role, and at most one `sharpsight_<role>` |
 | a person's Superset account (`ai-bi.sh person`) | that person: the password is shown once to whoever created it, and is neither stored nor logged | Superset's base role and the roles `rbac.yaml` gives them; for those who generate, Superset's `sql_lab` role too — SQL Lab's page, where the SharpSight panel is, and no database |
-| `AIBI_API_TOKEN` | whoever calls the API: the command line (in the platform, the portal) | present a user's identity, for anything that user may do |
-| `AIBI_SUPERSET_GATEWAY_TOKEN` | Superset, for its extension's backend | present the identity of the person signed in to Superset — for the projects, a validation, a commit and a run. Refused by the engine for everything else |
+| `AIBI_API_TOKEN` | whoever calls the API: the command line (in the platform, the portal) | present **any** user's identity, for anything that user may do. So on the command line separation of duties rests on trust in whoever holds it; the audit marks what it did as from the command line |
+| `AIBI_SUPERSET_GATEWAY_TOKEN` | Superset, for its extension's backend and the Studio | present the identity of the person signed in to Superset — for what the Studio and the panel do short of deciding. Refused by the engine on the decision routes and on everything else it was not given |
+| `AIBI_SUPERSET_DECISION_TOKEN` | Superset (`SHARPSIGHT_DECISION_TOKEN`), for the Studio's decisions | present the person signed in to Superset on the decision routes only — approve, send back, publish — for an account the engine pins (active, holding the SharpSight role, with the user id `people.py` recorded). Refused everywhere else. Written into `.env` by `ai-bi.sh` like the others |
 
 No credential reaches a model: a model's whole interface is the tool layer. The service that would talk to one
 holds nothing that can change a governed table.
@@ -705,7 +782,11 @@ holds nothing that can change a governed table.
 | `GET /runs/<id>` | the run, step by step, and the quality gate it left its project at |
 | `GET /projects` · `/projects/<id>` · `/projects/<id>/versions/<v>` | projects (`status`, and `last_attempt` — also for a project whose only run failed) and versions (`status`, `history`) |
 | `GET …/versions/<v>/spec` · `/validation` · `/screenshot?viewport=desktop` · `/package` | what a version is |
-| `POST /projects/<id>/approve` `{target, comment, confirm}` · `/reject` · `/restore` · `/discard` | review, and taking a draft away |
+| `POST /projects/<id>/versions/<v>/decisions/approve` `{target, sha256, comment, confirm, step_up}` | approve that version for UAT or PROD; 409 when it is not the latest or its package's sha256 differs |
+| `POST /projects/<id>/versions/<v>/decisions/reject` `{sha256, comment}` | send it back |
+| `POST /projects/<id>/versions/<v>/publish` `{target, sha256, step_up}` | publish to PROD or to a target: 202 and a run id, followed with `GET /runs/<id>` |
+| `POST /projects/<id>/restore` · `/discard` · `…/versions/<v>/deploy` | a version put back; a draft taken away; a target, as before `publish` (`bi.publish`) |
+| `POST /registry/reload` | the registry read again, swapped in only when it holds together; 422 with the error otherwise, the old one kept (the command line only, `access.manage`) |
 | `GET /projects/<id>/changes` · `POST /projects/<id>/commit` `{comment}` | what Superset holds against the specification, chart by chart; taking what was edited there into a new version (`bi.generate`) |
 | `GET /datasets` · `/datasets/<id>` · `/datasets/<id>/lineage` · `/metrics` · `/dimensions/<word>` · `/templates` | the registries |
 | `GET /compatibility` | the matrix, beside what is running |
@@ -716,22 +797,53 @@ holds nothing that can change a governed table.
 
 ---
 
-## 7 · Add a dataset, a metric, a template
+## 7 · Add a model, a dataset, a metric, a template
 
-All three are a YAML file in `governance/registry/` and a restart of the service.
+A dbt model is a file in `governance/dbt/`; the rest is a YAML file in `governance/registry/`. Each is checked
+in seconds, before the engine is asked to read it, and the running engine is given it without a restart:
 
-- **A dataset** — its dbt model must exist in `governance/dbt/`; give every column a `classification`, name the grain, and
-  set `role` on what can be a time axis (`time`), a breakdown (`dimension`), a number (`measure`) or a map key
-  (`geo_region`, with `geo: {standard, country}`). A `label` is what people read in a table header or a filter.
-- **A metric** — an expression over a dataset's columns, the datasets and columns it is valid on (`lineage`),
-  what it may be broken down by (`dimensions`, enforced), whether its parts add up to its whole (`additive`:
-  a pie is refused for a score or a rate), who may be shown it (`classification`, required), and the words
-  people use for it (`synonyms`): that last line is how a request finds it.
-- **A template** — rows of slots on a twelve-column grid, what each slot is for and accepts, names from
-  `design/tokens.yaml` (a name that is not a token fails the load), and `sections`: every row in exactly one,
-  in the layout's order.
-- **A domain** — an entry in `domains.yaml` naming the datasets and metrics filed under it; an asset is in one
-  domain at most. **A chart template** — an entry in `chart_templates.yaml` naming an approved visualization.
+```bash
+bash ai-bi.sh check          # the registry loaded and cross-checked, dbt's project parsed — in a one-shot container
+bash ai-bi.sh reload         # the running engine builds a new registry, cross-checks it, swaps it in only if it passes
+bash ai-bi.sh dbt-build      # a changed model: the governed build into `bi`, then its build-status file
+```
+
+`check` prints the `RegistryError` and the file it is about, and takes no more than dbt's parse (about twenty
+seconds here); the engine goes on serving meanwhile. `check <folder>` checks a copy instead of
+`governance/registry/`. `reload` refused says the same error and leaves the registry in force as it was. A
+change to `lexicon.yaml` is read only when the engine starts.
+
+- **A dbt model** — SQL under `governance/dbt/models/` (`staging/`, `intermediate/`, `marts/`; a mart is a
+  table, the rest views), its tests and its columns in the folder's `.yml`, built by `dbt-build` into `bi` with
+  the role `bi_builder`, never by the engine. A build that fails publishes nothing: the engine keeps the last
+  good manifest, and the failure is on the Data models page and in `/health`. Then a dataset is registered on it.
+- **A dataset** — `governance/registry/datasets/<domain>.<name>.yaml`. Its dbt model must exist in
+  `governance/dbt/`; give every column a `classification`, name the grain, and set `role` on what can be a time
+  axis (`time`), a breakdown (`dimension`), a number (`measure`) or a map key (`geo_region`, with
+  `geo: {standard, country}`). A `label` is what people read in a table header or a filter.
+- **A metric** — `governance/registry/metrics/<domain>.<name>.yaml`, scaffolded by
+
+  ```bash
+  bash ai-bi.sh metric new cem.dropped_calls --on cem.qoe_site_daily
+  ```
+
+  which writes every field the registry requires from its dataset — the dimensions, the owner, the dbt model,
+  a classification as sensitive as the dataset's measures, `certified: false` — and leaves the `expression`
+  empty. The registry refuses the file until the expression is written, so a metric without a formula cannot
+  load. Then: the expression over the dataset's columns, the columns it reads (`lineage.columns`), what it may
+  be broken down by (`dimensions`, enforced), whether its parts add up to its whole (`additive`: a pie is
+  refused for a score or a rate), who may be shown it (`classification`, required), and the words people use
+  for it (`synonyms`): that last line is how a request finds it. `check`, then `reload`.
+- **A template** — `governance/registry/templates/<name>.yaml`: rows of slots on a twelve-column grid, what
+  each slot is for and accepts, names from `governance/registry/design/tokens.yaml` (a name that is not a token
+  fails the load), and `sections`: every row in exactly one, in the layout's order.
+- **A chart type** — an entry in `governance/registry/visualizations.yaml`, approved for the AI to select, and
+  what it is in the BI engine.
+- **A domain** is not a file: it is the `domain` a dataset declares and the first part of a metric's id (`cem`
+  in `cem.qoe_score`).
+
+A metric or a dataset changed this way reaches a dashboard only through a new version — Submit for review,
+then the approvals of chapter 2 — like any other change.
 
 ---
 
@@ -769,7 +881,7 @@ platform that was not touched:
 | | State |
 |---|---|
 | **A language model** | **Optional, and off by default.** `AIBI_LLM_PROVIDER=none` (the default) runs the deterministic planner — it calls nobody, needs no key and no extra dependency, so the kit still ships and runs offline unchanged. Since 2026-10-21 a deployment that wants one may set `claude` (Anthropic) or `openai` instead (`aibi/llm.py`): the model only READS a request into the same `Requirement` structure, is handed only the registries' public vocabulary, and anything it names that the registry does not have is dropped and reported in `unresolved`, never trusted — so everything downstream is unchanged and the deterministic run still exercises every guard the model meets. The SDK (`anthropic`/`openai`) is installed only for the chosen provider; the key lives in `AIBI_LLM_API_KEY`, never in the image. Which model to use, and whether to use one at all, stays the deployment's decision — the kit chooses none for anyone |
-| **The extension, what it does not do** | it approves nothing, on purpose. It has no « ask for a dashboard » box: no language model was chosen, and a request is made on the command line. Its panel is in SQL Lab because Superset 6.1.0 takes a panel nowhere else. Its words are English under a French interface. The bundle is checked against a recorded checksum — not signed. The panel is built with Node on a developer's machine and its build is committed: the kit cannot rebuild it (`build.py --check-frontend` says, where there is Node, whether the build in the repository is what the sources give). No MCP tool, no chat, no semantic-layer extension, no custom visualization (chapter 3's list) |
+| **The extension, what it does not do** | it approves nothing, on purpose: deciding is the Studio's, on routes and a token of its own (ADR 0026). It has no « ask for a dashboard » box: a request is made from the Projects page's « New dashboard », or on the command line. Its panel is in SQL Lab because Superset 6.1.0 takes a panel nowhere else. Its words are English under a French interface. The bundle is checked against a recorded checksum — not signed. The panel is built with Node on a developer's machine and its build is committed: the kit cannot rebuild it (`build.py --check-frontend` says, where there is Node, whether the build in the repository is what the sources give). No MCP tool, no chat, no semantic-layer extension, no custom visualization (chapter 3's list) |
 | **Exact versions under one tag** | the kit's image is still `sharpsight-superset-devkit:1.0.0` though its theme changed on 2026-10-04; the engine's went from 0.1.0 to 0.2.0 only at the end of that day's work. A version's package now says what it was built with (`built_with` in its manifest: this service's version, Superset's) |
 | **A context bar, an outline, a governance drawer on dashboards and in Explore** | they are in the Studio, which is a page of its own (chapter 3). ON a dashboard and IN Explore there is still no extension point, and a fork was not chosen: what stands there is Superset's own — tags, badges, the SharpSight menu, five dashboards |
 | **What a commit does not take from Superset** | only what a specification carries, of the charts it has a place for: kind, metric, dimension, dataset, top N, order, time grain, bins, title — and, since the Studio, the layout, which a specification now carries and a commit keeps. The rest of what Explore offers — number formats, colours, a legend, a chart's own filters, ECharts options — is named per chart and set back. On the dashboard itself, a chart added by hand, a row moved in Superset's dashboard editor, a filter changed there are named, and undone: the layout is the template's and is applied again at every build. So Superset's dashboard editor is open, and what is done in it does not last. And a dashboard built from nothing in Superset is not adopted as a project: a project starts with a request |

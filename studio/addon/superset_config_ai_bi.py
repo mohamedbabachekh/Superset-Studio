@@ -4,6 +4,11 @@ docker-compose.ai-bi.yaml points SUPERSET_CONFIG_PATH here. The kit's kit/supers
 copied: it is imported, whole, and extended in two places — one hook (the SharpSight menu, sharpsight_bi.py)
 and Superset's own extension system (the bundle sharpsight-bi-<version>.supx, studio/extension/). Without the
 engine's overlay this file is not mounted and Superset starts exactly as the kit ships it.
+
+The hook writes Superset's permissions for SharpSight from rbac.yaml at the first request (sharpsight_bi.grant):
+the SharpSight menu and the extension's read and write to the sharpsight_* roles, can_decide to the roles that
+decide, and none of it to Alpha or Gamma (ADR 0026). Decisions also need the decision token, which only the
+extension reads (SHARPSIGHT_DECISION_TOKEN); without it Superset says so, and the command line still decides.
 """
 import hashlib
 import logging
@@ -20,6 +25,11 @@ import sharpsight_bi
 def FLASK_APP_MUTATOR(app):  # noqa: N802,F811  (Superset calls this hook with the built application)
     _kit_mutator(app)
     sharpsight_bi.install(app)
+    if not os.environ.get("SHARPSIGHT_DECISION_TOKEN"):
+        # said once at start, in the log an operator reads: the Studio's Approve and Publish will answer 503
+        logging.getLogger("sharpsight").warning(
+            "sharpsight: SHARPSIGHT_DECISION_TOKEN is not set — decisions are not taken from Superset; run "
+            "ai-bi.sh once to write it, or decide from the command line")
 
 
 def _recorded_bundles(folder: str, expected: str):

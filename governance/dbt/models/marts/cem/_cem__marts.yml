@@ -9,47 +9,60 @@ models:
       certified: true
     data_tests:
       - unique_combination:
+          description: One row per day, region and technology — a second row would count its users twice.
           arguments:
             combination_of_columns: [date, region, rat]
     columns:
       - name: date
         description: The day the KPIs were measured.
-        data_tests: [not_null]
+        data_tests:
+          - not_null:
+              description: Every row has a day; a row without one falls out of every trend.
       - name: region
         description: Administrative region, as named by the bundled map.
         data_tests:
-          - not_null
+          - not_null:
+              description: Every row has a region; a row without one falls out of every ranking.
           - relationships:
+              description: Every region is one the map knows (dim_region); another would be a hole in the map.
               arguments:
                 to: ref('dim_region')
                 field: region
       - name: rat
         description: Radio access technology.
         data_tests:
-          - not_null
+          - not_null:
+              description: Every row names its radio technology.
           - accepted_values:
+              description: The technology is 2G, 3G, 4G or 5G — the QoE formula has a reference for no other.
               arguments:
                 values: ["2G", "3G", "4G", "5G"]
       - name: qoe_score
         description: Quality of experience on a 1 to 5 scale, weighted by active users.
         data_tests:
-          - not_null
+          - not_null:
+              description: Every row has a QoE score.
           - accepted_range:
+              description: The QoE score stays on its 1 to 5 scale.
               arguments:
                 min_value: 1
                 max_value: 5
       - name: active_users
         description: Subscribers with at least one session that day.
         data_tests:
-          - not_null
+          - not_null:
+              description: Every row counts its active users; the QoE score is weighted by them.
           - accepted_range:
+              description: A count of users is never negative.
               arguments:
                 min_value: 0
       - name: degraded_users
         description: Active users whose experience fell under the acceptable threshold.
         data_tests:
-          - not_null
+          - not_null:
+              description: Every row counts its degraded users.
           - accepted_range:
+              description: A count of users is never negative.
               arguments:
                 min_value: 0
       - name: loaded_at

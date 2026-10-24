@@ -5,8 +5,11 @@
   UAT   a reviewer approves. Refused unless the version's validation passed AND the dashboard in the BI
         engine is still the one that was validated — same content, whatever ids the engine gave it
         (canonical_assets). The .ssbi package is built here.
-  PROD  an explicit approval by a second person. What ships is the package UAT built — its checksum is
+  PROD  an explicit approval by a reviewer who did not make the version, then a publication by a release
+        manager who did not approve it (ADR 0026). What ships is the package UAT built — its checksum is
         verified again — not whatever the BI engine holds that day.
+
+People are shown three steps over these gates — Draft, In review, Live (models.step) — and the gates stay.
 
 WHAT THIS KIT DOES NOT HAVE: three BI engines and three warehouses. There is one Superset and one PostgreSQL,
 so a promotion here is the gate, the package, the record and a visible mark on the dashboard — not a copy onto
@@ -25,16 +28,17 @@ import json
 import shutil
 import subprocess
 import tarfile
+import uuid
 import zipfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 import yaml
 
 from . import __version__
 from .models import (HELD, Approval, DashboardSpec, ModelPlan, ProjectVersion, StatusChange, ValidationReport,
-                     utcnow)
-from .policy_engine import Identity, PolicyError
+                     contributors_of, utcnow)
+from .policy_engine import STATE_CODES, Identity, PolicyError
 from .store import version_key
 from .tools import ToolContext, Toolbox
 
@@ -47,6 +51,11 @@ _GOVERNANCE_KEYS = ("certified_by", "certification_details", "published", "is_ma
 
 class LifecycleError(Exception):
     pass
+
+
+class VersionConflict(LifecycleError):
+    """A decision named a version that is not the latest, or a package that is not the one the version holds:
+    what the person was shown is no longer what would be decided on (409)."""
 
 
 def _meaningful(value: Any) -> Any:
@@ -302,7 +311,10 @@ class Lifecycle:
             metric_versions={m.id: m.version for m in metrics},
             template_version=f"{template.id}@{template.version}",
             dashboard=body["engine"]["dashboard"], validation=report.summary(),
-            built_with={"sharpsight_ai_bi": __version__, "superset": self.superset.version()})
+            built_with={"sharpsight_ai_bi": __version__, "superset": self.superset.version()},
+            # who made it, besides whoever submits it: everyone who saved the draft, and anyone the commit
+            # recorded as an editor in Superset. None of them decides on it (policy_engine.judge).
+            contributors=contributors_of(body.get("draft"), *(body.get("superset_editors") or [])))
         _dump(folder / "manifest.yaml", self._manifest(record))
         return record
 
@@ -471,20 +483,81 @@ class Lifecycle:
                     f"({(record.superset_asset_version or '')[:19]}…): it was changed after validation")
         return None
 
+    # ── decisions ───────────────────────────────────────────────────────────────────────────────────────────
+    # Approve for UAT, Approve for PROD, Publish and Send back (ADR 0026). Each names the version it is about and
+    # the sha256 of its package — what the person was shown — and is refused when either is no longer what the
+    # project holds. Who may take it is the policy engine's judge(), the same function the Studio asks through
+    # explain(), so a refusal and the sentence shown beside a missing button cannot differ. Every attempt is
+    # audited, taken or refused. `version`/`sha256` left out: the command line's older call, about the latest
+    # version, whatever its package.
+    def _bound(self, project_id: str, version: Optional[str], sha256: Optional[str]) -> ProjectVersion:
+        latest = self.store.latest_version(project_id)
+        if latest is None:
+            raise LifecycleError(f"BI project {project_id} has no version to decide on")
+        if version is None or version == latest.version:
+            record = latest
+        else:
+            record = self.store.get_version(project_id, version)
+            if record is None:
+                raise VersionConflict(f"{project_id} has no version {version}; the latest version is "
+                                      f"{latest.version}")
+            raise VersionConflict(f"this version changed since you opened it: {project_id} {version} is not the "
+                                  f"latest version, {latest.version} is")
+        if sha256 is not None and sha256 != (record.package or {}).get("sha256"):
+            held = (record.package or {}).get("sha256")
+            raise VersionConflict(
+                f"this version changed since you opened it: the package of {project_id} {record.version} "
+                + (f"is sha256 {held[:16]}…, the page showed {sha256[:16]}…" if held else
+                   "is missing, so it cannot be reviewed: no package")
+                + f"; the latest version is {latest.version}")
+        return record
+
+    def _judged(self, identity: Identity, action: str, record: ProjectVersion) -> None:
+        refusal = self.tools.policy.judge(identity, action, record)
+        if refusal is None:
+            return
+        if refusal.code in STATE_CODES:
+            raise LifecycleError(str(refusal))
+        raise refusal
+
+    def _policy_in_force(self, identity: Identity, request_id: str, project_id: str) -> dict[str, Any]:
+        """The rules a decision is taken under, carried on its record. A setting that tried to switch one off is
+        audited here, each time it is ignored, so nobody reads the file and believes it."""
+        values = self.tools.policy.policy_values()
+        if values["overrides_ignored"]:
+            self.audit.record(action="policy:override_ignored", user=identity.user, request_id=request_id,
+                              actor="system", project_id=project_id, outcome="ignored",
+                              detail={"ignored": values["overrides_ignored"]})
+        return values
+
+    def _decision(self, action: str, identity: Identity, request_id: str, project_id: str,
+                  record: Union[ProjectVersion, str, None], sha256: Optional[str], outcome: str, reason: str = "",
+                  channel: Optional[str] = None, step_up: Optional[str] = None, **extra: Any) -> None:
+        """One audit record per attempt: who, by which way, on which version and package, what came of it.
+        `record`: the version decided on, or — refused before it was found — the version the call named."""
+        version = record if isinstance(record, str) or record is None else record.version
+        record = record if isinstance(record, ProjectVersion) else None
+        self.audit.record(action=action, user=identity.user, request_id=request_id, actor="human",
+                          project_id=project_id, outcome=outcome, channel=channel, version=version,
+                          sha256=sha256 or ((record.package or {}).get("sha256") if record is not None else None),
+                          git_commit=record.git_commit if record is not None else None,
+                          deployment={"version": version, **extra.pop("deployment", {})},
+                          detail={"reason": reason, "step_up": step_up, **extra})
+
     def promote(self, identity: Identity, project_id: str, target: str, comment: str, confirm: bool,
-                request_id: str) -> ProjectVersion:
-        record = self.store.latest_version(project_id)
-        if record is None:
-            raise LifecycleError(f"BI project {project_id} has no version to promote")
+                request_id: str, *, version: Optional[str] = None, sha256: Optional[str] = None,
+                channel: Optional[str] = None, step_up: Optional[str] = None) -> ProjectVersion:
+        """Approve for UAT — and the version goes on into UAT by `system` in the same call (ADR 0017: one
+        Superset, so UAT is a gate in place) — or Approve for PROD, which stops at APPROVED_FOR_PROD: nothing is
+        certified or published until another person publishes it (publish)."""
+        if target not in ("UAT", "PROD"):
+            raise LifecycleError(f"{target} is not a gate a version is approved for")
+        action = f"approval:{target}"
+        record: Optional[ProjectVersion] = None
         try:
-            self.tools.policy.require_approver(identity, target, record.created_by)
-            # the gate before it — or the approval itself, when a promotion was interrupted after it
-            needed = {"UAT": ("READY_FOR_REVIEW", "APPROVED_FOR_UAT"), "PROD": ("UAT", "APPROVED_FOR_PROD")}[target]
-            if record.status not in needed:
-                raise LifecycleError(f"{project_id} {record.version} is {record.status}; a promotion to {target} "
-                                     f"needs {needed[0]}")
-            if not record.validation.get("passed"):
-                raise LifecycleError("unvalidated assets are not deployed: this version's validation did not pass")
+            record = self._bound(project_id, version, sha256)
+            self._judged(identity, f"approve_{target.lower()}", record)
+            policy = self._policy_in_force(identity, request_id, project_id)
             changed = self.drift(record)
             if changed:
                 raise LifecycleError(f"unvalidated assets are not deployed: {changed}. Regenerate, or restore "
@@ -500,90 +573,150 @@ class Lifecycle:
                 if not confirm or not comment.strip():
                     raise LifecycleError("production needs an explicit approval: confirm=true and a comment "
                                          "saying what was checked in UAT")
-                broken = self.package_problem(record)
+                broken = self.package_problem(record) if record.package else "its package is missing"
                 if broken:
                     raise LifecycleError(f"what was tested in UAT is not what would ship: {broken}")
             elif not record.package:
                 self.package_for(record)        # a version stored before packages were cut at generation
         except (LifecycleError, PolicyError) as exc:
-            self.audit.record(action=f"promotion:{target}", user=identity.user, request_id=request_id,
-                              actor="human", project_id=project_id, outcome="refused",
-                              deployment={"target": target, "version": record.version},
-                              detail={"reason": str(exc)})
+            self._decision(action, identity, request_id, project_id, record or version, sha256, "refused", str(exc),
+                           channel, step_up, deployment={"target": target})
             raise
 
-        # The approval is a fact of its own, recorded before anything is deployed on the strength of it.
-        dashboard_id = record.dashboard["id"]
-        record.approvals.append(Approval(target=target, decision="approved", by=identity.user, comment=comment))
+        # The approval is a fact of its own, recorded before anything is done on the strength of it.
+        package = record.package or {}
+        record.approvals.append(Approval(target=target, decision="approved", by=identity.user, comment=comment,
+                                         sha256=package.get("sha256", ""), policy=policy))
         record.move(f"APPROVED_FOR_{target}", by=identity.user, note=comment)
         self.store.save_version(record)
-        self.audit.record(action=f"approval:{target}", user=identity.user, request_id=request_id, actor="human",
-                          project_id=project_id, git_commit=record.git_commit,
-                          deployment={"target": target, "version": record.version, "comment": comment})
-        marks: dict[str, Any] = {}
-        if target == "UAT":
-            # What enters UAT is the package built when the version became reviewable — the same file, checked.
-            # Nothing is marked on the dashboard yet: it is under test, and it stays an unpublished draft.
-            broken = self.package_problem(record)
-            if broken:
-                record.move("UAT_FAILED", by="system", note=broken)
-                self.store.save_version(record)
-                self.audit.record(action=f"promotion:{target}", user=identity.user, request_id=request_id,
-                                  actor="system", project_id=project_id, outcome="error",
-                                  deployment={"target": target, "version": record.version}, detail={"reason": broken})
-                raise LifecycleError(f"approved, and it failed on its way into UAT: {broken}")
-            record.move("UAT", by="system", note=f"package {record.package['sha256'][:16]}… verified")
-        else:
-            marks = {"published": True, "is_managed_externally": True,
-                     "certified_by": f"{identity.user} (SharpSight)",
-                     "certification_details": f"SharpSight BI project {project_id} v{record.version} — PROD. "
-                                              f"Package sha256 {record.package['sha256'][:16]}…"}
-            project = self.store.get_project(project_id)
-            charts = list(self.tools.live_charts(project["engine"]).values())
-            # its charts carry the same badge in Superset's own chart list: they were approved with it
-            for chart in charts:
-                self.superset.update_chart(chart["id"], {"is_managed_externally": True,
-                                                         "certified_by": marks["certified_by"],
-                                                         "certification_details": marks["certification_details"]})
-            self.superset.update_dashboard(dashboard_id, marks)
-            # Published, the dashboard's grants take effect — so THIS is the moment to ask the BI engine who it
-            # lets in. If the answer is not SharpSight's, the dashboard is withdrawn and nothing is recorded.
-            asked = self.who_gets_in(project)
-            if asked["problems"]:
-                self.superset.update_dashboard(dashboard_id, {"published": False, "is_managed_externally": False,
-                                                              "certified_by": "", "certification_details": ""})
-                for chart in charts:
-                    self.superset.update_chart(chart["id"], {"is_managed_externally": False, "certified_by": "",
-                                                             "certification_details": ""})
-                reason = ("the dashboard was published and withdrawn again: the BI engine does not enforce the "
-                          "access SharpSight grants — " + "; ".join(asked["problems"]))
-                record.move("UAT", by="system", note=reason)
-                self.store.save_version(record)
-                self.audit.record(action=f"promotion:{target}", user=identity.user, request_id=request_id,
-                                  actor="human", project_id=project_id, outcome="refused",
-                                  deployment={"target": target, "version": record.version, "access": asked["probes"]},
-                                  detail={"reason": reason})
-                raise LifecycleError(reason)
-            marks["access_verified"] = asked["probes"]
-            record.move("PROD", by="system", note="published; every role asked, and answered as SharpSight grants")
+        self._decision(action, identity, request_id, project_id, record, sha256, "ok", "", channel, step_up,
+                       deployment={"target": target, "comment": comment}, policy=policy)
+        if target == "PROD":
+            self._record_deployments(record, f"{project_id} {record.version}: approved for PROD by {identity.user}")
+            return record
 
+        # What enters UAT is the package built when the version became reviewable — the same file, checked.
+        # Nothing is marked on the dashboard yet: it is under test, and it stays an unpublished draft.
+        broken = self.package_problem(record)
+        if broken:
+            record.move("UAT_FAILED", by="system", note=broken)
+            self.store.save_version(record)
+            self.audit.record(action=f"promotion:{target}", user=identity.user, request_id=request_id,
+                              actor="system", project_id=project_id, outcome="error", channel=channel,
+                              version=record.version, sha256=package.get("sha256"),
+                              deployment={"target": target, "version": record.version}, detail={"reason": broken})
+            raise LifecycleError(f"approved, and it failed on its way into UAT: {broken}")
+        record.move("UAT", by="system", note=f"package {record.package['sha256'][:16]}… verified")
         self.store.save_version(record)
+        tag = self._record_deployments(record, f"{project_id} {record.version}: approved for UAT by {identity.user}",
+                                       tag=("uat", f"{project_id} {record.version} → UAT, approved by {identity.user}"))
+        self.audit.record(action=f"promotion:{target}", user=identity.user, request_id=request_id, actor="human",
+                          project_id=project_id, validation=record.validation, git_commit=record.git_commit,
+                          metrics=list(record.metric_versions), datasets=list(record.dataset_versions),
+                          channel=channel, version=record.version, sha256=package.get("sha256"),
+                          superset_assets=[{"type": "dashboard", "id": record.dashboard["id"], "action": "marked"}],
+                          deployment={"target": target, "version": record.version, "git_commit": record.git_commit,
+                                      "tag": tag, "package": record.package, "comment": comment},
+                          detail={"policy": policy, "step_up": step_up})
+        return record
 
+    def publish(self, identity: Identity, project_id: str, version: Optional[str], sha256: Optional[str],
+                target: str = "PROD", *, request_id: Optional[str] = None, channel: Optional[str] = None,
+                step_up: Optional[str] = None, comment: str = "") -> ProjectVersion:
+        """Publish to PROD: the second half of what promote(PROD) used to do in the approver's call, lifted as
+        it was. The package is verified again, the published / managed / certified marks are set, the BI engine
+        is asked who it lets in, and the version is withdrawn to UAT when its answer is not SharpSight's. The
+        publisher holds bi.publish, did not make the version, and did not approve it for PROD. Another
+        Superset is the deployer's (deploy.py), not this."""
+        request_id = request_id or str(uuid.uuid4())
+        action = f"publish:{target}"
+        record: Optional[ProjectVersion] = None
+        try:
+            if target != "PROD":
+                raise LifecycleError(f"publishing to {target} is a deployment to another Superset: the deployer "
+                                     "carries it, not the kit's own lifecycle")
+            record = self._bound(project_id, version, sha256)
+            self._judged(identity, "publish", record)
+            policy = self._policy_in_force(identity, request_id, project_id)
+            changed = self.drift(record)
+            if changed:
+                raise LifecycleError(f"unvalidated assets are not deployed: {changed}. Restore version "
+                                     f"{record.version}.")
+            access = self.tools.access_differences(self.store.get_project(project_id))
+            if access:
+                raise LifecycleError("unvalidated assets are not deployed: the access set in the BI engine is not "
+                                     "what SharpSight grants — " + "; ".join(access)
+                                     + f". Restore version {record.version}.")
+            broken = self.package_problem(record) if record.package else "its package is missing"
+            if broken:
+                raise LifecycleError(f"what was tested in UAT is not what would ship: {broken}")
+        except (LifecycleError, PolicyError) as exc:
+            self._decision(action, identity, request_id, project_id, record or version, sha256, "refused", str(exc),
+                           channel, step_up, deployment={"target": target})
+            raise
+
+        approver = self.tools.policy.prod_approver(record)
+        dashboard_id = record.dashboard["id"]
+        marks: dict[str, Any] = {"published": True, "is_managed_externally": True,
+                                 "certified_by": f"{approver} (SharpSight)",
+                                 "certification_details": f"SharpSight BI project {project_id} v{record.version} — "
+                                                          f"PROD, published by {identity.user}. "
+                                                          f"Package sha256 {record.package['sha256'][:16]}…"}
+        project = self.store.get_project(project_id)
+        charts = list(self.tools.live_charts(project["engine"]).values())
+        # its charts carry the same badge in Superset's own chart list: they were approved with it
+        for chart in charts:
+            self.superset.update_chart(chart["id"], {"is_managed_externally": True,
+                                                     "certified_by": marks["certified_by"],
+                                                     "certification_details": marks["certification_details"]})
+        self.superset.update_dashboard(dashboard_id, marks)
+        # Published, the dashboard's grants take effect — so THIS is the moment to ask the BI engine who it
+        # lets in. If the answer is not SharpSight's, the dashboard is withdrawn and nothing is recorded.
+        asked = self.who_gets_in(project)
+        if asked["problems"]:
+            self.superset.update_dashboard(dashboard_id, {"published": False, "is_managed_externally": False,
+                                                          "certified_by": "", "certification_details": ""})
+            for chart in charts:
+                self.superset.update_chart(chart["id"], {"is_managed_externally": False, "certified_by": "",
+                                                         "certification_details": ""})
+            reason = ("the dashboard was published and withdrawn again: the BI engine does not enforce the "
+                      "access SharpSight grants — " + "; ".join(asked["problems"]))
+            record.move("UAT", by="system", note=reason)
+            self.store.save_version(record)
+            self._decision(action, identity, request_id, project_id, record, sha256, "refused", reason, channel,
+                           step_up, deployment={"target": target, "access": asked["probes"]})
+            raise LifecycleError(reason)
+        marks["access_verified"] = asked["probes"]
+        record.approvals.append(Approval(target="PROD", decision="published", by=identity.user, comment=comment,
+                                         sha256=record.package.get("sha256", ""), policy=policy))
+        record.move("PROD", by="system", note="published; every role asked, and answered as SharpSight grants")
+        self.store.save_version(record)
+        tag = self._record_deployments(record, f"{project_id} {record.version}: published to PROD by {identity.user}",
+                                       tag=("prod", f"{project_id} {record.version} → PROD, approved by {approver}, "
+                                                    f"published by {identity.user}"))
+        # promotion:PROD, as before the act was split: the record that says the version reached production
+        self.audit.record(action="promotion:PROD", user=identity.user, request_id=request_id, actor="human",
+                          project_id=project_id, validation=record.validation, git_commit=record.git_commit,
+                          metrics=list(record.metric_versions), datasets=list(record.dataset_versions),
+                          channel=channel, version=record.version, sha256=record.package.get("sha256"),
+                          superset_assets=[{"type": "dashboard", "id": dashboard_id, "action": "marked", **marks}],
+                          deployment={"target": "PROD", "version": record.version, "git_commit": record.git_commit,
+                                      "tag": tag, "package": record.package, "comment": comment,
+                                      "approved_by": approver, "published_by": identity.user},
+                          detail={"policy": policy, "step_up": step_up})
+        return record
+
+    def _record_deployments(self, record: ProjectVersion, message: str,
+                            tag: Optional[tuple[str, str]] = None) -> Optional[str]:
+        """The gates and decisions, written beside the version in the bi-projects repository and committed."""
+        project_id = record.project_id
         folder = self.git.project_dir(project_id)
         _dump(folder / "deployments.yaml", {"status": record.status,
                                             "history": [h.model_dump() for h in record.history],
                                             "approvals": [a.model_dump() for a in record.approvals],
                                             "package": record.package})
-        self.git.commit_project(project_id, f"{project_id} {record.version}: approved for {target} by {identity.user}")
-        tag = self.git.tag_project(project_id, record.version, target.lower(),
-                                   f"{project_id} {record.version} → {target}, approved by {identity.user}")
-        self.audit.record(action=f"promotion:{target}", user=identity.user, request_id=request_id, actor="human",
-                          project_id=project_id, validation=record.validation, git_commit=record.git_commit,
-                          metrics=list(record.metric_versions), datasets=list(record.dataset_versions),
-                          superset_assets=[{"type": "dashboard", "id": dashboard_id, "action": "marked", **marks}],
-                          deployment={"target": target, "version": record.version, "git_commit": record.git_commit,
-                                      "tag": tag, "package": record.package, "comment": comment})
-        return record
+        self.git.commit_project(project_id, message)
+        return self.git.tag_project(project_id, record.version, *tag) if tag else None
 
     def who_gets_in(self, project: dict[str, Any]) -> dict[str, Any]:
         """Ask the BI engine, role by role: an account with no SharpSight role must be refused; an account
@@ -613,23 +746,32 @@ class Lifecycle:
             problems += [f"{role}: {p}" for p in (*tools.export_problems(probe), *tools.direct_problems(probe))]
         return {"probes": probes, "problems": problems}
 
-    def reject(self, identity: Identity, project_id: str, comment: str, request_id: str) -> ProjectVersion:
-        record = self.store.latest_version(project_id)
-        if record is None:
-            raise LifecycleError(f"BI project {project_id} has no version to reject")
-        self.tools.policy.require(identity, "bi.reject")
-        # Sent back from review, a version is a draft again; refused in UAT, it failed UAT. Either way the
-        # next thing that happens to the project is a new version, not this one moving on.
-        outcome = {"READY_FOR_REVIEW": ("UAT", "DRAFT"), "UAT": ("PROD", "UAT_FAILED")}.get(record.status)
-        if outcome is None:
-            raise LifecycleError(f"{project_id} {record.version} is {record.status}: only a version awaiting "
-                                 "review, or one in UAT, can be rejected")
-        target, status = outcome
-        record.approvals.append(Approval(target=target, decision="rejected", by=identity.user, comment=comment))
+    def reject(self, identity: Identity, project_id: str, comment: str, request_id: str, *,
+               version: Optional[str] = None, sha256: Optional[str] = None,
+               channel: Optional[str] = None) -> ProjectVersion:
+        """Send back. From review, a version is a draft again; refused in UAT or after its PROD approval, it
+        failed UAT. Either way the next thing that happens to the project is a new version, not this one moving
+        on. The capability is checked inside the audited part: a refused attempt is on the record too."""
+        record: Optional[ProjectVersion] = None
+        try:
+            record = self._bound(project_id, version, sha256)
+            self._judged(identity, "reject", record)
+            if not comment.strip():
+                raise LifecycleError("sending a version back needs a comment saying why")
+        except (LifecycleError, PolicyError) as exc:
+            self._decision("reject", identity, request_id, project_id, record or version, sha256, "refused", str(exc),
+                           channel)
+            raise
+        target, status = {"READY_FOR_REVIEW": ("UAT", "DRAFT"), "UAT": ("PROD", "UAT_FAILED"),
+                          "APPROVED_FOR_PROD": ("PROD", "UAT_FAILED")}[record.status]
+        record.approvals.append(Approval(target=target, decision="rejected", by=identity.user, comment=comment,
+                                         sha256=(record.package or {}).get("sha256", "")))
         record.move(status, by=identity.user, note=comment)
         self.store.save_version(record)
+        # promotion:<target> with outcome rejected, as a send-back has always been recorded
         self.audit.record(action=f"promotion:{target}", user=identity.user, request_id=request_id, actor="human",
-                          project_id=project_id, outcome="rejected",
+                          project_id=project_id, outcome="rejected", channel=channel, version=record.version,
+                          sha256=(record.package or {}).get("sha256"),
                           deployment={"target": target, "version": record.version, "comment": comment})
         return record
 

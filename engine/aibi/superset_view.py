@@ -404,6 +404,19 @@ class SupersetView:
                                                 ", ".join(settings), None, *tail))
             for undone in detail.get("undone_on_the_dashboard") or []:
                 rows["version_changes"].append((*base, "the dashboard itself", "undone by the commit", undone, None, *tail))
+            # who edited in Superset what the commit took: Toolbox.superset_editors, as the commit recorded it.
+            # They are contributors to the version, and a reviewer reads here why one of them may not approve it.
+            editors = detail.get("superset_editors") or {}
+            if isinstance(editors, list):
+                editors = {"people": editors}
+            for slot, who in (editors.get("charts") or {}).items():
+                rows["version_changes"].append((*base, slot, "last edited in Superset by", None, who, *tail))
+            if editors.get("dashboard"):
+                rows["version_changes"].append((*base, "the dashboard itself", "last edited in Superset by", None,
+                                                editors["dashboard"], *tail))
+            named = set((editors.get("charts") or {}).values()) | {editors.get("dashboard")}
+            for who in sorted(set(editors.get("people") or []) - named):
+                rows["version_changes"].append((*base, None, "edited in Superset by", None, who, *tail))
         chain = self.audit.verify()
         rows["published"].append((utcnow(), "intact" if chain.get("ok") else f"BROKEN at record {chain.get('broken_at_seq')}",
                                   chain.get("records"), len(rows["projects"])))

@@ -9,6 +9,13 @@
     · the application's root takes the whole height of the window: it is told to take only what the bar needs;
     · the bar's own links are followed by the application WITHOUT loading a page: when the address leaves
       /sharpsight/, this page takes itself away and gives the root its height back.
+
+  This file is the frame of every SharpSight page (sharpsight_bi.py, `page`), and the Projects page itself:
+  another page extends it and fills `sharpsight_content` and `sharpsight_script`. A refusal is drawn here and
+  nothing else is: `sharpsight_refusal` is a list of sentences, said under the bar with the page's status.
+
+  What the page's script reads is written once, in a <script type="application/json">, with |tojson — which
+  escapes <, >, & and ' — so nothing the engine or a person named can close the element or start markup.
 #}
 {% extends "superset/spa.html" %}
 
@@ -16,15 +23,67 @@
   <style id="sharpsight-page-style">
     html, body { height: auto !important; }
     #app, #app > div, #app > div > div { height: auto !important; min-height: 0 !important; flex: none !important; }
+    #sharpsight-page { --ss-primary: {{ theme_tokens.colorPrimary | default('#0972BC') }}; --ss-text: #1F2733;
+      --ss-muted: #5B6472; --ss-line: #E3E6EC; --ss-soft: #F5F6F9; --ss-good: #1E7F4F; --ss-bad: #B42318;
+      --ss-warn: #9A6700; color: var(--ss-text); }
+    #sharpsight-page h1 { font-size: 22px; font-weight: 600; margin: 0 0 4px; }
+    #sharpsight-page h2 { font-size: 16px; font-weight: 600; margin: 24px 0 10px; }
+    #sharpsight-page a { color: var(--ss-primary); }
+    #sharpsight-page .ss-lead { color: var(--ss-muted); margin: 0 0 20px; }
+    #sharpsight-page .ss-refusal { background: #fff; border: 1px solid var(--ss-line); border-left: 4px solid var(--ss-bad);
+      border-radius: 8px; padding: 14px 18px; margin: 8px 0 0; max-width: 760px; line-height: 1.5; }
+    #sharpsight-page .ss-refusal p { margin: 0 0 6px; }
+    #sharpsight-page .ss-problem { color: var(--ss-bad); background: #FEF3F2; border: 1px solid #FECDCA; border-radius: 8px;
+      padding: 10px 14px; margin: 8px 0; }
+    #sharpsight-page .ss-note { color: var(--ss-muted); font-size: 13px; }
+    #sharpsight-page table { border-collapse: collapse; width: 100%; background: #fff; border: 1px solid var(--ss-line); }
+    #sharpsight-page th { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--ss-line); color: var(--ss-muted);
+      font-weight: 600; font-size: 13px; }
+    #sharpsight-page td { padding: 10px 14px; border-bottom: 1px solid #F0F2F5; vertical-align: top; }
+    #sharpsight-page .ss-chip { display: inline-block; border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 600;
+      background: var(--ss-soft); border: 1px solid var(--ss-line); white-space: nowrap; }
+    #sharpsight-page .ss-chip[data-step="review"] { background: #EEF4FF; border-color: #C7D7FE; color: #1D3F8C; }
+    #sharpsight-page .ss-chip[data-step="uat"] { background: #FFF8E6; border-color: #F5D98B; color: #7A5200; }
+    #sharpsight-page .ss-chip[data-step="prod"] { background: #ECFDF3; border-color: #ABEFC6; color: #116B3E; }
+    #sharpsight-page .ss-chip[data-step="superseded"] { color: var(--ss-muted); text-decoration: line-through; }
+    #sharpsight-page .ss-detail { display: block; color: var(--ss-muted); font-size: 12px; margin-top: 4px; }
+    #sharpsight-page .ss-button { display: inline-block; border: 1px solid var(--ss-primary); background: var(--ss-primary); color: #fff;
+      border-radius: 6px; padding: 6px 14px; font: inherit; font-weight: 600; cursor: pointer; text-decoration: none; }
+    #sharpsight-page a.ss-button { color: #fff; }
+    #sharpsight-page .ss-button[data-kind="quiet"] { background: #fff; color: var(--ss-primary); }
+    #sharpsight-page .ss-button:disabled { opacity: .5; cursor: not-allowed; }
+    #sharpsight-page .ss-box { background: #fff; border: 1px solid var(--ss-line); border-radius: 10px; padding: 16px 18px; margin: 0 0 20px; }
+    #sharpsight-page .ss-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    #sharpsight-page .ss-grow { flex: 1 1 auto; }
+    #sharpsight-page details > summary { cursor: pointer; font-size: 16px; font-weight: 600; margin: 24px 0 10px; }
+    #sharpsight-page textarea, #sharpsight-page input[type="search"] { width: 100%; box-sizing: border-box; font: inherit;
+      border: 1px solid var(--ss-line); border-radius: 6px; padding: 8px 10px; }
+    @media (max-width: 720px) {
+      #sharpsight-page { padding: 16px !important; }
+      #sharpsight-page table, #sharpsight-page tbody, #sharpsight-page tr, #sharpsight-page td { display: block; width: 100%; box-sizing: border-box; }
+      #sharpsight-page th { display: none; }
+    }
   </style>
   <div id="app" data-bootstrap="{{ bootstrap_data }}"></div>
   <main id="sharpsight-page" data-page="{{ sharpsight_page }}" data-user="{{ sharpsight_user }}"
+        data-locale="{{ sharpsight_locale }}" data-refused="{{ '1' if sharpsight_refusal else '' }}"
         style="max-width: 1200px; margin: 0 auto; padding: 24px 24px 64px;
                font-family: {{ theme_tokens.fontFamily | default('Inter, sans-serif') }};">
-    <h1 style="font-size: 22px; font-weight: 600; margin: 0 0 4px;">{{ sharpsight_title }}</h1>
-    <p style="color: #5B6472; margin: 0 0 20px;">{{ sharpsight_lead }}</p>
-    <div id="sharpsight-content">…</div>
+    <h1>{{ sharpsight_title }}</h1>
+    {% if sharpsight_lead %}<p class="ss-lead">{{ sharpsight_lead }}</p>{% endif %}
+    {% if sharpsight_refusal %}
+      <div id="sharpsight-refusal" class="ss-refusal" role="alert">
+        {% for sentence in sharpsight_refusal %}<p>{{ sentence }}</p>{% endfor %}
+        {% if sharpsight_data.more %}<p><a href="{{ sharpsight_data.more.href }}">{{ sharpsight_data.more.label }}</a></p>{% endif %}
+      </div>
+    {% else %}
+      {% block sharpsight_content %}
+        <div id="sharpsight-tools"></div>
+        <div id="sharpsight-content" aria-live="polite">{{ sharpsight_data.labels.loading if sharpsight_data.labels else '…' }}</div>
+      {% endblock %}
+    {% endif %}
   </main>
+  <script type="application/json" id="sharpsight-data">{{ sharpsight_data | tojson }}</script>
 {% endblock %}
 
 {% block tail_js %}
@@ -43,46 +102,321 @@
       window.addEventListener('popstate', leave);
     })();
   </script>
+  {% if not sharpsight_refusal %}
   <script nonce="{{ macros.get_nonce() }}">
-    // The spike's whole page: ask the extension's own API, with the person's Superset session, and say what came back.
-    (async function () {
-      const out = document.getElementById('sharpsight-content');
-      const primary = "{{ theme_tokens.colorPrimary | default('#0972BC') }}";
-      try {
-        const answer = await fetch('/extensions/sharpsight/bi/projects', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
-        const said = await answer.json();
-        if (!answer.ok) throw new Error(said.message || 'refused (' + answer.status + ')');
-        out.textContent = '';
-        const table = document.createElement('table');
-        table.style.cssText = 'border-collapse:collapse;width:100%;background:#fff;border:1px solid #E3E6EC;border-radius:10px';
-        const head = table.insertRow();
-        ['Project', 'Version', 'Gate', 'Environment', ''].forEach(function (name) {
-          const cell = document.createElement('th');
-          cell.textContent = name; cell.style.cssText = 'text-align:left;padding:10px 14px;border-bottom:1px solid #E3E6EC;color:#5B6472;font-weight:600';
-          head.appendChild(cell);
+    // What every SharpSight page's script shares: its data, its labels, and how a call to the extension's API
+    // is made and how its refusal is said. A refusal is a sentence: the engine's own words when it gave some,
+    // otherwise one of ours by status — never a JSON body.
+    window.SharpSight = (function () {
+      const data = JSON.parse(document.getElementById('sharpsight-data').textContent || '{}');
+      const L = data.labels || {};
+      const API = '/extensions/sharpsight/bi';
+      function say(key, values) {
+        return String(L[key] || key).replace(/\{(\w+)\}/g, function (all, name) {
+          return values && values[name] !== undefined && values[name] !== null ? String(values[name]) : all;
         });
-        said.result.forEach(function (project) {
-          const row = table.insertRow();
-          [project.project_id, project.version || '—', project.status || '—', project.environment].forEach(function (value, n) {
-            const cell = row.insertCell(); cell.style.cssText = 'padding:10px 14px;border-bottom:1px solid #F0F2F5';
-            if (n === 0 && project.dashboard) {
-              const link = document.createElement('a'); link.href = new URL(project.dashboard).pathname; link.textContent = value; link.style.color = primary;
-              cell.appendChild(link);
-            } else { cell.textContent = value; }
-          });
-          // into the Studio: the workspace for that one project (studio/web/studio.js)
-          const open = row.insertCell();
-          open.style.cssText = 'padding:10px 14px;border-bottom:1px solid #F0F2F5;text-align:right';
-          const studio = document.createElement('a');
-          studio.href = '/sharpsight/studio/' + encodeURIComponent(project.project_id) + '/';
-          studio.textContent = 'Open in Studio →'; studio.style.color = primary;
-          open.appendChild(studio);
-        });
-        out.appendChild(table);
-        out.dataset.rows = said.result.length;
-      } catch (error) {
-        out.textContent = error.message; out.dataset.problem = '1';
       }
+      function node(tag, attrs) {
+        const el = document.createElement(tag);
+        Object.entries(attrs || {}).forEach(function ([key, value]) {
+          if (value === undefined || value === null || value === false) return;
+          if (key === 'text') el.textContent = value;
+          else if (key === 'on') Object.entries(value).forEach(function ([event, fn]) { el.addEventListener(event, fn); });
+          else el.setAttribute(key, value === true ? '' : value);
+        });
+        for (let i = 2; i < arguments.length; i++) {
+          [].concat(arguments[i]).forEach(function (child) {
+            if (child === null || child === undefined || child === false) return;
+            el.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+          });
+        }
+        return el;
+      }
+      function sentence(status, message) {
+        const text = typeof message === 'string' ? message.trim() : '';
+        // the gateway passes the engine's words on; a list or an object is not a sentence anybody should read
+        if (text && !/^[\[{]/.test(text)) return text;
+        if (status === 401 || status === 403) return say('refused');
+        if (status === 404) return say('not_found');
+        if (status === 409) return say('changed');
+        if (status === 502 || status === 503 || status === 504) return say('engine_down');
+        return say('failed', { status: status || '—' });
+      }
+      async function csrf() {
+        const field = document.getElementById('csrf_token');
+        if (field && field.value) return field.value;
+        const answer = await fetch('/api/v1/security/csrf_token/', { credentials: 'same-origin' });
+        return (await answer.json()).result;
+      }
+      async function call(method, path, body) {
+        const headers = { Accept: 'application/json' };
+        if (method !== 'GET') { headers['Content-Type'] = 'application/json'; headers['X-CSRFToken'] = await csrf(); }
+        let answer;
+        try {
+          answer = await fetch(API + path, { method: method, headers: headers, credentials: 'same-origin',
+            body: body === undefined ? undefined : JSON.stringify(body) });
+        } catch (error) {
+          const problem = new Error(say('engine_down')); problem.status = 0; throw problem;
+        }
+        let said = {};
+        try { said = await answer.json(); } catch (error) { said = {}; }
+        if (!answer.ok) {
+          const problem = new Error(sentence(answer.status, said && (said.message || said.msg)));
+          problem.status = answer.status; throw problem;
+        }
+        return said ? said.result : undefined;
+      }
+      function problem(where, error, retry) {
+        where.textContent = '';
+        where.appendChild(node('div', { class: 'ss-problem', role: 'alert', 'data-status': String(error.status || '') },
+          error.message, retry ? ' ' : null,
+          retry ? node('button', { type: 'button', class: 'ss-button', 'data-kind': 'quiet', text: say('retry'),
+            on: { click: retry } }) : null));
+      }
+      function remembered(key, fallback) {
+        try { const value = localStorage.getItem('sharpsight.' + key); return value === null ? fallback : value === '1'; }
+        catch (error) { return fallback; }
+      }
+      function remember(key, value) {
+        try { localStorage.setItem('sharpsight.' + key, value ? '1' : '0'); } catch (error) { /* a convenience only */ }
+      }
+      return { data: data, say: say, node: node, call: call, problem: problem, sentence: sentence,
+               remembered: remembered, remember: remember };
     })();
   </script>
+  {% block sharpsight_script %}
+  <script nonce="{{ macros.get_nonce() }}">
+    // The Projects page: what is waiting on you first, then every project with the step it is at — the three
+    // steps of ADR 0026, never the raw gate — and a new dashboard from a request in words.
+    (function () {
+      const S = window.SharpSight, data = S.data, say = S.say, node = S.node;
+      const out = document.getElementById('sharpsight-content');
+      const tools = document.getElementById('sharpsight-tools');
+      const studio = function (id, review) {
+        return '/sharpsight/studio/' + encodeURIComponent(id) + '/' + (review ? '?review=1' : '');
+      };
+
+      // The step a row is at. The engine says it (models.STEP, `step` and `step_detail`); for an engine that does
+      // not yet, the same table is read here from the gate — display only, nothing is decided by it.
+      const GATE_STEP = { DRAFT: 'draft', AI_GENERATED: 'draft', VALIDATING: 'draft', VALIDATION_FAILED: 'draft',
+        UAT_FAILED: 'draft', READY_FOR_REVIEW: 'review', APPROVED_FOR_UAT: 'uat', UAT: 'uat',
+        APPROVED_FOR_PROD: 'uat', PROD: 'prod' };
+      const GATE_DETAIL = { AI_GENERATED: 'detail_checking', VALIDATING: 'detail_checking',
+        VALIDATION_FAILED: 'detail_failed', UAT_FAILED: 'detail_sent_back', READY_FOR_REVIEW: 'detail_review',
+        APPROVED_FOR_PROD: 'detail_approved_prod' };
+      function stepOf(row) {
+        const said = String(row.step || '').toLowerCase();
+        let key = null;
+        if (said.indexOf('supersed') >= 0) key = 'superseded';
+        else if (said.indexOf('prod') >= 0) key = 'prod';
+        else if (said.indexOf('uat') >= 0) key = 'uat';
+        else if (said.indexOf('review') >= 0) key = 'review';
+        else if (said.indexOf('draft') >= 0) key = 'draft';
+        const gate = row.gate || row.status;
+        if (!key) key = row.version ? (GATE_STEP[gate] || 'draft') : 'draft';
+        // a superseded version keeps the engine's own words: they name the version that replaced it
+        const label = key === 'superseded' ? row.step : say('step_' + key);
+        const detail = row.step_detail !== undefined ? row.step_detail : (GATE_DETAIL[gate] ? say(GATE_DETAIL[gate]) : '');
+        return { key: key, label: label, detail: detail || '', gate: gate || '' };
+      }
+
+      // What is waiting on this person. The engine says so (`awaiting`, on each row or as a list beside them),
+      // having judged it as it would judge the click. Only when it says nothing at all is a hint read from the
+      // gate and this person's capabilities — never the person who made the dashboard.
+      function awaitingOf(row, engineSays, listed) {
+        if (listed) {
+          const found = listed.find(function (one) { return (one && (one.project_id || one)) === row.project_id; });
+          if (!found) return null;
+          return typeof found === 'object' ? found : { action: 'review' };
+        }
+        if (engineSays) {
+          const said = row.awaiting;
+          if (!said) return null;
+          if (typeof said === 'string') return { action: said };
+          if (said === true) return { action: row.status === 'APPROVED_FOR_PROD' ? 'publish' : 'review' };
+          return said;
+        }
+        if (!data.decider || row.created_by === data.user || !row.version) return null;
+        const holds = function (c) { return (data.capabilities || []).indexOf(c) >= 0; };
+        if (row.status === 'READY_FOR_REVIEW' && holds('bi.approve_uat')) return { action: 'approve_uat' };
+        if (row.status === 'UAT' && holds('bi.approve_prod')) return { action: 'approve_prod' };
+        if (row.status === 'APPROVED_FOR_PROD' && holds('bi.publish')) return { action: 'publish' };
+        return null;
+      }
+
+      function dashboardCell(row) {
+        if (row.dashboard) {
+          let href = row.dashboard;
+          try { href = new URL(row.dashboard, location.origin).pathname; } catch (error) { /* kept as it came */ }
+          return node('a', { href: href, text: say('open_dashboard') });
+        }
+        // no link: why, in words
+        const attempt = row.last_attempt || {};
+        let why = say('no_dashboard_none');
+        if (attempt.status === 'failed' || attempt.error) why = say('no_dashboard_failed', { error: attempt.error || attempt.status });
+        else if (!row.version) why = say('no_dashboard_draft');
+        return node('span', { class: 'ss-note', 'data-why': 'no-dashboard', text: why });
+      }
+
+      function table(rows, waiting) {
+        const t = node('table', { 'data-section': waiting ? 'awaiting' : 'all' });
+        const head = t.createTHead().insertRow();
+        [say('col_project'), say('col_step'), say('col_version'), say('col_dashboard'), ''].forEach(function (name) {
+          head.appendChild(node('th', { text: name }));
+        });
+        const body = t.createTBody();
+        rows.forEach(function (item) {
+          const row = item.row, step = stepOf(row), tr = body.insertRow();
+          tr.dataset.project = row.project_id;
+          tr.dataset.step = step.key;
+          if (item.test) tr.dataset.test = '1';
+          tr.insertCell().append(node('strong', { text: row.title || row.project_id }),
+            row.title ? node('span', { class: 'ss-detail', text: row.project_id }) : '');
+          tr.insertCell().append(node('span', { class: 'ss-chip', 'data-step': step.key, text: step.label }),
+            step.detail ? node('span', { class: 'ss-detail', text: step.detail }) : '');
+          tr.insertCell().textContent = row.version || '—';
+          tr.insertCell().append(dashboardCell(row));
+          const act = tr.insertCell();
+          act.style.textAlign = 'right';
+          act.style.whiteSpace = 'nowrap';
+          if (waiting && item.awaiting) {
+            const action = String(item.awaiting.action || 'review');
+            const publishing = action.indexOf('publish') >= 0;
+            const known = (data.labels || {})['awaiting_' + action];
+            const what = item.awaiting.label || (known ? say('awaiting_' + action) : say('awaiting_review'));
+            act.append(node('a', { class: 'ss-button', href: studio(row.project_id, true), 'data-action': action,
+              title: what, text: publishing ? say('publish') : say('review') }),
+            node('span', { class: 'ss-detail', text: what }));
+          } else {
+            act.append(node('a', { href: studio(row.project_id, false), text: say('open_studio') }));
+          }
+        });
+        return t;
+      }
+
+      function draw(result) {
+        const listed = result && !Array.isArray(result) && Array.isArray(result.awaiting) ? result.awaiting : null;
+        const rows = Array.isArray(result) ? result : ((result && result.projects) || []);
+        const engineSays = !listed && rows.some(function (row) { return Object.prototype.hasOwnProperty.call(row, 'awaiting'); });
+        const items = rows.map(function (row) {
+          return { row: row, test: String(row.project_id || '').indexOf(data.test_prefix || 'end-to-end-check-') === 0,
+                   awaiting: awaitingOf(row, engineSays, listed) };
+        });
+        const tests = items.filter(function (item) { return item.test; }).length;
+        let showTests = S.remembered('show-tests', false);
+        out.textContent = '';
+        out.dataset.rows = String(rows.length);
+
+        const waitingBox = node('details', { id: 'sharpsight-awaiting', 'data-section': 'awaiting' });
+        const allBox = node('section', { id: 'sharpsight-all', 'data-section': 'all' });
+        const toggle = node('label', { class: 'ss-note', style: 'display:inline-flex;gap:6px;align-items:center;margin:8px 0' },
+          node('input', { type: 'checkbox', id: 'sharpsight-show-tests', checked: showTests || null,
+            on: { change: function (event) { showTests = event.target.checked; S.remember('show-tests', showTests); fill(); } } }),
+          say('show_tests', { count: tests }));
+
+        function fill() {
+          const shown = items.filter(function (item) { return showTests || !item.test; });
+          const waiting = shown.filter(function (item) { return item.awaiting; });
+          waitingBox.textContent = '';
+          waitingBox.appendChild(node('summary', { text: say('waiting') + ' (' + waiting.length + ')' }));
+          waitingBox.appendChild(waiting.length ? table(waiting, true)
+            : node('p', { class: 'ss-note', text: say('waiting_none') }));
+          allBox.textContent = '';
+          allBox.appendChild(node('h2', { text: say('all_projects') + ' (' + shown.length + ')' }));
+          allBox.appendChild(shown.length ? table(shown, false) : node('p', { class: 'ss-note', text: say('no_projects') }));
+          out.dataset.awaiting = String(waiting.length);
+          out.dataset.shown = String(shown.length);
+        }
+        fill();
+        // first, and open, for those who decide; for anyone else only when something is in fact waiting on them
+        const anyWaiting = items.some(function (item) { return item.awaiting; });
+        // the box hides test projects in both lists, so it stands above them
+        if (tests) out.appendChild(toggle);
+        if (data.decider || anyWaiting) {
+          waitingBox.open = true;
+          out.appendChild(waitingBox);
+        }
+        out.appendChild(allBox);
+      }
+
+      // A new dashboard: the request in words goes to the engine as a DRAFT (generate, as_draft): it plans and
+      // composes, keeps the result as the project's draft and stops before a version. The Studio then shows it.
+      function newDashboard() {
+        if (!data.may_generate) return;
+        const status = node('div', { id: 'sharpsight-new-status', class: 'ss-note', 'aria-live': 'polite' });
+        const field = node('textarea', { id: 'sharpsight-new-request', rows: '3', maxlength: '4000',
+          placeholder: say('new_placeholder'), 'aria-label': say('new_title') });
+        const create = node('button', { type: 'button', class: 'ss-button', id: 'sharpsight-new-create', disabled: true,
+          text: say('create'), title: say('new_hint') });
+        const short = node('span', { class: 'ss-note', text: say('new_short') });
+        const box = node('section', { id: 'sharpsight-new', class: 'ss-box', hidden: true },
+          node('h2', { style: 'margin-top:0', text: say('new_title') }),
+          node('p', { class: 'ss-note', text: say('new_hint') }), field,
+          node('div', { class: 'ss-row', style: 'margin-top:10px' }, create,
+            node('button', { type: 'button', class: 'ss-button', 'data-kind': 'quiet', text: say('cancel'),
+              on: { click: function () { box.hidden = true; opener.hidden = false; } } }), short, status));
+        const opener = node('button', { type: 'button', class: 'ss-button', id: 'sharpsight-new-open', text: say('new_dashboard'),
+          title: say('new_hint'), on: { click: function () { box.hidden = false; opener.hidden = true; field.focus(); } } });
+        function ready() {
+          const enough = field.value.trim().length >= 10;
+          create.disabled = !enough || box.dataset.busy === '1';
+          short.hidden = enough;
+        }
+        field.addEventListener('input', ready);
+        field.addEventListener('keydown', function (event) {
+          if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !create.disabled) create.click();
+        });
+        create.addEventListener('click', async function () {
+          box.dataset.busy = '1'; ready(); field.readOnly = true;
+          status.className = 'ss-note'; status.textContent = say('drafting_wait');
+          try {
+            const started = await S.call('POST', '/projects/generate', { request: field.value.trim(), as_draft: true });
+            const done = started && started.run_id ? await follow(started.run_id, status) : started;
+            const project = done && (done.project_id || (done.project && done.project.project_id));
+            if (done && done.status === 'failed') throw new Error(say('draft_failed', { error: done.error || '—' }));
+            if (!project) throw new Error(say('draft_no_project'));
+            status.textContent = say('drafted');
+            location.assign(studio(project, false));
+          } catch (error) {
+            status.className = 'ss-problem';
+            status.setAttribute('role', 'alert');
+            status.textContent = error.status === 409 ? say('busy') : error.message;
+            box.dataset.busy = ''; field.readOnly = false; ready();
+          }
+        });
+        tools.appendChild(node('div', { class: 'ss-row', style: 'justify-content:flex-end;margin:-8px 0 12px' }, opener));
+        tools.appendChild(box);
+      }
+
+      // The run of a generation, asked again until it ends. Its steps are said as they go.
+      async function follow(runId, status) {
+        const until = Date.now() + 15 * 60 * 1000;
+        let misses = 0;
+        while (Date.now() < until) {
+          await new Promise(function (r) { setTimeout(r, 2000); });
+          let run;
+          try { run = await S.call('GET', '/runs/' + encodeURIComponent(runId)); misses = 0; }
+          catch (error) { if (++misses > 5) throw new Error(say('lost')); continue; }
+          if (!run) continue;
+          const steps = run.steps || [];
+          const now = steps.find(function (s) { return s.status === 'running'; })
+            || steps.filter(function (s) { return s.status === 'done'; }).pop();
+          if (now) status.textContent = say('drafting', { step: (now.number ? now.number + '/' + steps.length + ' · ' : '') + (now.title || now.key) });
+          if (run.status && run.status !== 'running') return run;
+          if (run.project_id && run.quality_gate === 'DRAFT') return run;
+        }
+        throw new Error(say('lost'));
+      }
+
+      async function load() {
+        out.textContent = say('loading');
+        try { draw(await S.call('GET', '/projects')); }
+        catch (error) { S.problem(out, error, load); }
+      }
+      newDashboard();
+      load();
+    })();
+  </script>
+  {% endblock %}
+  {% endif %}
 {% endblock %}

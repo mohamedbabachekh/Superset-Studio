@@ -1,0 +1,65 @@
+/* The Review and Publish panels (review.js), and the sheet a decision is taken in.
+ *
+ * Written against studio.css's tokens and nothing else, so the panel wears the light and the dark theme the
+ * rest of the Studio wears. The panel sits in the right pane, about a third of a laptop's width, so everything
+ * here stacks: one column, the decision first, then what it rests on. The sheet is drawn on the page's body
+ * (ui.js::modal), outside the Studio's own node, which is why nothing below is scoped to #sharpsight-studio.
+ *
+ * A style never decides whether a decision is offered: review.js does not draw a button the engine has not
+ * said yes to, so hiding or showing one here could only lie about it.
+ */
+.ssr { display: grid; gap: 14px; min-width: 0; }
+.ssr-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ssr-head strong { font-size: 14px; }
+.ssr-detail { flex-basis: 100%; margin: 0; }
+
+.ssr-section { display: grid; gap: 6px; min-width: 0; }
+.ssr-h { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--ss-muted);
+  margin: 0; }
+.ssr-section .ss-note, .ssr-section p { margin: 0; }
+.ssr-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+.ssr-list li { overflow-wrap: anywhere; }
+.ssr-changes li { font-size: 12px; }
+.ssr-flags li { color: var(--ss-warning-ink); }
+.ssr-when { color: var(--ss-faint); font-size: 11px; }
+.ssr-quote { margin-top: 2px; padding: 4px 8px; border-left: 2px solid var(--ss-border); color: var(--ss-muted);
+  font-size: 12px; white-space: pre-wrap; }
+.ssr-gate { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+.ssr-history summary { cursor: pointer; list-style-position: inside; }
+.ssr-history[open] summary { margin-bottom: 6px; }
+.ssr-sha { display: block; padding: 6px 8px; border-radius: var(--ss-radius-sm); background: var(--ss-sunken);
+  border: 1px solid var(--ss-border); font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  word-break: break-all; user-select: all; }
+
+/* the decision: the reason a person opened the panel, so it is the one block with a ground of its own */
+.ssr-decide { padding: 12px; border-radius: var(--ss-radius-sm); background: var(--ss-raised);
+  border: 1px solid var(--ss-border); }
+.ssr-decide[data-review-state="decide"] { border-color: var(--ss-primary-line); background: var(--ss-primary-wash); }
+.ssr-offer { display: grid; gap: 2px; justify-items: start; }
+.ssr-offer + .ssr-offer { margin-top: 8px; }
+.ssr-offer .ss-btn { min-height: 32px; }
+/* Send back is quieter than the approval beside it, but still reads as a button and not as a line of text */
+.ssr-offer .ss-btn[data-decision="reject"] { border-color: var(--ss-error-line); color: var(--ss-error-ink);
+  background: var(--ss-surface); }
+.ssr-offer .ss-btn[data-decision="reject"]:hover:not(:disabled) { background: var(--ss-error-wash); color: var(--ss-error-ink); }
+.ssr-why { margin: 0; padding: 8px 10px; border-left: 3px solid var(--ss-warning); background: var(--ss-warning-wash);
+  color: var(--ss-warning-ink); border-radius: 0 var(--ss-radius-sm) var(--ss-radius-sm) 0; font-size: 12px; }
+
+/* the sheet */
+.ssr-sheet { display: grid; gap: 10px; width: min(480px, 86vw); }
+.ssr-lead { margin: 0; }
+.ssr-items { max-height: 30vh; overflow: auto; font-size: 12px; color: var(--ss-muted); }
+.ssr-items li { word-break: break-all; }
+.ssr-field { margin-bottom: 0; }
+.ssr-field small { display: block; margin-top: 3px; }
+.ssr-confirm { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-size: 12px; }
+.ssr-confirm input { margin-top: 3px; flex: none; }
+.ssr-status { min-height: 1em; }
+.ssr-status:empty { display: none; }
+.ssr-status[data-kind] { padding: 8px 10px; border-radius: var(--ss-radius-sm); border-left: 3px solid var(--ss-border);
+  background: var(--ss-sunken); display: grid; gap: 6px; justify-items: start; }
+.ssr-status[data-kind="good"] { border-color: var(--ss-success); background: var(--ss-success-wash); color: var(--ss-success-ink); }
+.ssr-status[data-kind="bad"] { border-color: var(--ss-error); background: var(--ss-error-wash); color: var(--ss-error-ink); }
+.ssr-status .ss-note { color: inherit; opacity: .85; }
+.ssr-said { margin: 0; font-weight: 500; overflow-wrap: anywhere; }
+.ssr-foot { display: flex; gap: 8px; justify-content: flex-end; width: 100%; }

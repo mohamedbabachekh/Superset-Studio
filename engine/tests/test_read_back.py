@@ -179,3 +179,55 @@ def test_superset_and_the_engine_state_the_same_rule_of_who_sees_what(registry, 
     # the documentation: a role granted a dataset, or one of the audiences above — and not a role granted none
     assert "sharpsight_cem_analyst" in shown[addon.DBT_DOCS] and "sharpsight_viewer" not in shown[addon.DBT_DOCS]
     assert addon.audiences(tmp_path / "no-such-file.yaml") == {name: set() for name in shown}
+
+
+ACCOUNTS = [{"id": 2, "username": "sharpsight-ai", "active": True}, {"id": 41, "username": "dev.user", "active": True},
+            {"id": 42, "username": "lead.reviewer", "active": True}, {"id": 43, "username": "release.manager", "active": True},
+            {"id": 44, "username": "cem.analyst", "active": True}, {"id": 1, "username": "admin", "active": True},
+            {"id": 5, "username": "sharpsight-probe-bi_reviewer", "active": False}]
+
+
+def test_the_requester_and_those_who_decide_own_the_dev_dashboard_and_no_one_else(registry):
+    """An unpublished dashboard granted to roles opens to its owners only (Superset 6.1): without ownership,
+    Preview is a 404 for the person who asked for it, and the reviewer has nothing to look at."""
+    from aibi.tools import dashboard_owners
+    found = dashboard_owners(registry, ACCOUNTS, "dev.user", [2], "sharpsight-ai")
+    assert found["owners"] == ["dev.user", "lead.reviewer", "release.manager", "sharpsight-ai"]
+    assert found["ids"] == [2, 41, 42, 43] and found["dropped"] == []
+    # an owner added by hand who is not in the factory is no longer one, and is named; the audience never is
+    found = dashboard_owners(registry, ACCOUNTS, "dev.user", [2, 44, 1], "sharpsight-ai")
+    assert 44 not in found["ids"] and 1 not in found["ids"] and found["dropped"] == ["admin", "cem.analyst"]
+    # an earlier requester still in the factory keeps it; a switched-off reviewer does not get it
+    off = [dict(a, active=False) if a["username"] == "lead.reviewer" else a for a in ACCOUNTS]
+    found = dashboard_owners(registry, off, "release.manager", [2, 41], "sharpsight-ai")
+    assert found["owners"] == ["dev.user", "release.manager", "sharpsight-ai"]
+    # the engine's probes and accounts outside rbac.yaml are never made owners
+    assert 5 not in dashboard_owners(registry, ACCOUNTS, "sharpsight-probe-bi_reviewer", [], "sharpsight-ai")["ids"]
+
+
+def test_who_edited_in_superset_is_read_back_by_account(registry, policy, tmp_path):
+    """Superset keeps the last person to change each chart and the dashboard. The engine rewrites them at
+    every apply, so anyone else named there edited after it: a contributor, whom the commit records."""
+    class _Engine:
+        username = "sharpsight-ai"
+        held = {"dashboard": 2, "charts": {1: 2, 2: 41, 3: 91}}
+
+        def editors(self, dashboard_id):
+            assert dashboard_id == 9
+            return self.held
+
+        def list_accounts(self):
+            return ACCOUNTS
+
+    engine = _Engine()
+    tools = Toolbox(registry=registry, policy=policy, gateway=None, dbt=None, git=None, superset=engine,
+                    store=Store(tmp_path / "s.sqlite"), audit=AuditLog(tmp_path / "t"), visual=None, state_dir=tmp_path,
+                    bi_database_name="BI", bi_database_uri="", superset_public_url="", dbt_dev_schema="bi_dev")
+    body = {"engine": {"dashboard": {"id": 9}, "charts": {"kpi_1": {"id": 1}, "trend_1": {"id": 2}, "ranking_1": {"id": 3}}}}
+    found = tools.superset_editors(body)
+    # the service account is not a person; an account Superset no longer has still counts, by its id
+    assert found == {"dashboard": None, "charts": {"ranking_1": "Superset user #91", "trend_1": "dev.user"},
+                     "people": ["Superset user #91", "dev.user"]}
+    engine.held = {"dashboard": 1, "charts": {1: 2, 2: 2, 3: 2}}
+    assert tools.superset_editors(body) == {"dashboard": "admin", "charts": {}, "people": ["admin"]}
+    assert tools.superset_editors({"engine": {}}) == {"dashboard": None, "charts": {}, "people": []}

@@ -19,8 +19,8 @@ rather than repeated. Where it is the owner's and not ours, it says so and is li
 | [0007](0007-the-layout-belongs-to-the-specification.md) | The layout belongs to the specification, in Superset's own shape | accepted |
 | [0008](0008-a-tile-is-a-photograph.md) | A tile is a photograph; Preview is the real dashboard | accepted |
 | [0009](0009-the-draft-is-the-third-state.md) | The draft is the third state, and carries a token | accepted |
-| [0010](0010-a-commit-goes-through-the-pipeline.md) | A commit goes through the pipeline; nothing in Superset approves | accepted |
-| [0011](0011-the-gateway-token-has-an-allowlist.md) | Superset's own token opens an allowlist, not the engine | accepted |
+| [0010](0010-a-commit-goes-through-the-pipeline.md) | A commit goes through the pipeline; nothing in Superset approves | accepted; superseded in part by [0026](0026-three-steps-two-modes.md) |
+| [0011](0011-the-gateway-token-has-an-allowlist.md) | Superset's own token opens an allowlist, not the engine | accepted; superseded in part by [0026](0026-three-steps-two-modes.md) |
 | [0012](0012-the-copilot-is-deterministic-and-proposes.md) | The copilot is deterministic, and proposes rather than changes | accepted |
 | [0013](0013-no-data-preview-in-the-studio.md) | The Studio shows no sample of the data | accepted |
 | [0014](0014-no-build-step-and-no-second-react.md) | No build step, and no second React on the page | accepted |
@@ -34,4 +34,5 @@ rather than repeated. Where it is the owner's and not ours, it says so and is li
 | [0022](0022-two-canvases-compose-and-live.md) | Two canvases: Compose edits the specification, Live frames Superset's own | accepted |
 | [0023](0023-a-rail-of-short-cuts-inside-the-studio.md) | A rail of short cuts inside the Studio, and Superset's menu is still the authority | accepted |
 | [0024](0024-a-deployment-carries-the-package-and-is-read-back.md) | A deployment carries the package that was validated, and is not done until it is read back | accepted |
-| [0025](0025-four-screens-on-one-page.md) | Four screens on one page, and the rail switches them | accepted |
+| [0025](0025-four-screens-on-one-page.md) | Four screens on one page, and the rail switches them | accepted; superseded in part by [0026](0026-three-steps-two-modes.md) |
+| [0026](0026-three-steps-two-modes.md) | Three steps, two modes, and decisions taken in the Studio | accepted, being built |

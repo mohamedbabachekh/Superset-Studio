@@ -68,6 +68,11 @@ class SupersetAdapter:
         self.timeout = timeout
         self._session: Optional[requests.Session] = None
 
+    @property
+    def username(self) -> str:
+        """The service account's name: the engine's own, never a person's."""
+        return self._username
+
     # ── authentication ──────────────────────────────────────────────────────────────────────────────────────
     def login(self) -> None:
         session = requests.Session()
@@ -120,7 +125,8 @@ class SupersetAdapter:
     # missing that exists, and a clean-up would never see a stale one. Each of these is one the resource's API
     # accepts (`id` is refused for row-level rules), and Superset adds the primary key as the tie-breaker.
     ORDER_BY = {"rowlevelsecurity": "name", "dataset": "table_name", "database": "database_name",
-                "dashboard": "dashboard_title", "security/roles": "name", "security/users": "username"}
+                "dashboard": "dashboard_title", "security/roles": "name", "security/users": "username",
+                "chart": "slice_name"}
 
     def _list(self, resource: str, filters: list[dict[str, Any]], columns: Optional[list[str]] = None) -> list[dict]:
         """EVERY entry that matches, page after page. A first page only is a silent truncation: a read-back
@@ -246,6 +252,26 @@ class SupersetAdapter:
     def find_dashboards(self, title: str) -> list[dict[str, Any]]:
         return self._list("dashboard", [{"col": "dashboard_title", "opr": "eq", "value": title}])
 
+    def dashboard_owner_ids(self, dashboard_id: int) -> list[int]:
+        return sorted(owner["id"] for owner in (self.get_dashboard(dashboard_id) or {}).get("owners") or [])
+
+    def set_dashboard_owners(self, dashboard_id: int, user_ids: list[int]) -> list[int]:
+        """Who owns a dashboard, set and read back. An owner opens an UNPUBLISHED dashboard that is granted to
+        roles (security/manager.py:2694, Superset 6.1), which no role does until it is published: that is how
+        the person who asked for a draft, and those who review it, see it before its audience does."""
+        self.update_dashboard(dashboard_id, {"owners": sorted(set(user_ids))})
+        return self.dashboard_owner_ids(dashboard_id)
+
+    def editors(self, dashboard_id: int) -> dict[str, Any]:
+        """Who last changed the dashboard and each of its charts, by Superset user id. A chart's own GET does
+        not carry `changed_by` in 6.1 (measured 2026-10-24); its list does, so the charts are read as a list
+        filtered on the dashboard."""
+        dashboard = self.get_dashboard(dashboard_id) or {}
+        charts = self._list("chart", [{"col": "dashboards", "opr": "rel_m_m", "value": dashboard_id}],
+                            columns=["id", "slice_name", "changed_by.id"])
+        return {"dashboard": ((dashboard.get("changed_by") or {}).get("id")),
+                "charts": {c["id"]: (c.get("changed_by") or {}).get("id") for c in charts}}
+
     def dashboard_charts(self, dashboard_id: int) -> list[dict[str, Any]]:
         return self._request("GET", f"/api/v1/dashboard/{dashboard_id}/charts").get("result", [])
 
@@ -353,6 +379,37 @@ class SupersetAdapter:
             "username": username, "first_name": "SharpSight", "last_name": "access probe",
             "email": f"{username}@sharpsight.local", "active": active, "password": password,
             "roles": role_ids})["id"]
+
+    def find_account(self, username: str) -> Optional[dict[str, Any]]:
+        """The one account of that name, with its id, whether it is active and its roles; None if there is
+        none. Two of one name is not an answer to pick from."""
+        found = [a for a in self._list("security/users", [{"col": "username", "opr": "eq", "value": username}])
+                 if a.get("username") == username]
+        if len(found) > 1:
+            raise SupersetError(f"the BI engine holds {len(found)} accounts named {username}")
+        return found[0] if found else None
+
+    def check_password(self, username: str, password: str) -> bool:
+        """Whether the BI engine accepts this name and password NOW: one sign-in of its own, on a connection
+        of its own, whose token is dropped unread. Nothing of it reaches this adapter's session — the
+        service account's — and nothing is kept: a step-up proves a person typed it, it is not a way in.
+
+        False is a refusal (a wrong password, an inactive account). A BI engine that cannot answer is an
+        error, not a « no »: the caller says it could not check, rather than count a failed attempt."""
+        try:
+            answer = requests.post(f"{self.base_url}/api/v1/security/login", timeout=self.timeout,
+                                   json={"username": username, "password": password, "provider": "db",
+                                         "refresh": False})
+        except requests.RequestException as exc:
+            raise SupersetError(f"the BI engine could not be asked to check a password ({type(exc).__name__})") from exc
+        if answer.status_code in (400, 401, 403, 422):
+            return False
+        if answer.status_code != 200:
+            raise SupersetError(f"the BI engine answered {answer.status_code} to a password check", answer.status_code)
+        try:
+            return bool(answer.json().get("access_token"))
+        except ValueError:
+            return False
 
     def set_account_active(self, user_id: int, active: bool) -> None:
         self._request("PUT", f"/api/v1/security/users/{user_id}", json={"active": active})

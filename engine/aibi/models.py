@@ -530,10 +530,16 @@ class RunRecord(Strict):
 
 class Approval(Strict):
     target: Literal["UAT", "PROD"]
-    decision: Literal["approved", "rejected"]
+    # « published » is the release manager's act after a PROD approval: a decision of its own, by another person
+    decision: Literal["approved", "rejected", "published"]
     by: str
     at: str = Field(default_factory=utcnow)
     comment: str = ""
+    # The package the decision was taken on. Empty on a record written before decisions named it.
+    sha256: str = ""
+    # The rules in force when it was taken (PolicyEngine.policy_values): a later change to policies.yaml must
+    # not make an old decision read as if it had been held to the new rules.
+    policy: dict[str, Any] = Field(default_factory=dict)
 
 
 # The quality gates, in the brief's own words (section 31). An AI-generated project does not become deployable
@@ -548,6 +554,77 @@ ENVIRONMENT = {"DRAFT": "DEV", "AI_GENERATED": "DEV", "VALIDATING": "DEV", "VALI
 
 # Handed on: a version in one of these is neither regenerated in place nor discarded.
 HELD = ("APPROVED_FOR_UAT", "UAT", "APPROVED_FOR_PROD", "PROD")
+
+# What PEOPLE are shown: three steps (ADR 0026). The ten gates stay underneath, and every one of them is still
+# held; a person is not asked to tell VALIDATING from AI_GENERATED to know that the dashboard is not in review
+# yet. A version sent back (UAT_FAILED) is work to do again, so it reads as a draft.
+DRAFT_STEP, REVIEW_STEP, LIVE_UAT_STEP, LIVE_PROD_STEP = "Draft", "In review", "Live · UAT", "Live · PROD"
+STEP = {"DRAFT": DRAFT_STEP, "AI_GENERATED": DRAFT_STEP, "VALIDATING": DRAFT_STEP, "VALIDATION_FAILED": DRAFT_STEP,
+        "UAT_FAILED": DRAFT_STEP, "READY_FOR_REVIEW": REVIEW_STEP, "APPROVED_FOR_UAT": LIVE_UAT_STEP,
+        "UAT": LIVE_UAT_STEP, "APPROVED_FOR_PROD": LIVE_UAT_STEP, "PROD": LIVE_PROD_STEP}
+
+
+def step(record: Optional["ProjectVersion"] = None, *, latest: Optional[str] = None,
+         attempt: Optional[str] = None, problems: Optional[int] = None) -> dict[str, Any]:
+    """The step a person is shown, its detail line, and the raw gate (for Engineer mode's hover), in one place.
+
+    `record`: the version shown, or None when the project has none yet. `latest`: the project's latest version
+    number; an older version still READY_FOR_REVIEW reads « Superseded by <latest> ». That is a display rule
+    only — no gate and no migration: the decision routes already refuse a version that is not the latest.
+    `attempt`: the gate of the project's last generation, for a project without a version. `problems`: how
+    many problems the last save's checks found. Pure: it reads nothing but its arguments."""
+    gate = record.status if record is not None else attempt
+    shown = STEP.get(gate or "DRAFT", DRAFT_STEP)
+    detail = ""
+    if record is not None and gate == "READY_FOR_REVIEW" and latest and latest != record.version:
+        return {"step": f"Superseded by {latest}", "step_detail": f"Version {latest} replaced it in review",
+                "gate": gate}
+    if shown == DRAFT_STEP:
+        sent_back = None
+        if record is not None and gate in ("DRAFT", "UAT_FAILED") and record.history:
+            last = record.history[-1]
+            refused = next((a for a in reversed(record.approvals) if a.decision == "rejected"), None)
+            if refused is not None and last.by == refused.by and last.status == gate:
+                sent_back = f"Sent back by {refused.by}" + (f": {refused.comment}" if refused.comment else "")
+            elif gate == "UAT_FAILED":
+                sent_back = f"Sent back by {last.by}" + (f": {last.note}" if last.note else "")
+        if gate in ("AI_GENERATED", "VALIDATING"):
+            detail = "Checking…"
+        elif problems:
+            detail = f"Checks found {problems} problem{'s' if problems != 1 else ''}"
+        elif sent_back:
+            detail = sent_back
+        elif gate == "VALIDATION_FAILED":
+            detail = "Checks found problems"
+    elif shown == REVIEW_STEP:
+        detail = "Waiting for a reviewer"
+    elif gate == "APPROVED_FOR_PROD":
+        by = next((a.by for a in reversed(record.approvals)
+                   if a.target == "PROD" and a.decision == "approved"), None) if record is not None else None
+        detail = f"approved for PROD by {by or 'a reviewer'}, waiting to be published"
+    return {"step": shown, "step_detail": detail, "gate": gate}
+
+
+def contributors_of(draft: Optional[dict[str, Any]], *also: Optional[str]) -> list[str]:
+    """Everyone who saved a draft, in the order they first did, from the shapes a draft has been kept in: its
+    `saved_by` history, a `contributors` list, the single `saved_by` of older drafts. `also`: anyone else
+    the commit knows changed it (an editor in Superset). Separation of duties reads this list: nobody on it
+    approves or publishes the version it became."""
+    names: list[str] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, dict):
+            value = value.get("by") or value.get("user") or value.get("saved_by")
+        if isinstance(value, str) and value.strip() and value not in names:
+            names.append(value)
+
+    for key in ("saved_by_history", "history", "contributors"):
+        for entry in (draft or {}).get(key) or []:
+            add(entry)
+    add((draft or {}).get("saved_by"))
+    for name in also:
+        add(name)
+    return names
 
 
 class StatusChange(Strict):
@@ -596,6 +673,9 @@ class ProjectVersion(Strict):
     # the versions it was built and validated with: this service, and the BI engine it was made in
     built_with: dict[str, Any] = Field(default_factory=dict)
     approvals: list[Approval] = Field(default_factory=list)
+    # Everyone who saved the draft it was committed from (contributors_of). With created_by, they are the
+    # people who may never decide on it. Empty on a version committed before it was kept.
+    contributors: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod

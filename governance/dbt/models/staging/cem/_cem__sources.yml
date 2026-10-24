@@ -13,8 +13,14 @@ sources:
         description: One row per day, site and radio access technology.
         columns:
           - name: kpi_date
-            data_tests: [not_null]
+            data_tests:
+              - not_null:
+                  description: The extract dates every row.
           - name: site_id
-            data_tests: [not_null]
+            data_tests:
+              - not_null:
+                  description: The extract names the site of every row.
           - name: rat
-            data_tests: [not_null]
+            data_tests:
+              - not_null:
+                  description: The extract names the radio technology of every row.

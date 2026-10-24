@@ -1,6 +1,6 @@
 // The SharpSight panel of SQL Lab: which project, where it stands, what was edited in Superset since, and the
 // two things a developer does about it — validate, commit. Drawn with the page's own Ant Design, so it wears
-// Superset's theme. It approves nothing: there is no such call to make (the extension's backend has none).
+// Superset's theme. It approves nothing: decisions are taken in the Studio's Review panel, not here.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Input, Select, Space, Tag, Typography } from 'antd';
 import * as engine from './api';

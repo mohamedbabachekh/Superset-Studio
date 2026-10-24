@@ -12,7 +12,9 @@ returns 200 has not proved that a chart draws.
 
 What this does NOT do, and will not: approve. A version reaches here already approved for its target by
 someone other than whoever asked for it (lifecycle.promote). Executing a deployment is mechanical; deciding
-one is not, and deciding stays where the second person is.
+one is not, and deciding stays where the second person is. Carrying it out is the release manager's
+(`bi.publish`, ADR 0026) — from the Studio's « Publish to <target> » or from the command line — and each
+attempt, carried out or refused, is in the audit trail with the version and the package it named.
 
 The five lessons this obeys, each paid for elsewhere in this repository:
 
@@ -90,6 +92,8 @@ class Deployment(Strict):
     dashboard: dict[str, Any] = {}
     checks: list[dict[str, Any]] = []
     error: Optional[str] = None
+    # the package it carried, by checksum: what the audit and the Studio show beside the approval it rests on
+    sha256: str = ""
 
     def step(self, key: str) -> Step:
         return next(step for step in self.steps if step.key == key)
@@ -136,7 +140,8 @@ class Deployer:
         if record.status not in allowed:
             return (f"{record.project_id} {record.version} is {record.status}: a deployment to {gate} carries "
                     f"a version already approved for it, by someone other than whoever asked for it. "
-                    f"Approve it first — bash ai-bi.sh approve {record.project_id} {gate}.")
+                    f"Approve it first — Approve for {gate} in the Studio, or "
+                    f"bash ai-bi.sh approve {record.project_id} {gate}.")
         if not record.validation.get("passed"):
             return "unvalidated assets are not deployed: this version's validation did not pass"
         problem = self.lifecycle.package_problem(record)
@@ -149,6 +154,7 @@ class Deployer:
                deployment_id: str) -> Deployment:
         made = Deployment(id=deployment_id, project_id=record.project_id, version=record.version,
                           target=target.name, by=by, started_at=utcnow(),
+                          sha256=(record.package or {}).get("sha256") or "",
                           steps=[Step(key=key, title=title) for key, title in PLAN])
         refused = self.refusal(record, target, gate)
         if refused:
@@ -329,6 +335,7 @@ class Deployer:
         self.store.save_project(made.project_id, body, utcnow())
         self.audit.record(action=f"deployment:{made.target}", user=made.by, request_id=request_id,
                           actor="human", project_id=made.project_id, outcome=outcome,
+                          version=made.version, sha256=made.sha256 or None,
                           deployment={"target": made.target, "version": made.version, "id": made.id,
                                       "status": made.status},
                           detail={"error": made.error, "dashboard": made.dashboard,

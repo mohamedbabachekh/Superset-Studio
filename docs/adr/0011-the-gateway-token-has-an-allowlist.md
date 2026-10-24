@@ -1,6 +1,7 @@
 # ADR 0011 — Superset's own token opens an allowlist, not the engine
 
-*Status: accepted.*
+*Status: accepted; superseded in part by [ADR 0026](0026-three-steps-two-modes.md): the routes
+that decide (approve, send back, publish) take a second token of their own, and deploy leaves the allowlist.*
 
 ## Context
 

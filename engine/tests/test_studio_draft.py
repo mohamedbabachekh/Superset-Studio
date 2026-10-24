@@ -59,10 +59,11 @@ def dev(policy):
 
 
 def _layout(spec: dict) -> dict:
-    """The same specification, with a layout a person placed: the KPI row widened, the rows swapped."""
+    """The same specification, with a layout a person placed: the rows swapped — the one move the canvas
+    offers on it (layout.allowed_moves), at the template's own widths and heights."""
     return {**spec, "layout": [
-        {"row": "trend", "height": 40, "slots": [{"id": "trend_1", "width": 12}]},
-        {"row": "kpis", "height": 20, "slots": [{"id": "kpi_1", "width": 6}]}]}
+        {"row": "trend", "height": 44, "slots": [{"id": "trend_1", "width": 12}]},
+        {"row": "kpis", "height": 16, "slots": [{"id": "kpi_1", "width": 12}]}]}
 
 
 def test_the_studio_draws_the_version_until_there_is_a_draft(service, dev):
@@ -108,7 +109,7 @@ def test_a_draft_is_kept_shown_and_thrown_away_without_touching_superset(service
     # what Superset holds is untouched: the project's own specification still has no layout
     assert service.store.get_project("cem-qoe")["spec"] == SPEC
 
-    assert main.discard_draft("cem-qoe", dev) == {"discarded": True, "token": "none"}
+    assert main.discard_draft("cem-qoe", dev) == {"discarded": True, "token": "none", "restored": None}
     assert main.studio("cem-qoe", dev)["editing"] == "version"
     assert main.discard_draft("cem-qoe", dev)["discarded"] is False
 
@@ -216,3 +217,91 @@ def test_a_draft_saved_while_the_commit_runs_is_kept(service, dev, monkeypatch):
     kept = service.store.get_project("cem-qoe").get("draft")
     assert kept is not None and kept["spec"]["layout"][0]["height"] == 24
     assert main.studio("cem-qoe", dev)["editing"] == "draft"
+
+
+# ── a save is the check (ADR 0026) ──────────────────────────────────────────────────────────────────────────
+def test_a_save_answers_with_the_report_a_validation_gives(service, dev):
+    """There is no separate Validate: a save returns the level-1 report, in the very shape of
+    POST draft/validate, so the Studio has one way to show it."""
+    saved = main.save_draft("cem-qoe", main.Draft(spec=_layout(SPEC), token="none"), dev)
+    asked = main.validate_draft("cem-qoe", dev)
+    assert set(saved["validation"]) == set(asked) == {"of", "summary", "checks", "problems"}
+    assert saved["validation"]["summary"] == asked["summary"] and saved["validation"]["of"] == "draft"
+    assert saved["validation"]["summary"]["passed"] is True
+    # and the draft remembers what its last save found, for the save-state button after a reload
+    checked = main.studio("cem-qoe", dev)["draft"]["checked"]
+    assert checked["passed"] is True and checked["problems"] == 0
+
+
+def test_a_mandatory_chart_taken_off_is_reported_at_save_time(service, dev):
+    """Not ninety seconds later by the commit: the save itself says the mandatory slot is empty, and
+    Submit for review is then refused with the reason in words."""
+    without = {**SPEC, "components": [c for c in SPEC["components"] if c["slot"] != "kpi_1"]}
+    saved = main.save_draft("cem-qoe", main.Draft(spec=without, token="none"), dev)
+    report = saved["validation"]
+    assert report["summary"]["passed"] is False
+    failed = [c for c in report["checks"] if c["status"] == "fail"]
+    assert any(c["name"] == "mandatory slots filled" and "kpi_1" in c.get("detail", "") for c in failed), failed
+    project = main.studio("cem-qoe", dev)["project"]
+    assert project["may_submit"] is False and "fix them before submitting" in project["why_not"]["submit"]
+
+
+def test_every_save_is_kept_by_name_and_becomes_the_version_s_contributors(service, dev):
+    """The draft keeps a history of who saved it: the commit copies it onto the version, and nobody on it
+    may then decide on that version."""
+    from dataclasses import replace
+    other = replace(dev, user="second.developer")
+    first = main.save_draft("cem-qoe", main.Draft(spec=_layout(SPEC), token="none"), dev)
+    second = main.save_draft("cem-qoe", main.Draft(spec=SPEC, token=first["token"]), other)
+    draft = service.store.get_project("cem-qoe")["draft"]
+    assert [entry["by"] for entry in draft["saved_by_history"]] == ["dev.user", "second.developer"]
+    assert draft["saved_by"] == "second.developer"
+    assert second["contributors"] == draft["contributors"] == ["dev.user", "second.developer"]
+    # the token is of the specification only: who saved it does not make a save conflict with itself
+    assert main.save_draft("cem-qoe", main.Draft(spec=SPEC, token=second["token"]), dev)["token"] == second["token"]
+
+
+def test_discarding_after_a_refused_commit_puts_the_committed_specification_back(service, dev, monkeypatch):
+    """A refused commit leaves its specification on the project (tools.save_dashboard_spec writes it before
+    the gates refuse it). Discarding the draft then shows the version again, not the refused commit."""
+    from aibi.models import ProjectVersion
+    record = ProjectVersion(project_id="cem-qoe", version="1.0.0", status="READY_FOR_REVIEW", created_by="dev.user",
+                            request_id="r", validation={"passed": True},
+                            package={"file": "cem-qoe-1.0.0.ssbi", "sha256": "a" * 64})
+    service.store.save_version(record)
+    committed = DashboardSpec(**SPEC)
+    monkeypatch.setattr(service, "lifecycle", SimpleNamespace(specification_at=lambda pid, v: committed),
+                        raising=False)
+    refused = json.loads(json.dumps(SPEC))
+    refused["dashboard"]["title"] = "What the refused commit wrote"
+    body = service.store.get_project("cem-qoe")
+    body["spec"], body["spec_valid"] = refused, False
+    body["draft"] = {"spec": refused, "saved_at": "2026-10-24T00:00:00Z", "saved_by": "dev.user"}
+    service.store.save_project("cem-qoe", body, "2026-10-24T00:00:00Z")
+
+    answer = main.discard_draft("cem-qoe", dev)
+    assert answer == {"discarded": True, "token": "none", "restored": "1.0.0"}
+    kept = service.store.get_project("cem-qoe")
+    assert kept["spec"]["dashboard"]["title"] == "CEM QoE Overview" and kept["spec_valid"] is True
+    assert main.studio("cem-qoe", dev)["project"]["dashboard_title"] == "CEM QoE Overview"
+    # nothing moves when the project already holds its version's specification
+    assert main.discard_draft("cem-qoe", dev)["restored"] is None
+    discards = service.audit.read(action="draft:discard")
+    assert discards[0]["version"] == "1.0.0" and discards[0]["detail"]["restored_specification_of"] == "1.0.0"
+
+
+def test_the_canvas_is_given_the_template_s_grid_and_only_the_moves_visual_qa_accepts(service, dev):
+    payload = main.studio("cem-qoe", dev)
+    grid = {row["row"]: row for row in payload["template"]["layout_grid"]}
+    assert [s["id"] for s in grid["kpis"]["slots"]] == ["kpi_1", "kpi_2", "kpi_3", "kpi_4"]
+    assert grid["trend"]["height"] == 44 and grid["kpis"]["section"] == "headline"
+    # « Remove chart » only where the slot may be empty, and the sentence where it may not
+    assert payload["may_be_empty"]["kpi_1"] is False and "mandatory" in payload["empty_refusal"]["kpi_1"]
+    assert next(c for c in payload["components"] if c["slot"] == "kpi_1")["may_be_empty"] is False
+    # no width, height or park move is offered today: the rows' order, and nothing visual QA refuses
+    assert payload["allowed_moves"] and {m["move"] for m in payload["allowed_moves"]} <= {"order_rows", "order_in_row",
+                                                                                       "reset_layout", "move_row"}
+    assert payload["viewer"] == {"user": "dev.user", "roles": ["bi_developer"], "studio_mode": "analyst"}
+    # a project with no version is a Draft, and no decision is offered on it
+    assert payload["project"]["step"] == "Draft" and payload["versions"] == []
+    assert payload["project"]["may_approve_uat"] is False and payload["project"]["may_publish"] is False

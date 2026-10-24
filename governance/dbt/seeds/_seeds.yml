@@ -11,6 +11,14 @@ seeds:
       certified: true
     columns:
       - name: region
-        data_tests: [not_null, unique]
+        data_tests:
+          - not_null:
+              description: Every region has a name.
+          - unique:
+              description: Each region is listed once, so a join on it never adds a row.
       - name: region_iso
-        data_tests: [not_null, unique]
+        data_tests:
+          - not_null:
+              description: Every region has the ISO code the map is drawn with.
+          - unique:
+              description: Two regions never share an ISO code, or the map would draw one over the other.

@@ -5,20 +5,25 @@ models:
     description: Quality of experience per day, site and radio access technology.
     data_tests:
       - unique_combination:
+          description: One row per day, site and technology — a duplicate would be weighted twice in the mart.
           arguments:
             combination_of_columns: [date, site_id, rat]
     columns:
       - name: qoe_score
         description: Quality of experience on a 1 to 5 scale.
         data_tests:
-          - not_null
+          - not_null:
+              description: The cem_qoe_score macro gave every row a score.
           - accepted_range:
+              description: The macro's score stays on its 1 to 5 scale.
               arguments:
                 min_value: 1
                 max_value: 5
       - name: active_users
         data_tests:
-          - not_null
+          - not_null:
+              description: Every row counts its active users; the mart weights the score by them.
           - accepted_range:
+              description: A count of users is never negative.
               arguments:
                 min_value: 0

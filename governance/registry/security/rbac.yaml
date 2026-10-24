@@ -8,14 +8,17 @@ roles:
     capabilities: [bi.read, bi.generate, tools.use]
     datasets: ["cem.*"]
     classifications: [public, internal]
+  # The roles that decide are disjoint (ADR 0026): the reviewer approves, for UAT and for PROD; the release
+  # manager publishes what a reviewer approved, and approves nothing. So nobody both approves and publishes.
   bi_reviewer:
-    capabilities: [bi.read, bi.approve_uat, bi.reject]
+    capabilities: [bi.read, bi.approve_uat, bi.approve_prod, bi.reject]
     datasets: ["cem.*"]
     classifications: [public, internal]
   bi_release_manager:
+    # bi.publish: Publish to PROD, or to another Superset, a version a reviewer approved for it
     # tools.use: a restore re-applies a specification through the same tools a generation uses
     # access.manage: carries who-holds-which-role to the BI engine's accounts (aibi/people.py)
-    capabilities: [bi.read, bi.approve_uat, bi.approve_prod, bi.reject, bi.restore, tools.use, access.manage]
+    capabilities: [bi.read, bi.publish, bi.reject, bi.restore, tools.use, access.manage]
     datasets: ["cem.*"]
     classifications: [public, internal]
   # The people a CEM dashboard is FOR. They open it in the BI engine; they generate and approve nothing.

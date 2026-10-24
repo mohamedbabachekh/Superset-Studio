@@ -199,3 +199,30 @@ def test_a_tag_is_not_a_change_made_after_validation():
     validated = asset_version(_export(None))
     assert validated == asset_version(_export(["gate:READY_FOR_REVIEW"]))
     assert validated == asset_version(_export(["gate:UAT", "a tag a person added"]))
+
+
+def test_a_reviewer_reads_who_edited_in_superset_what_a_commit_took(registry, tmp_path):
+    """The commit records who changed the dashboard or a chart in Superset (Toolbox.superset_editors): they
+    are contributors to the version, and the reviewer reads it beside what was taken."""
+    from aibi.models import RunRecord
+    view = _view(registry, tmp_path, _Superset())
+    view.store.save_run(RunRecord(id="r9", request_id="req-9", user="dev.user", prompt="Commit …", ai_model="none",
+                                  project_id="cem-radio", version="1.1.0", status="succeeded"))
+    view.audit.record(action="commit:edited_in_superset", user="dev.user", request_id="req-9", actor="human",
+                      project_id="cem-radio", detail={
+                          "from_version": "1.0.0", "taken": {}, "superset_editors": {
+                              "charts": {"trend_1": "dev.user"}, "dashboard": "admin",
+                              "people": ["admin", "dev.user", "Superset user #91"]}})
+    columns = [name for name, _ in TABLES["version_changes"]]
+    found = [dict(zip(columns, row)) for row in view.records()["version_changes"]]
+    assert [(r["slot"], r["what"], r["now"]) for r in found] == [
+        ("trend_1", "last edited in Superset by", "dev.user"),
+        ("the dashboard itself", "last edited in Superset by", "admin"),
+        (None, "edited in Superset by", "Superset user #91")]
+
+
+def test_the_factory_s_dashboards_are_for_those_who_publish_too(registry, tmp_path):
+    """The release manager publishes (bi.publish) and need not approve: the factory's dashboards stay theirs."""
+    from aibi.people import WORKS_IN_THE_FACTORY
+    assert "bi.publish" in WORKS_IN_THE_FACTORY
+    assert DASHBOARDS["sharpsight-bi-factory"]["audience"] == WORKS_IN_THE_FACTORY

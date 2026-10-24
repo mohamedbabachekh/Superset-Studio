@@ -42,6 +42,10 @@ class Settings:
     llm_model: str = ""
     llm_api_key: str = ""
     llm_base_url: str = ""
+    # The second token Superset holds (ADR 0026): it reaches the routes that DECIDE — approve, send back,
+    # publish — and nothing else, and the gateway token reaches none of them. Empty: nothing in Superset can
+    # decide, and every decision stays on the command line, as before that record.
+    superset_decision_token: str = ""
 
     @property
     def reader_dsn(self) -> str:
@@ -87,7 +91,7 @@ class Settings:
         """Every value that must never appear in a log, an audit record or an API answer."""
         return [s for s in (self.reader_password, self.records_reader_password, self.dbt_dev_password,
                             self.superset_password, self.api_token, self.superset_gateway_token,
-                            self.llm_api_key)
+                            self.superset_decision_token, self.llm_api_key)
                 if s]
 
 
@@ -127,6 +131,7 @@ def get_settings() -> Settings:
         llm_model=_env("AIBI_LLM_MODEL", ""),
         llm_api_key=_env("AIBI_LLM_API_KEY", ""),
         llm_base_url=_env("AIBI_LLM_BASE_URL", ""),
+        superset_decision_token=_env("AIBI_SUPERSET_DECISION_TOKEN", ""),
     )
 
 

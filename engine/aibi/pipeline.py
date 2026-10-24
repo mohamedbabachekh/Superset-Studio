@@ -136,10 +136,15 @@ class Pipeline:
         self.datasets = DatasetAgent(tools.registry, tools.semantic)
 
     def execute(self, run: RunRecord, identity: Identity,
-                edited: Optional[tuple[str, DashboardSpec]] = None) -> RunRecord:
+                edited: Optional[tuple[str, DashboardSpec]] = None, as_draft: bool = False) -> RunRecord:
         """`edited`: a project, and its own specification with what a person edited in Superset taken into
         it (a commit). The run then starts from that specification instead of reading a sentence — and goes
-        through everything else: validation, the BI engine, visual QA, a version, a commit, a package."""
+        through everything else: validation, the BI engine, visual QA, a version, a commit, a package.
+
+        `as_draft`: the Studio's « New dashboard » (ADR 0026). The sentence is read, planned and composed as
+        always, and the specification is kept as the project's DRAFT; the run stops there, before the BI engine
+        and before store_version. The person sees it, changes it, and Submit for review sends it down the rest
+        of the road. Without it — the command line's generate — a run is what it always was."""
         ctx = ToolContext(identity=identity, request_id=run.request_id, ai_model=run.ai_model)
         self.audit.record(action="request", user=identity.user, request_id=run.request_id, actor="human",
                           ai_model=run.ai_model, detail={"prompt": run.prompt, "run_id": run.id})
@@ -148,7 +153,7 @@ class Pipeline:
         try:
             self.tools.policy.require(identity, "bi.generate")
             if edited is None:
-                self._run(run, ctx, _Steps(run, self.store), notes, gates)
+                self._run(run, ctx, _Steps(run, self.store), notes, gates, as_draft=as_draft)
             else:
                 self._run_edited(run, ctx, _Steps(run, self.store), notes, gates, *edited)
             run.status = "succeeded"
@@ -193,7 +198,8 @@ class Pipeline:
                 ("" if drift is None else f", but {drift}"))
 
     # ── the twenty-two steps ────────────────────────────────────────────────────────────────────────────────
-    def _run(self, run: RunRecord, ctx: ToolContext, steps: _Steps, notes: list[str], gates: _Gates) -> None:
+    def _run(self, run: RunRecord, ctx: ToolContext, steps: _Steps, notes: list[str], gates: _Gates,
+             as_draft: bool = False) -> None:
         tools, registry = self.tools, self.registry
         identity = ctx.identity
 
@@ -218,6 +224,12 @@ class Pipeline:
                 raise PipelineError(
                     f"BI project {project_id} v{latest.version} is {latest.status}. This kit has ONE BI engine, "
                     f"so regenerating it would rewrite the promoted dashboard in place; {way_out}.")
+            held = project.get("draft")
+            if as_draft and held:
+                # a draft is somebody's work in progress: a new one does not quietly replace it
+                raise PipelineError(f"BI project {project_id} already has a draft, saved by "
+                                    f"{held.get('saved_by') or 'someone'} at {held.get('saved_at') or '?'}: open "
+                                    "it in the Studio, or discard it first")
             project.update(title=requirement.subject, template=template.id, spec_valid=False)
             tools.save_project(project)
             gates.open(project_id)
@@ -311,9 +323,36 @@ class Pipeline:
         gates.move("AI_GENERATED", f"specification {spec.dashboard.id} v{spec.dashboard.version}: "
                                    f"{len(spec.components)} components on template {template.id}"
                                    + (f", and the dbt model {plan.name}" if plan else ""))
+        if as_draft:
+            self._keep_as_draft(run, ctx, steps, gates, project_id, spec, notes)
+            return
 
         self._build(run, ctx, steps, notes, gates, project_id=project_id, requirement=requirement,
                     template=template, metrics=metrics, spec=spec, dbt_results=dbt_results)
+
+    def _keep_as_draft(self, run: RunRecord, ctx: ToolContext, steps: _Steps, gates: _Gates, project_id: str,
+                       spec: DashboardSpec, notes: list[str]) -> None:
+        """The planned specification, kept as the project's draft, exactly as it was composed. Nothing reaches
+        the BI engine and no version is stored: the steps from validation on are skipped, saying why, and
+        Submit for review runs them. A project with no specification yet takes this one as its own, so the
+        Studio has something to open; a project that has one keeps it, and the draft is the change to it."""
+        user = ctx.identity.user
+        body = self.store.get_project(project_id) or {}
+        dumped = spec.model_dump(exclude_none=True)
+        body.setdefault("spec", dumped)
+        body["draft"] = {"spec": dumped, "saved_at": utcnow(), "saved_by": user, "saved_by_history": [user],
+                         "generated_from": run.prompt[:500], "run_id": run.id, "notes": notes[:40]}
+        self.tools.save_project(body)
+        gates.move("DRAFT", "kept as a draft for the Studio: nothing was built in the BI engine, and no version "
+                            "was stored")
+        for key in ("validate_specification", "create_superset_assets", "retrieve_dashboard_data",
+                    "validate_query_results", "render_screenshot", "visual_qa", "fix_problems", "re_render",
+                    "store_version", "git_commit", "mark_ready_for_review"):
+            steps.skip(key, "kept as a draft: Submit for review runs this step")
+        self.audit.record(action="draft:generated", user=user, request_id=ctx.request_id, actor="ai",
+                          ai_model=ctx.ai_model, project_id=project_id, metrics=spec.metrics(),
+                          detail={"run_id": run.id, "components": len(spec.components),
+                                  "template": spec.dashboard.template})
 
     # ── a specification a person changed by editing in Superset ──────────────────────────────────────────────
     def _run_edited(self, run: RunRecord, ctx: ToolContext, steps: _Steps, notes: list[str], gates: _Gates,

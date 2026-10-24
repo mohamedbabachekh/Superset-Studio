@@ -34,6 +34,7 @@ from .dbt_agent import DbtAgent
 from .dbt_runner import DbtResult, DbtRunner, lineage_from_artifacts
 from .git_adapter import GitAdapter
 from .models import DashboardSpec, ModelPlan, ValidationReport, utcnow
+from .people import WORKS_IN_THE_FACTORY
 from .policy_engine import Identity, PolicyEngine, PolicyError
 from .registry import Registry
 from .semantic_agent import SemanticAgent
@@ -64,6 +65,46 @@ def engine_role(role: str) -> str:
 
 def rule_name(role: str, dataset_id: str) -> str:
     return f"{RULE_PREFIX}{role}:{dataset_id}"
+
+
+# Those who decide on a version: they look at the DEV dashboard before they decide, so they own it with the
+# person who asked for it.
+DECIDES = ("bi.approve_uat", "bi.approve_prod", "bi.publish")
+
+
+def dashboard_owners(registry: Registry, accounts: list[dict[str, Any]], requester: str, current: list[int],
+                     service_account: str) -> dict[str, Any]:
+    """Who owns a project's dashboard in the BI engine: the engine's service account, the person who asked for
+    this version, every person who decides on versions (rbac.yaml), and those who owned it before and still
+    work in the factory (an earlier requester keeps seeing what they asked for).
+
+    Ownership is the only way an UNPUBLISHED dashboard granted to roles opens to anyone but an admin (Superset
+    6.1, security/manager.py:2694-2707): its roles open it once it is published, at PROD. Without it Preview is
+    a 404 for the person who asked for the dashboard. It does not widen what its audience sees, and it is not
+    a grant of data: the charts' rows reach an owner through the dashboard, under the same row-level rules.
+    An owner may also edit the dashboard in Superset; the commit reads who did (Toolbox.superset_editors) and
+    records them as contributors, who may then not decide on that version.
+
+    Anyone else who owned it — an account outside rbac.yaml, one switched off, one that left the factory —
+    is no longer an owner, and is named."""
+    users = registry.rbac.users
+
+    def in_factory(username: str, capabilities: tuple[str, ...]) -> bool:
+        user = users.get(username)
+        return user is not None and user.type == "human" and any(
+            c in registry.rbac.roles[r].capabilities for r in user.roles if r in registry.rbac.roles for c in capabilities)
+
+    by_name = {a["username"]: a for a in accounts}
+    by_id = {a["id"]: a for a in accounts}
+    wanted = {service_account}
+    if requester in users and users[requester].type == "human":
+        wanted.add(requester)
+    wanted |= {u for u in by_name if in_factory(u, DECIDES)}
+    wanted |= {by_id[i]["username"] for i in current if i in by_id and in_factory(by_id[i]["username"], WORKS_IN_THE_FACTORY)}
+    kept = sorted(u for u in wanted if u in by_name and (u == service_account or by_name[u].get("active") is True))
+    ids = sorted(by_name[u]["id"] for u in kept)
+    dropped = sorted(by_id[i]["username"] if i in by_id else f"Superset user #{i}" for i in current if i not in ids)
+    return {"ids": ids, "owners": kept, "dropped": dropped}
 
 
 def apply_access(superset: SupersetAdapter, policy: PolicyEngine, dashboard_id: int, datasets: list,
@@ -764,7 +805,10 @@ class Toolbox:
         charts = {slot: chart for slot, chart in self.live_charts(engine).items() if slot in specified}
 
         filters = self.dashboards.native_filters(spec, engine["datasets"], charts, template)
+        owners = dashboard_owners(self.registry, self.superset.list_accounts(), ctx.identity.user,
+                                  self.superset.dashboard_owner_ids(engine["dashboard"]["id"]), self.superset.username)
         self.superset.update_dashboard(engine["dashboard"]["id"], {
+            "owners": owners["ids"],
             "dashboard_title": spec.dashboard.title,
             "slug": spec.dashboard.id,
             "position_json": json.dumps(self.dashboards.layout(spec, template, charts)),
@@ -774,8 +818,10 @@ class Toolbox:
         self.save_project(body)
         note["superset_assets"] = [{"type": "dashboard", "id": engine["dashboard"]["id"], "action": "updated",
                                     "charts": len(charts), "filters": [f["name"] for f in filters],
-                                    "template": f"{template.id}@{template.version}"}, *removed]
-        return {"dashboard": engine["dashboard"], "charts": len(charts), "filters": len(filters)}
+                                    "template": f"{template.id}@{template.version}",
+                                    "owners": owners["owners"], "no_longer_owners": owners["dropped"]}, *removed]
+        return {"dashboard": engine["dashboard"], "charts": len(charts), "filters": len(filters),
+                "owners": owners["owners"]}
 
     # ── who may open it, and which rows they see ────────────────────────────────────────────────────────────
     @staticmethod
@@ -845,6 +891,36 @@ class Toolbox:
             entry["in_step"] = not (entry["changed"] or entry["refused"] or entry["not_carried"])
             found.append(entry)
         return found
+
+    def superset_editors(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Who changed the dashboard, or one of its charts, in Superset since the engine last wrote it — by
+        account name, for the commit to record as contributors (a contributor may not decide on the version).
+
+        What Superset 6.1 keeps is the LAST person to change each object (`changed_by`), not a history: the
+        engine rewrites every chart and the dashboard at each apply, so whoever is named here changed it after
+        that. Two people editing one chart in turn leave only the second; the commit's own record of what was
+        taken is the rest of the story. The engine's own service account is not a person and is left out; an
+        account Superset no longer has is named by its id, so it still counts."""
+        engine = body.get("engine") or {}
+        dashboard_id = (engine.get("dashboard") or {}).get("id")
+        if not dashboard_id:
+            return {"dashboard": None, "charts": {}, "people": []}
+        found = self.superset.editors(dashboard_id)
+        names = {a["id"]: a["username"] for a in self.superset.list_accounts()}
+        service = self.superset.username
+
+        def person(user_id: Any) -> Optional[str]:
+            if user_id is None:
+                return None
+            name = names.get(user_id, f"Superset user #{user_id}")
+            return None if name == service else name
+
+        slots = {chart["id"]: slot for slot, chart in self.live_charts(engine).items()}
+        charts = {slots.get(chart_id, f"chart #{chart_id}"): who for chart_id, who in
+                  ((c, person(u)) for c, u in found.get("charts", {}).items()) if who}
+        on_dashboard = person(found.get("dashboard"))
+        return {"dashboard": on_dashboard, "charts": dict(sorted(charts.items())),
+                "people": sorted(set(charts.values()) | ({on_dashboard} if on_dashboard else set()))}
 
     def dashboard_differences(self, body: dict[str, Any]) -> list[str]:
         """What a person changed on the dashboard ITSELF, in Superset's dashboard editor, that a specification

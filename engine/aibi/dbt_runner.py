@@ -104,6 +104,26 @@ class DbtRunner:
         return None
 
 
+BUILD_STATUS = "build-status.json"
+
+
+def build_status(prod_state_dir: Path) -> dict[str, Any]:
+    """The last production build, as the dbt-runner wrote it (aibi/dbt_build.py), pass or fail: what /health
+    and the Data models page report. A volume with artifacts but no status file was built before the file
+    existed; that is said, not read as a pass."""
+    path = prod_state_dir / BUILD_STATUS
+    try:
+        found = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    except ValueError:
+        return {"status": "unknown", "reason": f"{path} is not valid JSON"}
+    if found is None:
+        built = (prod_state_dir / "manifest.json").exists()
+        return {"status": "unknown",
+                "reason": ("the production build left no status file: it ran before builds wrote one"
+                           if built else "no production build has published anything yet")}
+    return found
+
+
 def semantic_layer(target_dir: Path, registry_metric_keys: list[str]) -> dict[str, Any]:
     """What dbt's OWN semantic layer defines (semantic_manifest.json), set beside SharpSight's registry.
 
@@ -136,7 +156,8 @@ def lineage_from_artifacts(target_dir: Path, environment: str) -> list[dict[str,
             continue
         for parent in node.get("depends_on", {}).get("nodes", []):
             tests_by_model.setdefault(parent, []).append(
-                {"name": node.get("name"), "unique_id": unique_id, "status": outcomes.get(unique_id, "not run")})
+                {"name": node.get("name"), "unique_id": unique_id, "status": outcomes.get(unique_id, "not run"),
+                 "description": node.get("description") or ""})
 
     found: list[dict[str, Any]] = []
     for unique_id, node in nodes.items():

@@ -133,28 +133,64 @@ def test_a_generated_model_cannot_read_what_its_requester_cannot(registry, polic
 
 # ── approvals ───────────────────────────────────────────────────────────────────────────────────────────────
 def test_who_may_approve_what(policy):
+    """ADR 0026: the reviewer approves, for UAT and for PROD; the release manager publishes and approves
+    nothing; the developer does neither."""
     reviewer, manager = policy.identify("lead.reviewer"), policy.identify("release.manager")
     policy.require_approver(reviewer, "UAT", "dev.user")
-    policy.require_approver(manager, "PROD", "dev.user")
-    with pytest.raises(PolicyError, match="bi.approve_prod"):
-        policy.require_approver(reviewer, "PROD", "dev.user")
+    policy.require_approver(reviewer, "PROD", "dev.user")
+    policy.require_publisher(manager, "dev.user", prod_approver="lead.reviewer")
+    for target in ("UAT", "PROD"):
+        with pytest.raises(PolicyError, match=f"bi.approve_{target.lower()}"):
+            policy.require_approver(manager, target, "dev.user")
     with pytest.raises(PolicyError, match="bi.approve_uat"):
         policy.require_approver(policy.identify("dev.user"), "UAT", "dev.user")
+    with pytest.raises(PolicyError, match="bi.publish"):
+        policy.require_publisher(reviewer, "dev.user")
 
 
-def test_the_requester_cannot_approve_their_own_dashboard_for_production(policy):
+def test_the_requester_cannot_approve_their_own_dashboard_at_either_gate(policy):
+    reviewer = policy.identify("lead.reviewer")
+    for target in ("UAT", "PROD"):
+        with pytest.raises(PolicyError, match="second person"):
+            policy.require_approver(reviewer, target, "lead.reviewer")
+        # nor anyone who saved its draft
+        with pytest.raises(PolicyError, match="saved a draft"):
+            policy.require_approver(reviewer, target, "dev.user", contributors=["dev.user", "lead.reviewer"])
+
+
+def test_the_publisher_is_neither_a_maker_nor_the_prod_approver(policy):
+    manager = policy.identify("release.manager")
     with pytest.raises(PolicyError, match="second person"):
-        policy.require_approver(policy.identify("release.manager"), "PROD", "release.manager")
+        policy.require_publisher(manager, "release.manager")
+    with pytest.raises(PolicyError, match="saved a draft"):
+        policy.require_publisher(manager, "dev.user", contributors=["release.manager"])
+    with pytest.raises(PolicyError, match="another person must publish"):
+        policy.require_publisher(manager, "dev.user", prod_approver="release.manager")
+
+
+def test_four_eyes_cannot_be_switched_off(registry_copy):
+    path = registry_copy / "policies.yaml"
+    policies = yaml.safe_load(path.read_text(encoding="utf-8"))
+    policies["deployment"]["four_eyes_for_prod"] = False
+    path.write_text(yaml.safe_dump(policies), encoding="utf-8")
+    policy = PolicyEngine(Registry(registry_copy))
+    values = policy.policy_values()
+    assert values["four_eyes_for_prod"] is True and "four_eyes_for_prod" in values["overrides_ignored"][0]
+    with pytest.raises(PolicyError, match="second person"):
+        policy.require_approver(policy.identify("lead.reviewer"), "PROD", "lead.reviewer")
 
 
 def test_the_ai_can_never_approve(registry_copy):
     path = registry_copy / "security" / "rbac.yaml"
     rbac = yaml.safe_load(path.read_text(encoding="utf-8"))
-    rbac["users"]["sharpsight-ai"]["roles"] = ["bi_release_manager"]        # even handed every capability
+    # even handed every capability that decides
+    rbac["users"]["sharpsight-ai"]["roles"] = ["bi_reviewer", "bi_release_manager"]
     path.write_text(yaml.safe_dump(rbac), encoding="utf-8")
     policy = PolicyEngine(Registry(registry_copy))
     with pytest.raises(PolicyError, match="only a person"):
         policy.require_approver(policy.identify("sharpsight-ai"), "UAT", "dev.user")
+    with pytest.raises(PolicyError, match="only a person"):
+        policy.require_publisher(policy.identify("sharpsight-ai"), "dev.user")
 
 
 # ── who a dashboard is for, and which rows they see ─────────────────────────────────────────────────────────

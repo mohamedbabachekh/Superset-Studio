@@ -8,9 +8,16 @@ Two things never enter it:
     usually hold one;
   · a row of data — callers pass counts and column names. Should a list of rows arrive anyway, under a key
     that names it for what it is, it is replaced by its length.
+
+Each record also says WHICH WAY the request came (ADR 0026): `Superset` — a person signed in there, named by
+the token Superset holds — or `command line`, whose token may name anyone. The API sets it once per request
+(`CHANNEL`), so every record written while answering carries it, including those the lifecycle and the
+deployer write without knowing there is an API above them. A record written by the engine on its own (a
+start, a refresh) has none.
 """
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import re
@@ -27,6 +34,8 @@ _SECRET_KEY = re.compile(r"pass(word|wd|phrase)|pwd|secret|token|dsn|authorizati
 _PASS_KEY = re.compile(r"^pass$", re.I)
 _ROW_KEYS = {"rows", "data", "sample", "records", "result_rows"}
 _GENESIS = "0" * 64
+# the way the request being answered came in: set by the API for each request, read by every record it writes
+CHANNEL: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("audit_channel", default=None)
 
 
 class AuditLog:
@@ -76,12 +85,15 @@ class AuditLog:
                validation: Optional[dict[str, Any]] = None, deployment: Optional[dict[str, Any]] = None,
                outcome: str = "ok", detail: Optional[dict[str, Any]] = None,
                duration_ms: Optional[int] = None, metrics: Optional[list[str]] = None,
-               visual_qa: Optional[dict[str, Any]] = None, git_commit: Optional[str] = None) -> dict[str, Any]:
+               visual_qa: Optional[dict[str, Any]] = None, git_commit: Optional[str] = None,
+               channel: Optional[str] = None, version: Optional[str] = None,
+               sha256: Optional[str] = None) -> dict[str, Any]:
         body = {
             "timestamp": utcnow(),
             "action": action,
             "actor": actor,                 # ai · human · system
             "user": user,                   # on whose behalf
+            "channel": channel or CHANNEL.get(),  # Superset · command line · none, for the engine's own acts
             "ai_model": ai_model,
             "request_id": request_id,
             "project_id": project_id,
@@ -93,6 +105,9 @@ class AuditLog:
             "validation": validation,
             "visual_qa": visual_qa,         # what the render showed and what the visual checks found
             "git_commit": git_commit,       # the commit the action made, or acted on
+            # the version a decision was about, and the package it named: what was decided is what was shown
+            "version": version,
+            "sha256": sha256,
             "deployment": deployment,
             "outcome": outcome,
             "duration_ms": duration_ms,

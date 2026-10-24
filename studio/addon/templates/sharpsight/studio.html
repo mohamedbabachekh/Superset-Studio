@@ -8,14 +8,23 @@
   needs. When the address leaves /sharpsight/, this page takes itself away and gives the root its height back.
 
   The CSRF token is rendered here, from Flask's own helper, because the Studio writes: a draft, a commit, a
-  picture. The extension's API refuses a write without it (csrf_exempt = False, measured). If the helper is
+  decision. The extension's API refuses a write without it (csrf_exempt = False, measured). If the helper is
   not there, the script asks Superset's own endpoint for one instead.
+
+  What the workspace is told about the person and the page:
+    data-user     who is signed in — shown, never sent: the engine reads the person from Superset's session
+    data-locale   the language Superset speaks to this person, for the Studio's own labels
+    data-review   « 1 » when the page was opened from « Waiting on you » (?review=1): the Review panel shows first
+    #sharpsight-links   the SharpSight entries this person may open, as JSON. In a <script type="application/json">
+                  written with |tojson, which escapes <, >, & and ': a label holding a quote or a « </script> »
+                  stays text, where a single-quoted attribute written with |safe could be closed by one.
 #}
 {% extends "superset/spa.html" %}
 
 {% block head_css %}
   {{ super() }}
   <link rel="stylesheet" href="{{ sharpsight_assets }}/studio.css">
+  <link rel="stylesheet" href="{{ sharpsight_assets }}/review.css">
 {% endblock %}
 
 {% block body %}
@@ -25,10 +34,11 @@
   </style>
   <div id="app" data-bootstrap="{{ bootstrap_data }}"></div>
   <main id="sharpsight-studio" data-project="{{ sharpsight_project }}" data-user="{{ sharpsight_user }}"
-        data-links='{{ sharpsight_links | safe }}'
+        data-locale="{{ sharpsight_locale }}" data-review="{{ '1' if sharpsight_review else '0' }}"
         data-csrf="{{ csrf_token() if csrf_token is defined else '' }}">
     <div style="padding: 24px; color: #5B6472;">Opening {{ sharpsight_project }}…</div>
   </main>
+  <script type="application/json" id="sharpsight-links">{{ sharpsight_links | tojson }}</script>
 {% endblock %}
 
 {% block tail_js %}
@@ -38,7 +48,7 @@
     (function () {
       function leave() {
         if (location.pathname.indexOf('/sharpsight/') === 0) return;
-        ['sharpsight-studio', 'sharpsight-page-style'].forEach(function (id) {
+        ['sharpsight-studio', 'sharpsight-page-style', 'sharpsight-links'].forEach(function (id) {
           var el = document.getElementById(id); if (el) el.remove();
         });
       }

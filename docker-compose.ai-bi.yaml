@@ -125,6 +125,10 @@ services:
       AIBI_SUPERSET_PASSWORD: "${AIBI_SUPERSET_PASSWORD}"
       AIBI_API_TOKEN: "${AIBI_API_TOKEN:?run ai-bi.sh once: it writes the engine's secrets into .env}"
       AIBI_SUPERSET_GATEWAY_TOKEN: "${AIBI_SUPERSET_GATEWAY_TOKEN:?run ai-bi.sh once: it writes the engine's secrets into .env}"
+      # the token the routes that DECIDE are answered for, and no other route (ADR 0026, SUPERSET_DECIDE). Empty
+      # until ai-bi.sh has written it: the engine then answers no decision from Superset, and the command line
+      # still decides. It is not « :? » on purpose, so a .env written before it does not stop the whole kit.
+      AIBI_SUPERSET_DECISION_TOKEN: "${AIBI_SUPERSET_DECISION_TOKEN:-}"
       # Which model reads a request. `none` (the default) is the deterministic planner — it calls nobody.
       # `claude` or `openai` put a model in front of it (aibi/llm.py); the key stays here, out of the image.
       AIBI_LLM_PROVIDER: "${AIBI_LLM_PROVIDER:-none}"
@@ -183,15 +187,18 @@ services:
       SHARPSIGHT_DBT_DOCS_DIR: /app/sharpsight/dbt-docs
       SHARPSIGHT_RBAC_FILE: /app/sharpsight/rbac.yaml
       # The extension's backend runs inside Superset and asks the engine, for the person signed in to Superset.
-      # That makes Superset a gateway (accepted on 2026-10-04, for validate and commit only). It holds a token of
-      # its OWN, not the one the command line uses: the engine accepts it for four calls — the projects, a
-      # validation, a commit, a run, and what the Studio does — and refuses it everywhere else, approvals first
-      # (aibi/main.py, SUPERSET_MAY).
+      # That makes Superset a gateway. It holds two tokens of its OWN, neither the one the command line uses.
+      # The gateway token is answered for what a developer does — the projects, the Studio and its draft, a
+      # commit, a run, the governed lists, lineage, a new dashboard, the Studio mode — and refused everywhere
+      # else (aibi/main.py, SUPERSET_MAY). The decision token is answered for approve, send back and publish
+      # only (SUPERSET_DECIDE), and the extension sends it only for a person holding can_decide, from a page of
+      # this Superset (ADR 0026). Neither reaches restore, the audit trail, the people sync or deploy.
       SHARPSIGHT_ENGINE_URL: "http://sharpsight-ai-bi:8080"
       SHARPSIGHT_ENGINE_TOKEN: "${AIBI_SUPERSET_GATEWAY_TOKEN:?run ai-bi.sh once: it writes the engine's secrets into .env}"
+      SHARPSIGHT_DECISION_TOKEN: "${AIBI_SUPERSET_DECISION_TOKEN:-}"
       # the bundle Superset may load: its checksum, said HERE and not in the folder the bundle is in — whoever
       # could replace the bundle there could replace a checksum beside it (written by studio/extension/build.py)
-      SHARPSIGHT_EXTENSION_SHA256: "4bdb7169cc9653829c759a33d7c7873740ce1fd7a4249b900fdf444c2e6a12bb"
+      SHARPSIGHT_EXTENSION_SHA256: "b673a5d2cd1a0771c4b685ce54feeababc7ca7b7dafd08226d7594a19d1de19a"
       SHARPSIGHT_EXTENSIONS_DIR: /app/sharpsight/extensions
       # the Studio's own stylesheet and script, read as they are in the repository: no build step, no Node
       SHARPSIGHT_STUDIO_DIR: /app/sharpsight/studio

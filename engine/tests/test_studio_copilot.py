@@ -7,6 +7,8 @@ understand, rather than guessing.
 """
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from aibi.copilot import Copilot, diff
@@ -107,31 +109,27 @@ def test_a_chart_taken_off_the_dashboard_is_parked_in_its_section(copilot, spec,
 
 
 def test_a_mandatory_slot_is_not_taken_off(copilot, spec, template, dev):
+    """Refused with the sentence the save gives, and not counted as a change: an Apply of « it stays »
+    would apply nothing."""
     proposal = copilot.propose("remove the trend", spec, template, dev)
-    assert DashboardSpec(**proposal.spec).component("trend_1") is not None
-    assert "mandatory" in proposal.changes[0].says
+    assert not proposal.changes and proposal.understood is False
+    assert any("mandatory" in said for said in proposal.unresolved), proposal.unresolved
 
 
-def test_it_widens_a_chart_into_the_columns_its_row_is_not_using(copilot, spec, template, dev):
-    proposal = copilot.propose("make the trend wider", spec, template, dev)
-    rows = DashboardSpec(**proposal.spec).layout
-    trend = next(row for row in rows if row.row == "trend")
-    # the distribution slot holds no chart on this dashboard, so the trend grows into its columns
-    assert [(p.id, p.width) for p in trend.slots] == [("trend_1", 9)]
-    assert proposal.problems == []
+@pytest.mark.parametrize("asked", ["make the trend wider", "make kpi_1 narrower", "make the ranking taller"])
+def test_a_width_or_a_height_is_refused_in_words(copilot, spec, template, dev, asked):
+    """Visual QA measures every chart against the template's widths and heights (ADR 0026): a proposal that
+    changed one would be refused at the commit, after the person applied it."""
+    proposal = copilot.propose(asked, spec, template, dev)
+    assert not proposal.changes and proposal.understood is False
+    assert any("widths and heights follow the template" in said for said in proposal.unresolved)
 
 
-def test_it_widens_a_chart_by_taking_from_its_neighbour(copilot, spec, template, dev):
-    proposal = copilot.propose("make kpi_1 wider", spec, template, dev)
-    kpis = next(row for row in DashboardSpec(**proposal.spec).layout if row.row == "kpis")
-    assert [(p.id, p.width) for p in kpis.slots] == [("kpi_1", 4), ("kpi_2", 2)]
-
-
-def test_a_width_the_template_will_not_allow_is_refused_with_its_reason(copilot, spec, template, dev):
-    narrow = copilot.propose("make kpi_1 narrower", spec, template, dev)   # a kpi may not go below 2
-    narrow = copilot.propose("make kpi_1 narrower", DashboardSpec(**narrow.spec), template, dev)
-    assert not narrow.changes
-    assert any("already the smallest width" in said for said in narrow.unresolved), narrow.unresolved
+def test_a_row_is_moved_when_the_save_would_accept_it(copilot, spec, template, dev):
+    proposal = copilot.propose("move the ranking up", spec, template, dev)
+    assert proposal.changes and proposal.problems == [], (proposal.unresolved, proposal.problems)
+    rows = [row.row for row in DashboardSpec(**proposal.spec).layout]
+    assert rows.index("breakdown") < rows.index("trend")
 
 
 def test_a_question_is_answered_from_the_registry_and_changes_nothing(copilot, spec, template, dev):
@@ -257,3 +255,137 @@ def test_a_chart_on_a_row_the_layout_dropped_gets_that_row_back(copilot, templat
                                            "slots": [{"id": "trend_1", "width": 12}]}]})
     proposal = copilot.compose("kpi_2", "cem.active_users", None, None, None, no_kpis, template, dev)
     assert [row["row"] for row in proposal.spec["layout"]] == ["kpis", "trend"]
+
+
+# ── what it offers, and what it says when it does not understand ───────────────────────────────────────────
+# A chip the copilot does not act on is a button that does nothing. Every suggestion is read back through
+# propose(), on every template, on dashboards empty, half full and full, and must change something.
+
+def _filled(copilot, template, dev, every: bool) -> DashboardSpec:
+    """A dashboard on `template` with a chart on the first slot of each purpose, or on every slot it can."""
+    spec = DashboardSpec(dashboard={"id": f"probe-{template.id}", "template": template.id, "title": "Probe"},
+                         components=[])
+    seen: set[str] = set()
+    for row in template.layout:
+        for place in row.slots:
+            purpose = template.slots[place.id].purpose
+            if not every and purpose in seen:
+                continue
+            for metric in copilot.registry.metrics:
+                made = copilot.compose(place.id, metric, None, None, None, spec, template, dev)
+                if made.changes and not made.unresolved:
+                    spec = DashboardSpec(**made.spec)
+                    seen.add(purpose)
+                    break
+    return spec
+
+
+def _projects(copilot, registry, dev):
+    for template in registry.templates.values():
+        yield template, "empty", DashboardSpec(
+            dashboard={"id": f"empty-{template.id}", "template": template.id, "title": "Empty"}, components=[])
+        yield template, "one of each", _filled(copilot, template, dev, every=False)
+        full = _filled(copilot, template, dev, every=True)
+        yield template, "full", full
+        # the same dashboard once its suggestions were taken: weekly, top 5, compact, ascending, renamed
+        taken = full
+        for asked in copilot.examples(full, template, dev):
+            made = copilot.propose(asked, taken, template, dev)
+            if made.spec:
+                taken = DashboardSpec(**made.spec)
+        yield template, "suggestions taken", taken
+    yield registry.template("executive"), "cem-qoe", DashboardSpec(**SPEC)
+
+
+def test_every_suggestion_is_a_phrasing_it_acts_on(copilot, registry, dev):
+    checked = 0
+    for template, name, spec in _projects(copilot, registry, dev):
+        for identity in (dev, None):
+            offered = copilot.examples(spec, template, identity)
+            assert 2 <= len(offered) <= 6, (template.id, name, offered)
+            for asked in offered:
+                made = copilot.propose(asked, spec, template, dev)
+                assert made.changes, (template.id, name, asked, made.unresolved)
+                assert made.understood is True and made.spec is not None
+                checked += 1
+    assert checked > 50
+
+
+def test_no_suggestion_is_a_question_or_a_layout_move(copilot, registry, dev):
+    """A question changes nothing, and widths, heights and parking are not offered by the Studio today."""
+    for template, name, spec in _projects(copilot, registry, dev):
+        for asked in copilot.examples(spec, template, dev):
+            assert not re.search(r"\b(what|wider|narrower|taller|shorter|remove|move)\b", asked), (name, asked)
+
+
+def test_a_suggestion_already_true_of_the_dashboard_is_not_offered(copilot, spec, template, dev):
+    weekly = DashboardSpec(**copilot.propose("make the trend weekly", spec, template, dev).spec)
+    offered = copilot.examples(weekly, template, dev)
+    assert "make the trend weekly" not in offered and "make the trend monthly" in offered
+    again = copilot.propose("make the trend weekly", weekly, template, dev)
+    assert not again.changes and again.understood is False
+
+
+def test_a_refusal_carries_no_changes_and_says_what_can_be_asked(copilot, spec, template, dev):
+    from fastapi.encoders import jsonable_encoder
+
+    proposal = copilot.propose("make it look nicer and add sparkles", spec, template, dev)
+    for sent in (proposal.model_dump(mode="json"), jsonable_encoder(proposal)):
+        assert sent["understood"] is False
+        assert "changes" not in sent and "spec" not in sent
+        assert len(sent["examples"]) >= 2
+        assert sent["unresolved"], "the reason is said"
+    # and each example offered with the refusal is itself understood
+    for asked in proposal.examples:
+        assert copilot.propose(asked, spec, template, dev).changes, asked
+
+
+def test_a_proposal_that_changes_something_is_sent_whole(copilot, spec, template, dev):
+    sent = copilot.propose("make the trend weekly", spec, template, dev).model_dump(mode="json")
+    assert sent["understood"] is True and sent["changes"] and sent["spec"]
+    assert sent["plan"] == "trend_1: time grain P1W"
+
+
+def test_an_answer_is_understood_and_changes_nothing(copilot, spec, template, dev):
+    sent = copilot.propose("what is the QoE Score?", spec, template, dev).model_dump(mode="json")
+    assert sent["understood"] is True and sent["answer"] and sent["changes"] == []
+    unanswered = copilot.propose("what is this?", spec, template, dev)
+    assert unanswered.understood is False and len(unanswered.examples) >= 2
+
+
+def test_the_map_is_named_the_way_people_name_it(copilot, registry, dev):
+    template = registry.template("executive")
+    on_map = copilot.compose("map_1", "cem.qoe_score", None, None, None, DashboardSpec(**SPEC), template, dev)
+    assert on_map.changes, on_map.unresolved
+    proposal = copilot.propose("rename the map to Where QoE is low", DashboardSpec(**on_map.spec), template, dev)
+    assert [c.slot for c in proposal.changes] == ["map_1"]
+
+
+# ── the inspector's alterations, shown under their own field ────────────────────────────────────────────────
+
+def test_an_accepted_metric_type_and_breakdown_say_so_under_each_field(copilot, spec, template, dev):
+    proposal = copilot.alter("ranking_1", {"metric": "cem.active_users", "type": "table", "dimension": "rat"},
+                             spec, template, dev)
+    assert proposal.understood is True, proposal.unresolved
+    inline = proposal.model_dump(mode="json")["inline"]
+    assert inline["metric"]["before"] == "cem.qoe_score" and inline["metric"]["after"] == "cem.active_users"
+    assert inline["metric"]["accepted"] is True and "measures Active Users" in inline["metric"]["says"]
+    assert inline["type"]["before"] == "bar" and inline["type"]["after"] == "table" and inline["type"]["accepted"]
+    assert inline["dimension"]["after"] == "rat" and "broken down by rat" in inline["dimension"]["says"]
+    assert {c.field for c in proposal.changes} == {"metric", "type", "dimension"}
+
+
+def test_a_refused_field_says_why_under_that_field(copilot, spec, template, dev):
+    proposal = copilot.alter("trend_1", {"type": "pie", "metric": "cem.active_users"}, spec, template, dev)
+    # the metric is taken and the kind is not: the proposal stands, and the kind says why beside it
+    assert proposal.understood is True
+    assert proposal.inline["type"].accepted is False and "accepts line, area" in proposal.inline["type"].says
+    assert proposal.inline["metric"].accepted is True
+    sent = copilot.alter("trend_1", {"type": "pie"}, spec, template, dev).model_dump(mode="json")
+    assert sent["understood"] is False and "changes" not in sent
+    assert sent["inline"]["type"]["accepted"] is False and sent["inline"]["type"]["before"] == "line"
+
+
+def test_clearing_a_breakdown_is_shown_under_the_breakdown(copilot, spec, template, dev):
+    cleared = copilot.alter("ranking_1", {"dimension": ""}, spec, template, dev)
+    assert cleared.inline["dimension"].before == "region" and cleared.inline["dimension"].after is None

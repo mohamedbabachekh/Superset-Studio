@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 import prison
 
+from .layout import materialise, widths
 from .models import ComponentOptions, DashboardSpec, TemplateDef, ValidationReport
 from .superset_adapter import sign_in
 
@@ -308,11 +309,16 @@ class VisualQaAgent:
         spill = [slot for slot, r in boxes if r["x"] + r["w"] > render.width + 1]
         report.add("visual", "nothing is wider than the page", "fail" if spill else "pass", view, ", ".join(spill))
 
-        # layout consistency: a template row is one line of equal-height cards, in the template's order
+        # layout consistency: a row is one line of equal-height cards, in the order of the layout in force.
+        # The rows, their order, the charts on each and the widths they are owed are aibi/layout.py's
+        # `materialise` — the rule the canvas is drawn from and the save checks — so what this measures
+        # against is what a person was offered, never a second reading of the template.
+        drawn_rows = materialise(spec, template, held=charts)
+        heights = {row.row: row.height for row in template.layout}
         problems = []
         previous_bottom = -1
         gaps: list[tuple[str, int]] = []
-        for row in template.layout:
+        for row in drawn_rows:
             rects = [by_chart[charts[p.id]["id"]]["rect"] for p in row.slots
                      if p.id in charts and charts[p.id]["id"] in by_chart]
             if not rects:
@@ -329,7 +335,7 @@ class VisualQaAgent:
             if max(r["h"] for r in rects) - min(r["h"] for r in rects) > 2:
                 problems.append(f"row {row.row}: cards differ in height")
             if [r["x"] for r in rects] != sorted(r["x"] for r in rects):
-                problems.append(f"row {row.row}: cards are not in the template's order")
+                problems.append(f"row {row.row}: cards are not in the layout's order")
             if min(r["y"] for r in rects) < previous_bottom - 1:
                 problems.append(f"row {row.row}: starts above the end of the row before it")
             previous_bottom = max(r["y"] + r["h"] for r in rects)
@@ -356,29 +362,32 @@ class VisualQaAgent:
                        code="whitespace" if holes else None, coverage=round(cover, 3))
 
             # Template violations: what is on the page against what the template says goes where — each
-            # card's width in grid columns, its row's height, and the kind of chart its slot accepts.
-            from .dashboard_agent import DashboardAgent
-
+            # card's width in grid columns (`layout.widths`: the template's, an empty slot's columns given to
+            # its neighbours), its row's height (the template's), and the kind of chart its slot accepts.
             violations = []
             unit, columns = template.grid.row_unit_px, template.grid.columns
-            for row in template.layout:
-                filled = [p for p in row.slots if p.id in charts]
-                if not filled:
-                    continue
-                widths = dict(zip((p.id for p in filled),
-                                  DashboardAgent._widths(row.slots, filled, template.responsive.collapse_empty_slots)))
-                for placement in filled:
+            owed = widths(template, charts)
+            home = {p.id: row.row for row in template.layout for p in row.slots}
+            for row in drawn_rows:
+                if row.row not in heights:
+                    violations.append(f"row {row.row} is not one of {template.id}'s rows")
+                height = heights.get(row.row, row.height)
+                for placement in row.slots:
+                    if home.get(placement.id, row.row) != row.row:
+                        violations.append(f"{placement.id} is on row {row.row}, the template puts it on row "
+                                          f"{home[placement.id]}")
                     card = by_chart.get(charts[placement.id]["id"])
-                    if card is None:
+                    if card is None or placement.id not in template.slots:
                         continue
                     rect, slot = card["rect"], template.slots[placement.id]
                     drawn = rect["w"] / max(1, right - left) * columns
-                    if abs(drawn - widths[placement.id]) > 0.35:
+                    width = owed.get(placement.id, placement.width)
+                    if abs(drawn - width) > 0.35:
                         violations.append(f"{placement.id} is {drawn:.1f} columns wide, the template gives it "
-                                          f"{widths[placement.id]}")
-                    if abs(rect["h"] - row.height * unit) > 2:
+                                          f"{width}")
+                    if abs(rect["h"] - height * unit) > 2:
                         violations.append(f"{placement.id} is {rect['h']} px high, row {row.row} is "
-                                          f"{row.height * unit} px in the template")
+                                          f"{height * unit} px in the template")
                     accepted = {self.engine_types[k] for k in slot.accepts if k in self.engine_types}
                     if accepted and card.get("viz_type") and card["viz_type"] not in accepted:
                         violations.append(f"{placement.id} shows a {card['viz_type']}; the slot accepts "

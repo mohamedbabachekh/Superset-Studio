@@ -6,15 +6,28 @@ here, not on a customer's screen.
 
 Where a dataset physically lives is NOT in these files. It is read from dbt's own manifest, so the registry
 cannot drift from what dbt built.
+
+A registry is never half-replaced. `reload()` builds a whole new one beside the one in service, cross-checks
+it, and swaps it in only when it holds together; a broken edit leaves the service on what it had. And
+`python -m aibi.registry --check` does the same load in a one-shot process, so an engineer reads the error in
+seconds without stopping the engine.
 """
 from __future__ import annotations
 
+import argparse
 import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
+import sqlglot
 import yaml
 from pydantic import ValidationError
+from sqlglot import exp
 
 from .models import DatasetDef, DesignTokens, MetricDef, Rbac, TemplateDef, Visualization
 
@@ -31,6 +44,18 @@ def _load(path: Path) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise RegistryError(f"{path.name}: expected a mapping at the top")
     return doc
+
+
+def expression_columns(expression: str) -> tuple[list[str], Optional[str]]:
+    """The columns a metric's SQL expression names, read as a tree — a function's name or a word inside a
+    string is not a column — and why it could not be read, when it could not."""
+    try:
+        tree = sqlglot.parse_one(expression, read="postgres")
+    except sqlglot.errors.ParseError as exc:
+        return [], str(exc).splitlines()[0]
+    if tree is None:
+        return [], "it is empty"
+    return list(dict.fromkeys(column.name for column in tree.find_all(exp.Column))), None
 
 
 def _explain(path: Path, exc: ValidationError) -> RegistryError:
@@ -57,10 +82,31 @@ class Registry:
         self.lexicon: dict[str, Any] = {}
         self.policies: dict[str, Any] = {}
         self.compatibility: dict[str, Any] = {}
-        self.reload()
+        # where each metric was read from, so that a problem names the file a person has to open
+        self.files: dict[str, str] = {}
+        # every model and seed name in dbt's production manifest; None when there is no manifest to ask, in
+        # which case a metric's dbt_models cannot be checked and are not (a unit test, or a first start)
+        self.dbt_nodes: Optional[set[str]] = None
+        self._load()
 
     # ── loading ─────────────────────────────────────────────────────────────────────────────────────────────
-    def reload(self) -> None:
+    def reload(self) -> dict[str, Any]:
+        """Read the files again, as a NEW registry, and take its content only if it holds together.
+
+        The new registry is a whole object: if a file is broken its constructor raises and this one is not
+        touched, so the service keeps answering with what it had. Its content is then moved into this object
+        rather than the object being replaced, because every agent holds a reference to this one."""
+        candidate = Registry(self.registry_dir, generated_dir=self.generated_dir,
+                             prod_manifest=self.prod_manifest, default_schema=self.default_schema)
+        self.__dict__.update(candidate.__dict__)
+        return self.summary()
+
+    def summary(self) -> dict[str, Any]:
+        return {"datasets": len(self.datasets), "metrics": len(self.metrics), "templates": len(self.templates),
+                "generated_datasets": sum(1 for d in self.datasets.values() if d.generated_by),
+                "dbt_manifest": str(self.prod_manifest) if self.dbt_nodes is not None else None}
+
+    def _load(self) -> None:
         root = self.registry_dir
         self.datasets = {}
         for path in sorted((root / "datasets").glob("*.yaml")):
@@ -77,6 +123,7 @@ class Registry:
             except ValidationError as exc:
                 raise _explain(path, exc) from exc
             self.metrics[metric.id] = metric
+            self.files[metric.id] = f"metrics/{path.name}"
 
         self.templates = {}
         for path in sorted((root / "templates").glob("*.yaml")):
@@ -115,10 +162,15 @@ class Registry:
         """Each dbt-backed dataset's schema, from the production manifest."""
         schemas: dict[str, str] = {}
         if self.prod_manifest and self.prod_manifest.exists():
-            manifest = json.loads(self.prod_manifest.read_text(encoding="utf-8"))
+            try:
+                manifest = json.loads(self.prod_manifest.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise RegistryError(f"{self.prod_manifest}: dbt's manifest is not valid JSON — {exc}") from exc
+            self.dbt_nodes = set()
             for node in manifest.get("nodes", {}).values():
                 if node.get("resource_type") in ("model", "seed"):
                     schemas[node.get("alias") or node["name"]] = node["schema"]
+                    self.dbt_nodes.update({node["name"], node.get("alias") or node["name"]})
         for dataset in self.datasets.values():
             if dataset.db_schema is None:
                 dataset.db_schema = schemas.get(dataset.source_model, self.default_schema)
@@ -126,14 +178,28 @@ class Registry:
     def _cross_check(self) -> None:
         problems: list[str] = []
         for metric in self.metrics.values():
+            where = f"{self.files.get(metric.id, 'metrics')}: metric {metric.id}"
+            named, unreadable = expression_columns(metric.expression)
+            if unreadable:
+                problems.append(f"{where}: its expression is not SQL the engine can read — {unreadable}")
             for ds_id in metric.lineage.datasets:
                 dataset = self.datasets.get(ds_id)
                 if dataset is None:
-                    problems.append(f"metric {metric.id}: lineage names an unknown dataset {ds_id}")
+                    problems.append(f"{where}: lineage names an unknown dataset {ds_id}")
                     continue
                 for column in metric.lineage.columns:
                     if column not in dataset.columns:
-                        problems.append(f"metric {metric.id}: column {column} is not in {ds_id}")
+                        problems.append(f"{where}: column {column} is not in {ds_id}")
+                # The expression is what Superset runs on the dataset: a column it names that the dataset lacks
+                # is an error on a dashboard, so it is an error here, at load.
+                for column in named:
+                    if column not in dataset.columns:
+                        problems.append(f"{where}: its expression names {column}, which is not a column of {ds_id}")
+            if self.dbt_nodes is not None:
+                for model in metric.lineage.dbt_models:
+                    if model not in self.dbt_nodes:
+                        problems.append(f"{where}: lineage names dbt model {model}, which is not in dbt's "
+                                        f"production manifest ({self.prod_manifest})")
         for dataset in self.datasets.values():
             for name in dataset.grain + dataset.join_keys + [c for c in (dataset.time_column,) if c]:
                 if name not in dataset.columns:
@@ -249,3 +315,66 @@ class Registry:
             raise RegistryError(f"{dataset_id} is not a generated dataset")
         (self.generated_dir / f"{dataset_id}.yaml").unlink(missing_ok=True)
         del self.datasets[dataset_id]
+
+
+# ── the one-shot check ──────────────────────────────────────────────────────────────────────────────────────
+def _parse_dbt(project_dir: Path) -> Optional[str]:
+    """`dbt parse` on a copy of the governed project: what is wrong with its YAML or its Jinja, without a
+    database. The profile reads its connection from the environment, so a placeholder is given for anything
+    unset — parse never connects. Returns dbt's own words when it fails, None when it parses."""
+    work = Path(tempfile.mkdtemp(prefix="dbt-check-")) / "dbt"
+    try:
+        shutil.copytree(project_dir, work, ignore=shutil.ignore_patterns("target", "logs", "dbt_packages",
+                                                                         ".user.yml", "__pycache__"))
+        env = {"DBT_HOST": "unused", "DBT_USER": "unused", "DBT_PASSWORD": "unused", "DBT_DBNAME": "unused",
+               **os.environ, "DBT_SEND_ANONYMOUS_USAGE_STATS": "false", "DO_NOT_TRACK": "1"}
+        done = subprocess.run(["dbt", "--no-use-colors", "parse", "--project-dir", str(work),
+                               "--profiles-dir", str(work / "profiles")],
+                              cwd=str(work), env=env, capture_output=True, text=True, timeout=180)
+        if done.returncode != 0:
+            return "\n".join(((done.stdout or "") + (done.stderr or "")).splitlines()[-15:])
+        return None
+    except FileNotFoundError:
+        return "dbt is not installed where this check runs"
+    finally:
+        shutil.rmtree(work.parent, ignore_errors=True)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m aibi.registry",
+                                     description="Load the governed registries the way the engine does, and say "
+                                                 "whether they hold together.")
+    parser.add_argument("--check", action="store_true",
+                        help="load and cross-check; print the problem and exit 1 when there is one")
+    parser.add_argument("--dbt", action="store_true", help="also parse the governed dbt project")
+    args = parser.parse_args(argv)
+    if not args.check:
+        parser.print_help()
+        return 2
+    registry_dir = Path(os.environ.get("AIBI_REGISTRY_DIR", "/app/governance/registry"))
+    state = Path(os.environ.get("AIBI_STATE_DIR", "/var/lib/ai-bi"))
+    manifest = Path(os.environ.get("AIBI_DBT_PROD_STATE", "/var/lib/dbt-prod")) / "manifest.json"
+    failed = False
+    try:
+        registry = Registry(registry_dir, generated_dir=state / "registry" / "datasets", prod_manifest=manifest)
+    except RegistryError as exc:
+        print(f"RegistryError: {exc}", flush=True)
+        failed = True
+    else:
+        found = registry.summary()
+        checked = (f"dbt models checked against {found['dbt_manifest']}" if found["dbt_manifest"]
+                   else f"dbt models NOT checked: there is no production manifest at {manifest}")
+        print(f"the registry holds together: {found['datasets']} datasets ({found['generated_datasets']} "
+              f"generated), {found['metrics']} metrics, {found['templates']} templates; {checked}", flush=True)
+    if args.dbt:
+        problem = _parse_dbt(Path(os.environ.get("AIBI_DBT_PROJECT_DIR", "/app/governance/dbt")))
+        if problem:
+            print(f"dbt parse FAILED:\n{problem}", flush=True)
+            failed = True
+        else:
+            print("the dbt project parses", flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

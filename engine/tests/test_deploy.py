@@ -284,6 +284,25 @@ def test_every_deployment_is_recorded_whether_it_worked_or_not(deployer, target,
     assert all(one["by"] == "dev.user" and one["target"] == "run" for one in kept)
 
 
+def test_each_deployment_names_the_version_and_the_package_it_carried(deployer, target, tmp_path):
+    """The audit says which package went — or was refused — by checksum, as every decision does (ADR 0026),
+    and the deployment kept on the project carries it for the Studio to show beside the approval."""
+    said = []
+    deployer.audit = SimpleNamespace(record=lambda **kw: said.append(kw))
+    record = _version(_package(tmp_path))
+    _deploy(deployer, target, _version(_package(tmp_path), status="READY_FOR_REVIEW"))
+    done = _deploy(deployer, target, record)
+    assert done.sha256 == record.package["sha256"]
+    assert [(r["outcome"], r["version"], r["sha256"]) for r in said] == [
+        ("refused", "1.0.0", record.package["sha256"]), ("ok", "1.0.0", record.package["sha256"])]
+    assert deployer.saved["cem-qoe"]["deployments"][-1]["sha256"] == record.package["sha256"]
+
+
+def test_a_refusal_points_at_the_studio_as_well_as_the_command_line(deployer, target, tmp_path):
+    done = _deploy(deployer, target, _version(_package(tmp_path), status="READY_FOR_REVIEW"))
+    assert "Approve for UAT in the Studio" in done.error and "ai-bi.sh approve cem-qoe UAT" in done.error
+
+
 def test_the_link_it_leaves_behind_is_the_one_a_person_can_open(deployer, tmp_path):
     """The engine reaches a target by whatever name resolves for IT — a container name, a private address.
     A link recorded for somebody to click has to be the one THEY can open, so a target may name both."""

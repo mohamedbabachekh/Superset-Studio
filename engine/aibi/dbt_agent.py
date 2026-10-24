@@ -97,21 +97,27 @@ class DbtAgent:
         for name in plan.columns:
             entry: dict[str, Any] = {"name": name, "description": base.columns[name].description}
             if name in plan.grain:
-                entry["data_tests"] = ["not_null"]
+                entry["data_tests"] = [{"not_null": {"description": f"Every row has a {name}: it is part of the grain."}}]
             columns.append(entry)
         for join in plan.joins:
             provider = self.registry.dataset(join.dataset)
             for name in join.add_columns:
                 columns.append({"name": name, "description": provider.columns[name].description,
-                                "data_tests": ["not_null"]})
+                                "data_tests": [{"not_null": {"description": (
+                                    f"Every row found its {name} in {join.model}: a key the reference does not "
+                                    "know would otherwise be a silent hole.")}}]})
         document = {"version": 2, "models": [{
             "name": plan.name,
             "description": plan.description,
             "meta": {"sharpsight_dataset": plan.dataset_id, "generated_by": "sharpsight-ai-bi",
                      "project": project_id, "certified": False, "derived_from": plan.base_dataset},
             "data_tests": [
-                {"unique_combination": {"arguments": {"combination_of_columns": plan.grain}}},
-                {"equal_rowcount": {"arguments": {"compare_model": f"ref('{plan.base_model}')"}}},
+                {"unique_combination": {
+                    "description": f"Still one row per {', '.join(plan.grain)}: the join added no row.",
+                    "arguments": {"combination_of_columns": plan.grain}}},
+                {"equal_rowcount": {
+                    "description": f"Exactly as many rows as {plan.base_model}: the join neither added nor lost one.",
+                    "arguments": {"compare_model": f"ref('{plan.base_model}')"}}},
             ],
             "columns": columns,
         }]}

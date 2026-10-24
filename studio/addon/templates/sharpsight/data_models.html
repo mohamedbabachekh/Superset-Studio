@@ -1,0 +1,298 @@
+{#
+  The Data models page (ADR 0026, « dbt, inside the top bar »): a page of Superset's own, under its top bar, that
+  holds dbt's site in a same-origin frame — /sharpsight/dbt-docs/, the raw file server, which nothing links to
+  directly because on its own it has no top bar.
+
+    the strip      the last production build, from the build-status file the dbt-runner writes on every build,
+                   passed or failed (engine/aibi/dbt_build.py): when, how it ended, the node that failed and why,
+                   the tests of the production build, and the AI's dev branch counted apart
+    Overview       dbt's site, opened at its overview — SharpSight's own __overview__ block — or, with ?model=
+                   or ?table=, at that model (#!/model/model.<package>.<name>)
+    Metrics        the catalogue, asked of the engine with the person's session (GET /models, bi.read), searched
+                   by metric, synonym or table name: the name « View query » shows finds its metric
+    How to change  the files a model or a metric lives in, and the commands that check and load them
+
+  Everything the script reads is in #sharpsight-data (page.html), written with |tojson.
+#}
+{% extends "sharpsight/page.html" %}
+
+{% block sharpsight_content %}
+  <style>
+    #sharpsight-page .ss-strip { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: baseline; background: #fff;
+      border: 1px solid var(--ss-line); border-left: 4px solid var(--ss-muted); border-radius: 8px; padding: 10px 14px; margin: 0 0 16px; }
+    #sharpsight-page .ss-strip[data-status="passed"] { border-left-color: var(--ss-good); }
+    #sharpsight-page .ss-strip[data-status="failed"] { border-left-color: var(--ss-bad); }
+    #sharpsight-page .ss-strip[data-status="running"] { border-left-color: var(--ss-warn); }
+    #sharpsight-page .ss-strip .ss-failed { color: var(--ss-bad); flex-basis: 100%; }
+    #sharpsight-page [role="tablist"] { display: flex; gap: 4px; border-bottom: 1px solid var(--ss-line); margin: 0 0 16px; }
+    #sharpsight-page [role="tab"] { border: 0; background: none; font: inherit; padding: 8px 14px; cursor: pointer; color: var(--ss-muted);
+      border-bottom: 2px solid transparent; margin-bottom: -1px; }
+    #sharpsight-page [role="tab"][aria-selected="true"] { color: var(--ss-text); font-weight: 600; border-bottom-color: var(--ss-primary); }
+    #sharpsight-page .ss-frame { width: 100%; height: 72vh; min-height: 480px; border: 1px solid var(--ss-line); border-radius: 8px; background: #fff; }
+    #sharpsight-page .ss-metric { background: #fff; border: 1px solid var(--ss-line); border-radius: 10px; padding: 14px 16px; margin: 0 0 10px; }
+    #sharpsight-page .ss-metric h3 { font-size: 15px; margin: 0; }
+    #sharpsight-page .ss-metric dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 10px 0 0; font-size: 13px; }
+    #sharpsight-page .ss-metric dt { color: var(--ss-muted); }
+    #sharpsight-page .ss-metric dd { margin: 0; }
+    #sharpsight-page .ss-metric code, #sharpsight-page .ss-howto code, #sharpsight-page .ss-howto pre { font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 12.5px; background: var(--ss-soft); border-radius: 4px; padding: 1px 5px; }
+    #sharpsight-page .ss-howto pre { padding: 10px 12px; overflow-x: auto; }
+    #sharpsight-page .ss-howto h3 { font-size: 15px; margin: 20px 0 6px; }
+    #sharpsight-page .ss-howto li { margin: 4px 0; line-height: 1.5; }
+    #sharpsight-page .ss-link { border: 0; background: none; padding: 0; font: inherit; color: var(--ss-primary); cursor: pointer; text-decoration: underline; }
+    #sharpsight-page [data-tests="fail"] { color: var(--ss-bad); font-weight: 600; }
+    #sharpsight-page [data-tests="pass"] { color: var(--ss-good); }
+    @media (max-width: 720px) { #sharpsight-page .ss-metric dl { grid-template-columns: 1fr; } }
+  </style>
+  <div id="sharpsight-build" class="ss-strip" data-status="{{ (sharpsight_data.build or {}).status or 'none' }}"></div>
+  <div role="tablist" aria-label="{{ sharpsight_data.labels.models_title }}">
+    <button type="button" role="tab" id="ss-tab-overview" aria-controls="ss-panel-overview" data-tab="overview">{{ sharpsight_data.labels.tab_overview }}</button>
+    <button type="button" role="tab" id="ss-tab-metrics" aria-controls="ss-panel-metrics" data-tab="metrics">{{ sharpsight_data.labels.tab_metrics }}</button>
+    <button type="button" role="tab" id="ss-tab-howto" aria-controls="ss-panel-howto" data-tab="howto">{{ sharpsight_data.labels.tab_howto }}</button>
+  </div>
+
+  <section role="tabpanel" id="ss-panel-overview" aria-labelledby="ss-tab-overview" data-tab="overview">
+    {% if sharpsight_data.docs %}
+      <p class="ss-note" id="ss-frame-at" aria-live="polite"></p>
+      <iframe id="ss-dbt" class="ss-frame" title="{{ sharpsight_data.labels.frame_title }}"
+              src="/sharpsight/dbt-docs/index.html#!/{{ ('model/model.' ~ sharpsight_data.package ~ '.' ~ sharpsight_data.model) if sharpsight_data.model else 'overview' }}"></iframe>
+    {% else %}
+      <div class="ss-refusal" role="status" id="ss-docs-missing"><p>{{ sharpsight_data.labels.docs_missing }}</p></div>
+    {% endif %}
+  </section>
+
+  <section role="tabpanel" id="ss-panel-metrics" aria-labelledby="ss-tab-metrics" data-tab="metrics" hidden>
+    <input type="search" id="ss-metric-search" placeholder="{{ sharpsight_data.labels.search }}"
+           aria-label="{{ sharpsight_data.labels.search }}" value="{{ sharpsight_data.q }}" autocomplete="off">
+    <p class="ss-note">{{ sharpsight_data.labels.search_hint }}</p>
+    <div id="ss-metrics" aria-live="polite">{{ sharpsight_data.labels.loading }}</div>
+  </section>
+
+  <section role="tabpanel" id="ss-panel-howto" aria-labelledby="ss-tab-howto" data-tab="howto" class="ss-howto" hidden>
+    {# Written in the repository's words. The commands are ai-bi.sh's (its header lists them); none of them stops
+       the engine, and a change reaches Superset only through a review, like any other change to governance/. #}
+    <h3>{{ sharpsight_data.labels.howto_metric }}</h3>
+    <ol>
+      <li>Scaffold the file, with every field the registry requires:
+        <pre>bash ai-bi.sh metric new cem.my_metric --on cem.qoe_daily</pre>
+        It writes <code>governance/registry/metrics/cem.my_metric.yaml</code>. An existing metric is edited in
+        the same folder, one file per metric (<code>governance/registry/metrics/&lt;domain&gt;.&lt;id&gt;.yaml</code>).</li>
+      <li>Fill in <code>expression</code> (it may name only the dataset's columns), <code>aggregation</code>,
+        <code>owner</code>, <code>synonyms</code> and <code>lineage.dbt_models</code> (each must be a model of the
+        manifest).</li>
+      <li>Check it in seconds, without stopping the engine — the error is printed with the file and the field:
+        <pre>bash ai-bi.sh check</pre></li>
+      <li>Load it into the running engine. The new registry is cross-checked and swapped in only when it passes;
+        otherwise the old one stays and the reason is printed:
+        <pre>bash ai-bi.sh reload</pre></li>
+      <li>Submit the change for review like any other change to <code>governance/</code>. A metric is certified by
+        its owner in the file (<code>certified: true</code>), never by the AI.</li>
+    </ol>
+    <h3>{{ sharpsight_data.labels.howto_model }}</h3>
+    <ol>
+      <li>The SQL is in <code>governance/dbt/models/</code>: <code>staging/</code> reads the sources,
+        <code>intermediate/</code> joins and cleans, <code>marts/</code> holds what a dataset reads. A model's
+        description, columns and tests are in the YAML beside it.</li>
+      <li>A governed dataset names its model in <code>governance/registry/datasets/&lt;id&gt;.yaml</code>
+        (<code>source_model</code>); every column needs a classification, or the registry refuses the dataset.</li>
+      <li>Build it into production and print the build status — the strip above shows the same file:
+        <pre>bash ai-bi.sh dbt-build</pre>
+        A failed build publishes nothing: the last good manifest and this documentation stay, and the strip says
+        which node failed.</li>
+      <li>Then <code>bash ai-bi.sh check</code> and <code>bash ai-bi.sh reload</code>, as for a metric.</li>
+    </ol>
+    <h3>{{ sharpsight_data.labels.howto_aigen }}</h3>
+    <p>A model named <code>aigen_*</code> is built by the engine in the <code>bi_dev</code> schema for one project.
+      It is not governed and not certified: the metrics catalogue labels it « generated for &lt;project&gt; », and
+      Approve for PROD refuses a dashboard that reads it until the model is moved into
+      <code>governance/dbt/models/</code> and its dataset is certified.</p>
+  </section>
+{% endblock %}
+
+{% block sharpsight_script %}
+  <script nonce="{{ macros.get_nonce() }}">
+    (function () {
+      const S = window.SharpSight, data = S.data, say = S.say, node = S.node;
+
+      // ── the strip: the last build, as the dbt-runner wrote it ───────────────────────────────────────────────
+      (function strip() {
+        const where = document.getElementById('sharpsight-build');
+        const build = data.build;
+        if (!build) { where.append(node('span', { class: 'ss-note', text: say('build_none') })); return; }
+        const when = build.finished_at || build.started_at || '';
+        let shown = when;
+        try { shown = when ? new Date(when).toLocaleString(document.getElementById('sharpsight-page').dataset.locale || undefined) : '—'; }
+        catch (error) { /* the file's own words */ }
+        const status = String(build.status || '');
+        where.append(node('strong', { text: say('build_last') + ' · ' + shown + ' · ' +
+          (status === 'passed' ? say('build_passed') : status === 'failed' ? say('build_failed')
+            : status === 'running' ? say('build_running') : status) }));
+        const tests = build.tests || {}, prod = tests.prod, dev = tests.dev;
+        if (prod) {
+          const failed = (prod.fail || 0) + (prod.error || 0);
+          where.append(node('span', { 'data-tests': failed ? 'fail' : 'pass',
+            text: say('tests_prod', { passed: prod.pass || 0, total: prod.total || 0 })
+              + (failed ? ' · ' + say('tests_failed', { count: failed }) : '') }));
+        }
+        if (dev) {
+          where.append(node('span', { class: 'ss-note', text: dev.available === false
+            ? say('tests_dev_none', { reason: dev.reason || '—' })
+            : say('tests_dev', { passed: dev.pass || 0, total: dev.total || 0 }) }));
+        }
+        if (status === 'failed') {
+          (build.failed_nodes || []).slice(0, 3).forEach(function (failed) {
+            where.append(node('span', { class: 'ss-failed', text: say('build_failed_node', {
+              kind: failed.resource_type || '', name: failed.name || failed.unique_id || '', message: failed.message || failed.status || '' }) }));
+          });
+          if (!(build.failed_nodes || []).length && build.error) where.append(node('span', { class: 'ss-failed', text: build.error }));
+          if (build.last_good && build.last_good.finished_at) {
+            where.append(node('span', { class: 'ss-note', text: say('build_kept', { at: build.last_good.finished_at }) }));
+          }
+        }
+      })();
+
+      // ── the frame: dbt's site, at its overview or at one model ──────────────────────────────────────────────
+      const frame = document.getElementById('ss-dbt');
+      const frameAt = document.getElementById('ss-frame-at');
+      function showModel(name) {
+        if (frame) {
+          const hash = name ? '#!/model/model.' + data.package + '.' + name : '#!/overview';
+          try { frame.contentWindow.location.hash = hash.slice(1); }
+          catch (error) { frame.src = '/sharpsight/dbt-docs/index.html' + hash; }
+          frame.dataset.model = name || '';
+        }
+        if (frameAt) {
+          frameAt.textContent = '';
+          if (name) {
+            frameAt.append(say('frame_at', { name: name }) + ' ',
+              node('button', { type: 'button', class: 'ss-link', text: say('frame_overview'), on: { click: function () { showModel(null); } } }));
+          }
+        }
+        const url = new URL(location.href);
+        url.searchParams.delete('table');
+        if (name) url.searchParams.set('model', name); else url.searchParams.delete('model');
+        url.searchParams.delete('tab');
+        history.replaceState(null, '', url.pathname + url.search);
+      }
+      if (frame) frame.dataset.model = data.model || '';
+      if (frameAt && data.model) {
+        frameAt.append(say('frame_at', { name: data.model }) + ' ',
+          node('button', { type: 'button', class: 'ss-link', text: say('frame_overview'), on: { click: function () { showModel(null); } } }));
+      }
+
+      // ── the tabs ────────────────────────────────────────────────────────────────────────────────────────────
+      const tabs = Array.from(document.querySelectorAll('#sharpsight-page [role="tab"]'));
+      function open(name) {
+        tabs.forEach(function (tab) { tab.setAttribute('aria-selected', String(tab.dataset.tab === name)); tab.tabIndex = tab.dataset.tab === name ? 0 : -1; });
+        document.querySelectorAll('#sharpsight-page [role="tabpanel"]').forEach(function (panel) { panel.hidden = panel.dataset.tab !== name; });
+        if (name === 'metrics') metrics();
+      }
+      tabs.forEach(function (tab, n) {
+        tab.addEventListener('click', function () { open(tab.dataset.tab); });
+        tab.addEventListener('keydown', function (event) {
+          const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+          if (!step) return;
+          const next = tabs[(n + step + tabs.length) % tabs.length]; next.focus(); open(next.dataset.tab);
+        });
+      });
+
+      // ── the metrics catalogue ───────────────────────────────────────────────────────────────────────────────
+      // GET /models is the engine's catalogue (with each metric's dbt model, test status and the aigen_* models).
+      // An engine that has not got it yet is read through GET /metrics, which already carries each metric's
+      // expression and lineage; what it does not say (the tests, the generated models) is said as not known.
+      const list = document.getElementById('ss-metrics');
+      const search = document.getElementById('ss-metric-search');
+      let catalogue = null, asking = null;
+      const many = function (value) { return value === undefined || value === null || value === '' ? [] : [].concat(value); };
+      function normalise(found) {
+        const items = Array.isArray(found) ? found : (found && (found.metrics || found.items)) || [];
+        return items.map(function (m) {
+          const lineage = m.lineage || {};
+          const models = many(m.dbt_models || m.dbt_model || m.model || lineage.dbt_models).map(function (one) {
+            return typeof one === 'object' ? (one.name || one.model || '') : String(one);
+          }).filter(Boolean);
+          const relations = many(m.relations || m.relation || m.tables || m.table).map(function (one) {
+            return typeof one === 'object' ? (one.relation || one.name || '') : String(one);
+          });
+          return { id: m.id || '', name: m.name || '', expression: m.expression || '', aggregation: m.aggregation || '',
+            owner: m.owner || '', certified: !!m.certified, synonyms: many(m.synonyms),
+            datasets: many(m.datasets || m.dataset || lineage.datasets).map(function (one) { return typeof one === 'object' ? one.id : String(one); }),
+            models: models, relations: relations, generatedFor: m.generated_for || m.project || null,
+            tests: m.test_status || m.tests_status || m.last_test || (m.tests && m.tests.status) || null };
+        });
+      }
+      function table(value) { return String(value || '').toLowerCase().replace(/["`]/g, '').split('.').pop(); }
+      function matches(m, q) {
+        if (!q) return true;
+        const wanted = q.toLowerCase().trim(), bare = table(wanted);
+        const words = [m.id, m.name].concat(m.synonyms, m.datasets).map(function (w) { return String(w).toLowerCase(); });
+        const tables = m.models.concat(m.relations).map(table);
+        return words.some(function (w) { return w.indexOf(wanted) >= 0; })
+          || tables.some(function (t) { return t === bare || t.indexOf(bare) >= 0; });
+      }
+      function testsOf(m) {
+        const status = typeof m.tests === 'object' && m.tests ? m.tests.status : m.tests;
+        const s = String(status || '').toLowerCase();
+        if (s === 'pass' || s === 'passed' || s === 'success') return { key: 'pass', text: say('tests_pass') };
+        if (s === 'fail' || s === 'failed' || s === 'error' || s === 'warn') return { key: 'fail', text: say('tests_fail') + (s === 'warn' ? ' (warn)' : '') };
+        return { key: 'unknown', text: say('tests_unknown') };
+      }
+      function card(m) {
+        const tests = testsOf(m);
+        const badge = m.generatedFor ? say('generated_for', { project: m.generatedFor })
+          : (m.certified ? say('certified') : say('not_certified'));
+        const rows = [
+          [say('f_expression'), m.expression ? node('code', { text: m.expression }) : '—'],
+          [say('f_aggregation'), m.aggregation || '—'],
+          [say('f_owner'), m.owner || '—'],
+          [say('f_dataset'), m.datasets.join(', ') || '—'],
+          [say('f_model'), m.models.length ? m.models.map(function (name, n) {
+            return node('span', {}, n ? ', ' : '', node('button', { type: 'button', class: 'ss-link', 'data-model': name, title: say('open_model'),
+              text: name, on: { click: function () { open('overview'); showModel(name); } } }));
+          }) : '—'],
+          [say('f_tests'), node('span', { 'data-tests': tests.key, text: tests.text })],
+        ];
+        if (m.synonyms.length) rows.push([say('f_synonyms'), m.synonyms.join(', ')]);
+        const dl = node('dl', {});
+        rows.forEach(function (row) { dl.append(node('dt', { text: row[0] }), node('dd', {}, row[1])); });
+        return node('article', { class: 'ss-metric', 'data-metric': m.id },
+          node('div', { class: 'ss-row' }, node('h3', { class: 'ss-grow' }, m.name || m.id, ' ', node('span', { class: 'ss-note', text: m.id })),
+            node('span', { class: 'ss-chip', 'data-step': m.certified && !m.generatedFor ? 'prod' : 'draft', text: badge })), dl);
+      }
+      function drawMetrics() {
+        const q = search.value.trim();
+        const shown = catalogue.filter(function (m) { return matches(m, q); });
+        list.textContent = '';
+        list.dataset.count = String(shown.length);
+        if (!shown.length) { list.append(node('p', { class: 'ss-note', text: say('metrics_none', { q: q }) })); return; }
+        list.append(node('p', { class: 'ss-note', text: say('metrics_count', { count: shown.length }) }));
+        shown.forEach(function (m) { list.append(card(m)); });
+      }
+      async function metrics() {
+        if (catalogue) { drawMetrics(); return; }
+        if (asking) return asking;
+        list.textContent = say('loading');
+        asking = (async function () {
+          try {
+            let found;
+            try { found = await S.call('GET', '/models'); }
+            catch (error) { if (error.status !== 404) throw error; found = await S.call('GET', '/metrics'); }
+            catalogue = normalise(found);
+            drawMetrics();
+          } catch (error) {
+            S.problem(list, error, function () { asking = null; metrics(); });
+          } finally { asking = null; }
+        })();
+        return asking;
+      }
+      search.addEventListener('input', function () {
+        if (catalogue) drawMetrics();
+        const url = new URL(location.href);
+        if (search.value.trim()) url.searchParams.set('q', search.value.trim()); else url.searchParams.delete('q');
+        history.replaceState(null, '', url.pathname + url.search);
+      });
+
+      open(data.tab || 'overview');
+    })();
+  </script>
+{% endblock %}

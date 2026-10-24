@@ -1,0 +1,7 @@
+version: 2
+
+data_tests:
+  - name: assert_degraded_not_above_active
+    description: >
+      A degraded user is an active user: no row of mart_cem_qoe_daily counts more degraded users than active
+      ones. A row saying otherwise means the two counts came from different days.
