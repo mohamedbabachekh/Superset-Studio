@@ -7,15 +7,17 @@ import yaml
 from aibi.audit import AuditLog
 from aibi.lifecycle import asset_version
 from aibi.store import Store
-from aibi.superset_view import DASHBOARDS, GATE_TAG, SYSTEM_TAG, TABLES, VERSION_TAG, SupersetView
+from aibi.superset_view import (CHART_DESCRIPTION, DASHBOARDS, GATE_TAG, RETIRED_DASHBOARDS, RETIRED_TABLES,
+                                SYSTEM_TAG, TABLES, VERSION_TAG, SupersetView)
 
 
 class _Superset:
     """What the view asks of the BI engine, and what it would change there."""
-    def __init__(self, dashboards=None, tags=None, charts=None):
+    def __init__(self, dashboards=None, tags=None, charts=None, datasets=None):
         self.dashboards = dashboards or {}          # id or slug → dashboard
         self.tags = tags or {}                      # id → [tag]
-        self.charts = charts or {}                  # id → number of charts
+        self.charts = charts or {}                  # id → number of charts, or the charts themselves
+        self.datasets = datasets or {}              # table → dataset id, in the records' database
         self.calls: list[tuple] = []
 
     def get_dashboard(self, key):
@@ -25,7 +27,28 @@ class _Superset:
         return list(self.tags.get(dashboard_id, []))
 
     def dashboard_charts(self, dashboard_id):
-        return [{"id": n} for n in range(self.charts.get(dashboard_id, 0))]
+        found = self.charts.get(dashboard_id, 0)
+        return list(found) if isinstance(found, list) else [{"id": n} for n in range(found)]
+
+    def delete_chart(self, chart_id):
+        self.calls.append(("delete_chart", chart_id))
+
+    def delete_dashboard(self, dashboard_id):
+        self.calls.append(("delete_dashboard", dashboard_id))
+        for key in [key for key, found in self.dashboards.items() if found["id"] == dashboard_id]:
+            del self.dashboards[key]
+
+    def ensure_database(self, name, uri, sql_lab=True):
+        return 1
+
+    def find_dataset(self, database_id, schema, table):
+        return {"id": self.datasets[table]} if table in self.datasets else None
+
+    def delete_dataset(self, dataset_id):
+        self.calls.append(("delete_dataset", dataset_id))
+
+    def dashboard_roles(self, dashboard_id):
+        return ["sharpsight_auditor"]
 
     def tag_dashboard(self, dashboard_id, names):
         self.calls.append(("tag", dashboard_id, names))
@@ -37,6 +60,9 @@ class _Superset:
 
     def tag(self, kind, object_id, names):
         self.calls.append((kind, object_id, names))
+
+    def extensions(self):
+        return [{"id": "sharpsight.bi", "version": "1.0.0"}]
 
 
 def _view(registry, tmp_path, superset) -> SupersetView:
@@ -100,15 +126,11 @@ def test_a_reviewer_reads_what_a_commit_took_from_superset(registry, tmp_path):
 
 def test_each_dashboard_over_the_records_has_the_audience_its_capability_names(registry, tmp_path):
     view = _view(registry, tmp_path, _Superset())
-    assert view.audience("sharpsight-bi-factory") == ["sharpsight_bi_developer", "sharpsight_bi_release_manager",
-                                                      "sharpsight_bi_reviewer"]
     # the API asks audit.read for the trail: so does the dashboard over its copy. A developer is not in it.
     assert view.audience("sharpsight-audit-trail") == ["sharpsight_auditor"]
-    # in the order of the menu, and every other one is the factory's
-    assert list(DASHBOARDS) == ["sharpsight-bi-factory", "sharpsight-data-quality", "sharpsight-impact-analysis",
-                                "sharpsight-releases", "sharpsight-audit-trail"]
-    assert all(view.audience(slug) == view.audience("sharpsight-bi-factory")
-               for slug in DASHBOARDS if slug != "sharpsight-audit-trail")
+    # the four over the raw tables left with ADR 0027: the trail is the only one the engine makes
+    assert list(DASHBOARDS) == ["sharpsight-audit-trail"]
+    assert not set(RETIRED_DASHBOARDS) & set(DASHBOARDS)
     # every chart is drawn from a table the engine writes, and from columns that table has
     for slug, view_ in DASHBOARDS.items():
         for row in (r for r in view_["rows"] if not isinstance(r, str)):
@@ -118,24 +140,103 @@ def test_each_dashboard_over_the_records_has_the_audience_its_capability_names(r
             assert sum(chart[3] for chart in row) == 12, (slug, "a row is twelve columns wide")
 
 
-def test_the_registries_and_dbt_are_rows_too(registry, tmp_path):
-    view = _view(registry, tmp_path, _Superset())
-    view.store.save_lineage([{"environment": "prod", "unique_id": "model.x.mart_cem_qoe_daily", "name": "mart_cem_qoe_daily",
-                              "resource_type": "model", "path": "models/marts/cem/mart_cem_qoe_daily.sql",
-                              "materialized": "table", "relation": '"devkit"."bi"."mart_cem_qoe_daily"', "tags": [],
-                              "depends_on": [{"name": "int_cem__qoe_site_daily"}],
-                              "tests": [{"name": "not_null_date", "status": "pass"}, {"name": "unique_grain", "status": "fail"}]}])
-    rows = view.records()
+def test_the_registries_are_rows_and_nothing_is_dbt_s(registry, tmp_path):
+    """dbt left the kit (ADR 0027): no table of the copy, and no column of one, is about it any more — and the
+    tables an earlier engine wrote for it are named so that the first publish drops them."""
+    assert not [name for name in TABLES if "dbt" in name]
+    assert not [(table, name) for table, columns in TABLES.items() for name, _ in columns if "dbt" in name]
+    assert set(RETIRED_TABLES) == {"dbt_models", "dbt_tests"} and not set(RETIRED_TABLES) & set(TABLES)
+    rows = _view(registry, tmp_path, _Superset()).records()
     datasets = {row[1]: dict(zip([name for name, _ in TABLES["datasets"]], row)) for row in rows["datasets"]}
     daily = datasets["cem.qoe_daily"]
-    assert (daily["certified"], daily["domain"], daily["dbt_model"]) == ("yes", "cem", "mart_cem_qoe_daily")
-    assert (daily["tests"], daily["tests_passed"], daily["tests_not_passed"]) == (2, 1, 1)
-    model = dict(zip([name for name, _ in TABLES["dbt_models"]], rows["dbt_models"][0]))
-    assert (model["layer"], model["relation"], model["built_from"], model["feeds_dataset"]) == \
-        ("marts", "devkit.bi.mart_cem_qoe_daily", "int_cem__qoe_site_daily", "cem.qoe_daily")
-    assert sorted(row[2:] for row in rows["dbt_tests"]) == [("not_null_date", "pass"), ("unique_grain", "fail")]
+    assert (daily["certified"], daily["domain"]) == ("yes", "cem")
     assert {row[0] for row in rows["metrics"]} == set(registry.metrics)
     assert all(len(row) == len(TABLES[table]) for table, found in rows.items() for row in found)
+
+
+def _retired_superset() -> _Superset:
+    """Superset as an earlier engine left it: the four retired dashboards, each with the charts it made (and
+    one a person added), the trail in place, and beside them a person's own dashboard under an old title."""
+    dashboards, tags, charts = {}, {}, {}
+    trail = sum(len(row) for row in DASHBOARDS["sharpsight-audit-trail"]["rows"] if not isinstance(row, str))
+    for number, slug in enumerate(RETIRED_DASHBOARDS, 1):
+        dashboards[slug] = dashboards[number] = {"id": number, "slug": slug, "is_managed_externally": True}
+        tags[number] = [SYSTEM_TAG, "sharpsight:view-v4"]
+        charts[number] = [{"id": number * 100 + n, "description": CHART_DESCRIPTION + "projects)."} for n in range(3)]
+    charts[1].append({"id": 199, "description": "My own chart, kept on the factory's page"})
+    dashboards["sharpsight-audit-trail"] = dashboards[5] = {"id": 5, "slug": "sharpsight-audit-trail",
+                                                            "is_managed_externally": True}
+    tags[5], charts[5] = [SYSTEM_TAG, VERSION_TAG], trail
+    dashboards["my-bi-factory"] = dashboards[6] = {"id": 6, "slug": "my-bi-factory", "dashboard_title": "BI Factory",
+                                                   "is_managed_externally": False}
+    charts[6] = [{"id": 600, "description": CHART_DESCRIPTION + "projects)."}]
+    return _Superset(dashboards=dashboards, tags=tags, charts=charts,
+                     datasets={table: 50 + n for n, table in enumerate([*TABLES, *RETIRED_TABLES])})
+
+
+def test_a_sync_deletes_the_four_retired_dashboards_and_their_charts_and_nothing_else(registry, tmp_path):
+    superset = _retired_superset()
+    view = _view(registry, tmp_path, superset)
+    assert view.ensure_dashboards() == []                            # the trail was in place: not made again
+    assert sorted(view.retired) == sorted(RETIRED_DASHBOARDS)
+    deleted_charts = sorted(call[1] for call in superset.calls if call[0] == "delete_chart")
+    assert deleted_charts == sorted(number * 100 + n for number in (1, 2, 3, 4) for n in range(3))
+    assert sorted(call[1] for call in superset.calls if call[0] == "delete_dashboard") == [1, 2, 3, 4]
+    # the datasets over the dbt tables go with them; those over the tables still written stay
+    retired_ids = sorted(superset.datasets[table] for table in RETIRED_TABLES)
+    assert sorted(call[1] for call in superset.calls if call[0] == "delete_dataset") == retired_ids
+    # the trail and the person's own « BI Factory » are untouched, and so is the chart a person added
+    assert 5 in superset.dashboards and 6 in superset.dashboards and 199 not in deleted_charts
+    superset.calls.clear()
+    view._dashboards_ready = False
+    assert view.ensure_dashboards() == [] and view.retired == []     # the next sync finds nothing left to delete
+    assert not [call for call in superset.calls if call[0] in ("delete_chart", "delete_dashboard")]
+
+
+def test_a_retired_slug_without_the_engine_s_marks_is_not_the_engine_s_to_delete(registry, tmp_path):
+    superset = _retired_superset()
+    superset.tags[2] = ["a tag a person added"]                      # no system tag: a person's, under that slug
+    superset.dashboards[3]["is_managed_externally"] = False          # a person took it over in Superset
+    view = _view(registry, tmp_path, superset)
+    assert sorted(view.retire_dashboards()) == ["sharpsight-bi-factory", "sharpsight-releases"]
+    assert sorted(call[1] for call in superset.calls if call[0] == "delete_dashboard") == [1, 4]
+
+
+def test_a_project_the_store_cannot_read_is_passed_over_not_the_whole_copy(registry, tmp_path):
+    """The re-audit found one record with a field the model forbids taking the copy and /health down for
+    every project. It is named, and the others are shown."""
+    view = _view(registry, tmp_path, _Superset(dashboards={7: {"id": 7}}))
+    view.store.save_project("broken", {"project_id": "broken", "tenant": "default", "title": "Broken"},
+                            "2026-10-04T10:00:00+00:00")
+    with view.store._connect() as db:
+        db.execute("insert into versions (project_id, version, body, created_at) values (?, ?, ?, ?)",
+                   ("broken", "1.0.0", '{"project_id": "broken", "version": "1.0.0", "a_field_from_elsewhere": 1}',
+                    "2026-10-04T10:00:00+00:00"))
+    rows = view.records()
+    assert [row[1] for row in rows["projects"]] == ["cem-radio"] and view.skipped == ["broken"]
+    assert [change["project_id"] for change in view.mark_projects()] == ["cem-radio"]
+
+
+def test_health_shows_the_records_without_an_error_over_a_store_with_a_skipped_project(registry, tmp_path,
+                                                                                       monkeypatch):
+    """/health says `shown_in_superset: {**view.last, "error": view.error}`: a project passed over is named
+    there, and is not an error — the others are shown."""
+    view = _view(registry, tmp_path, _Superset(dashboards={7: {"id": 7}, "sharpsight-audit-trail": {"id": 5}}))
+    view.store.save_project("broken", {"project_id": "broken", "tenant": "default", "title": "Broken"},
+                            "2026-10-04T10:00:00+00:00")
+    with view.store._connect() as db:
+        db.execute("insert into versions (project_id, version, body, created_at) values (?, ?, ?, ?)",
+                   ("broken", "1.0.0", '{"project_id": "broken", "version": "1.0.0", "a_field_from_elsewhere": 1}',
+                    "2026-10-04T10:00:00+00:00"))
+    # the warehouse is not in a unit test: the rows are counted as publish would count them
+    monkeypatch.setattr(view, "publish", lambda: {table: len(found) for table, found in view.records().items()})
+    view._dashboards_ready = True
+    view.refresh()
+    shown = {**view.last, "error": view.error}
+    assert shown["error"] is None and shown["projects_skipped"] == ["broken"]
+    assert shown["rows"]["projects"] == 1 and shown["dashboards_retired"] == []
+    assert set(shown["rows"]) == set(TABLES) and not [name for name in shown["rows"] if "dbt" in name]
+    assert {"at", "dashboards_made", "gates_tagged", "extension"} <= set(shown)
 
 
 def test_a_dashboard_s_tags_are_kept_exact_and_a_person_s_own_are_left_alone(registry, tmp_path):

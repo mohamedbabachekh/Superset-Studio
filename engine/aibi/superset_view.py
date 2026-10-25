@@ -7,23 +7,26 @@ all three are Superset's own:
   TABLES      The records live in the engine's volume (a SQLite file, a JSON-lines audit trail, git). They are
               copied, whole, into the schema `bi_factory` of the warehouse, where the read-only connection
               Superset charts through can see them. A copy: nothing reads it back.
-  DASHBOARDS  « BI Factory » and « Audit trail », made through Superset's REST API like any other dashboard,
-              and reached from the SharpSight menu Superset's top bar carries (studio/addon/).
+  DASHBOARDS  « Audit trail », made through Superset's REST API like any other dashboard, and reached from
+              the SharpSight menu Superset's top bar carries (studio/addon/). It is the read-only record an
+              auditor opens. The four that drew the other tables raw (BI Factory, Data Quality, Impact
+              Analysis, Releases) are gone (ADR 0027): a person finds their work on the Projects page, and a
+              sync deletes the copies an earlier engine made (RETIRED_DASHBOARDS).
   TAGS        The gate a project stands at is a tag on its dashboard — `gate:UAT` — so Superset's own
               dashboard list shows it and filters on it. Certification at PROD is the lifecycle's.
 
-None of it is a source of truth. Drop the schema, delete the two dashboards, take a tag off: the next refresh
+None of it is a source of truth. Drop the schema, delete the dashboard, take a tag off: the next refresh
 puts it back. And a tag is not content: it is left out of the fingerprint a dashboard is validated under
 (lifecycle._GOVERNANCE_KEYS), so showing a gate never looks like a change made after validation.
 
 WHO MAY READ THE COPY. The API asks `audit.read` for the trail; the copy must not be a way round that.
   · It is read through a database role of its own (bi_records_reader) and a Superset connection of its own,
     closed to SQL Lab. The role every BI chart reads through cannot see the schema.
-  · Each dashboard is granted — Superset's dashboard roles — to the BI-engine roles of those rbac.yaml gives
-    the matching capability: the factory's to those who generate or approve, the trail's to those who hold
-    audit.read. Nobody else opens them; an administrator of Superset does, as of everything.
-  · They are NOT certified: in Superset's list that badge means « a person approved this for PROD ». What
-    marks them as the engine's is a tag, `sharpsight:system`.
+  · The dashboard is granted — Superset's dashboard roles — to the BI-engine roles of those rbac.yaml gives
+    the matching capability: those who hold audit.read. Nobody else opens it; an administrator of Superset
+    does, as of everything.
+  · It is NOT certified: in Superset's list that badge means « a person approved this for PROD ». What
+    marks it as the engine's is a tag, `sharpsight:system`.
   · Every row carries its tenant. This kit has one workspace, so no row-level rule is set on these tables;
     with several, one rule per workspace on `tenant` is what is missing — said in docs/ai-bi.md.
 
@@ -46,7 +49,7 @@ from psycopg2.extras import execute_values
 
 from .audit import AuditLog
 from .models import DashboardSpec, utcnow
-from .people import READS_THE_TRAIL, ROLE_PREFIX, WORKS_IN_THE_FACTORY
+from .people import READS_THE_TRAIL, ROLE_PREFIX
 from .registry import Registry
 from .store import Store
 from .superset_adapter import SupersetAdapter, SupersetError
@@ -79,18 +82,13 @@ TABLES: dict[str, list[tuple[str, str]]] = {
               ("datasets", "text"), ("git_commit", "text"), ("note", "text")],
     "datasets": [("tenant", "text"), ("dataset_id", "text"), ("name", "text"), ("owner", "text"), ("domain", "text"),
                  ("certified", "text"), ("kind", "text"), ("environment", "text"), ("generated_for", "text"),
-                 ("dbt_model", "text"), ("relation", "text"), ("version", "text"),
-                 ("freshness_sla_minutes", "integer"), ("tests", "integer"), ("tests_passed", "integer"),
-                 ("tests_not_passed", "integer"), ("used_by_dashboards", "integer")],
+                 ("relation", "text"), ("version", "text"), ("freshness_sla_minutes", "integer"),
+                 ("used_by_dashboards", "integer")],
     "metrics": [("metric_id", "text"), ("name", "text"), ("owner", "text"), ("certified", "text"),
                 ("classification", "text"), ("version", "text"), ("unit", "text"), ("used_by_dashboards", "integer")],
-    "dbt_models": [("model", "text"), ("layer", "text"), ("environment", "text"), ("materialized", "text"),
-                   ("relation", "text"), ("built_from", "text"), ("tests", "integer"), ("tests_passed", "integer"),
-                   ("tests_not_passed", "integer"), ("feeds_dataset", "text")],
-    "dbt_tests": [("model", "text"), ("environment", "text"), ("test", "text"), ("result", "text")],
     "usage": [("tenant", "text"), ("project_id", "text"), ("dashboard", "text"), ("gate", "text"),
               ("environment", "text"), ("slot", "text"), ("chart", "text"), ("chart_type", "text"),
-              ("metric_id", "text"), ("dataset_id", "text"), ("dimension", "text"), ("dbt_model", "text")],
+              ("metric_id", "text"), ("dataset_id", "text"), ("dimension", "text")],
     "deployments": [("tenant", "text"), ("project_id", "text"), ("version", "text"), ("target", "text"),
                     ("decision", "text"), ("decided_by", "text"), ("decided_at", "timestamptz"), ("comment", "text"),
                     ("package", "text"), ("package_sha256", "text"), ("git_commit", "text")],
@@ -100,6 +98,10 @@ TABLES: dict[str, list[tuple[str, str]]] = {
     "published": [("at", "timestamptz"), ("audit_chain", "text"), ("audit_records", "integer"),
                   ("projects", "integer")],
 }
+
+# Tables an earlier engine wrote and this one does not: dbt left the kit (ADR 0027), and a table left in the
+# schema would still be offered to Superset as a dataset over rows nothing rewrites any more.
+RETIRED_TABLES = ("dbt_models", "dbt_tests")
 
 
 def _count(label: str, where: Optional[str] = None) -> dict[str, Any]:
@@ -127,115 +129,9 @@ def _rows(columns: list[str], newest: Optional[str] = None, where: Optional[str]
     return form
 
 
-def _sum(label: str, condition: str) -> dict[str, Any]:
-    return {"expressionType": "SQL", "label": label, "sqlExpression": f"SUM(CASE WHEN {condition} THEN 1 ELSE 0 END)"}
-
-
 # A dashboard is rows of (key, table, title, width of 12, height, form) under headers. Plain Superset charts:
 # a count, a table, a bar over time — there is no visualization of ours here.
 DASHBOARDS: dict[str, dict[str, Any]] = {
-    "sharpsight-bi-factory": {
-        "title": "BI Factory",
-        "audience": WORKS_IN_THE_FACTORY,
-        "rows": [
-            "Where every BI project stands",
-            [("projects", "projects", "Projects", 2, 18, _count("projects")),
-             ("review", "projects", "Awaiting review", 3, 18, _count("awaiting review", "gate = 'READY_FOR_REVIEW'")),
-             ("uat", "projects", "In UAT", 2, 18, _count("in UAT", "gate IN ('APPROVED_FOR_UAT', 'UAT')")),
-             ("prod", "projects", "In production", 2, 18, _count("in production", "gate = 'PROD'")),
-             ("stopped", "projects", "Stopped at a gate", 3, 18,
-              _count("stopped", "gate IN ('VALIDATION_FAILED', 'UAT_FAILED')"))],
-            [("list", "projects", "Projects, and the gate each stands at", 12, 44,
-              _rows(["project_id", "title", "version", "gate", "environment", "created_by", "gate_since", "checks",
-                     "failures", "warnings", "template", "package", "last_error"], newest="gate_since"))],
-            "What validation found",
-            [("by-category", "checks", "Checks of each project's latest version", 6, 46,
-              {"viz_type": "table", "query_mode": "aggregate", "groupby": ["project_id", "version", "category"],
-               "metrics": [_sum("passed", "result = 'pass'"), _sum("warned", "result = 'warn'"),
-                           _sum("failed", "result = 'fail'")],
-               "row_limit": 500, "include_search": True, "page_length": 25, "show_cell_bars": False}),
-             ("not-passed", "checks", "Checks that did not pass", 6, 46,
-              _rows(["project_id", "version", "category", "check_name", "result", "subject", "detail"],
-                    where="result <> 'pass'"))],
-            "How each one got there",
-            [("gates", "gate_history", "The way through the gates", 6, 50,
-              _rows(["moved_at", "project_id", "version", "gate", "moved_by", "note"], newest="moved_at")),
-             ("requests", "requests", "What was asked", 6, 50,
-              _rows(["started_at", "requested_by", "project_id", "outcome", "gate", "version", "seconds", "request",
-                     "error"], newest="started_at"))],
-        ],
-    },
-    "sharpsight-data-quality": {
-        "title": "Data Quality",
-        "audience": WORKS_IN_THE_FACTORY,
-        "rows": [
-            "What the governed data is, and whether it passed its tests",
-            [("datasets", "datasets", "Governed datasets", 3, 18, _count("datasets")),
-             ("certified", "datasets", "Certified", 3, 18, _count("certified", "certified = 'yes'")),
-             ("tests-passed", "dbt_tests", "dbt tests passed", 3, 18, _count("passed", "result = 'pass'")),
-             ("tests-not-passed", "dbt_tests", "dbt tests not passed", 3, 18, _count("not passed", "result <> 'pass'"))],
-            [("list", "datasets", "Datasets: owner, domain, certification, tests", 12, 40,
-              _rows(["name", "dataset_id", "owner", "domain", "certified", "environment", "generated_for", "dbt_model",
-                     "tests", "tests_passed", "tests_not_passed", "freshness_sla_minutes", "used_by_dashboards",
-                     "version"]))],
-            "dbt: the models behind them",
-            [("models", "dbt_models", "Models, where each is built and what it is built from", 7, 44,
-              _rows(["model", "layer", "environment", "materialized", "built_from", "tests", "tests_passed",
-                     "tests_not_passed", "feeds_dataset"])),
-             ("tests", "dbt_tests", "Every dbt test, and how it ended", 5, 44,
-              _rows(["model", "test", "result", "environment"]))],
-            "The data checks of each project's latest validation",
-            [("data-checks", "checks", "Null rates, ranges, row counts, freshness", 12, 44,
-              _rows(["project_id", "version", "check_name", "result", "subject", "detail"], where="category = 'data'"))],
-        ],
-    },
-    "sharpsight-impact-analysis": {
-        "title": "Impact Analysis",
-        "audience": WORKS_IN_THE_FACTORY,
-        "rows": [
-            "What a change to a dataset or a metric would touch",
-            [("per-dataset", "usage", "Dashboards and charts per dataset", 6, 40,
-              {"viz_type": "table", "query_mode": "aggregate", "groupby": ["dataset_id", "dbt_model"],
-               "metrics": [{"expressionType": "SQL", "label": "dashboards", "sqlExpression": "COUNT(DISTINCT project_id)"},
-                           {"expressionType": "SQL", "label": "charts", "sqlExpression": "COUNT(*)"}],
-               "row_limit": 500, "include_search": True, "page_length": 25, "show_cell_bars": False}),
-             ("per-metric", "usage", "Dashboards and charts per metric", 6, 40,
-              {"viz_type": "table", "query_mode": "aggregate", "groupby": ["metric_id"],
-               "metrics": [{"expressionType": "SQL", "label": "dashboards", "sqlExpression": "COUNT(DISTINCT project_id)"},
-                           {"expressionType": "SQL", "label": "charts", "sqlExpression": "COUNT(*)"}],
-               "row_limit": 500, "include_search": True, "page_length": 25, "show_cell_bars": False})],
-            [("where-used", "usage", "Where each one is used — search a dataset, a metric or a model", 12, 56,
-              _rows(["dataset_id", "dbt_model", "metric_id", "dimension", "chart", "chart_type", "dashboard",
-                     "project_id", "gate", "environment"]))],
-            "Upstream: what each model is built from",
-            [("lineage", "dbt_models", "dbt lineage", 12, 40,
-              _rows(["model", "layer", "built_from", "feeds_dataset", "environment", "relation"]))],
-        ],
-    },
-    "sharpsight-releases": {
-        "title": "Releases",
-        "audience": WORKS_IN_THE_FACTORY,
-        "rows": [
-            "What was approved, by whom, and what shipped",
-            [("to-uat", "deployments", "Approved for UAT", 4, 18, _count("approved for UAT", "target = 'UAT' AND decision = 'approved'")),
-             ("to-prod", "deployments", "Approved for PROD", 4, 18, _count("approved for PROD", "target = 'PROD' AND decision = 'approved'")),
-             ("rejected", "deployments", "Rejected", 4, 18, _count("rejected", "decision = 'rejected'"))],
-            [("decisions", "deployments", "Every decision, newest first", 12, 44,
-              _rows(["decided_at", "project_id", "version", "target", "decision", "decided_by", "comment", "package",
-                     "package_sha256", "git_commit"], newest="decided_at"))],
-            "What a reviewer is asked to approve: what each commit took from Superset",
-            [("changes", "version_changes", "Chart by chart: what was specified, and what it is now", 12, 40,
-              _rows(["committed_at", "project_id", "from_version", "version", "slot", "what", "was", "now",
-                     "committed_by", "comment"], newest="committed_at"))],
-            "The package of each version, and where it stands",
-            [("packages", "projects", "Versions and their packages", 6, 44,
-              _rows(["project_id", "version", "gate", "environment", "package", "git_commit", "gate_since"],
-                    newest="gate_since")),
-             ("promotions", "gate_history", "Through the release gates", 6, 44,
-              _rows(["moved_at", "project_id", "version", "gate", "moved_by", "note"], newest="moved_at",
-                    where="gate IN ('APPROVED_FOR_UAT', 'UAT', 'UAT_FAILED', 'APPROVED_FOR_PROD', 'PROD')"))],
-        ],
-    },
     "sharpsight-audit-trail": {
         "title": "Audit trail",
         "audience": READS_THE_TRAIL,
@@ -258,6 +154,13 @@ DASHBOARDS: dict[str, dict[str, Any]] = {
     },
 }
 
+# The dashboards an earlier engine made over the raw tables, removed by ADR 0027. A sync deletes each one, with
+# its charts — but only one the engine made: its slug AND the engine's marks (the system tag, managed
+# externally). A dashboard a person made under one of these slugs, or named « BI Factory », is left alone.
+RETIRED_DASHBOARDS = ("sharpsight-bi-factory", "sharpsight-data-quality", "sharpsight-impact-analysis",
+                      "sharpsight-releases")
+CHART_DESCRIPTION = f"The AI BI engine's own records ({SCHEMA}."      # what _make writes on each of its charts
+
 
 class SupersetView:
     def __init__(self, registry: Registry, store: Store, audit: AuditLog, superset: SupersetAdapter,
@@ -275,6 +178,8 @@ class SupersetView:
         self._dashboards_ready = False
         self._checks: dict[tuple[str, str, Optional[str]], list[dict[str, Any]]] = {}
         self._tagged: set[tuple[str, int]] = set()      # charts and datasets already given their tags
+        self.retired: list[str] = []
+        self.skipped: list[str] = []
         self.last: dict[str, Any] = {}
         self.error: Optional[str] = None
 
@@ -289,14 +194,33 @@ class SupersetView:
             self._checks[key] = json.loads(done.stdout).get("checks", []) if done.returncode == 0 else []
         return self._checks[key]
 
+    def _projects(self) -> list[tuple[dict[str, Any], list[Any]]]:
+        """Each project with its versions — those whose records can be read. One the store cannot read (a
+        record an older or newer engine wrote) is passed over with a warning and named in `skipped`: one bad
+        record once took the whole copy, and /health with it, down for every project (re-audit, ADR 0027)."""
+        found: list[tuple[dict[str, Any], list[Any]]] = []
+        self.skipped = []
+        for body in self.store.list_projects():
+            project_id = body.get("project_id") if isinstance(body, dict) else None
+            try:
+                if not isinstance(project_id, str):
+                    raise ValueError("a project record without a project_id")
+                found.append((body, self.store.list_versions(project_id)))
+            except (ValueError, TypeError, KeyError) as error:
+                self.skipped.append(str(project_id))
+                log.warning("project %s is not shown in Superset — its records cannot be read: %s",
+                            project_id, str(error)[:300])
+        return found
+
     def records(self) -> dict[str, list[tuple]]:
         rows: dict[str, list[tuple]] = {name: [] for name in TABLES}
         tenant_of_project: dict[str, Optional[str]] = {}
         tenant_of_user = {name: user.tenant for name, user in self.registry.rbac.users.items()}
-        for body in self.store.list_projects():
+        projects = self._projects()
+        for body, versions in projects:
             project_id, tenant = body["project_id"], body.get("tenant")
             tenant_of_project[project_id] = tenant
-            latest = self.store.latest_version(project_id)
+            latest = versions[-1] if versions else None
             attempt = body.get("attempt") or {}
             found = latest.validation if latest else {}
             rows["projects"].append((
@@ -308,7 +232,7 @@ class SupersetView:
                 (latest.package or {}).get("file") if latest else None,
                 (latest.git_commit or "")[:12] if latest else None,
                 attempt.get("status"), (attempt.get("error") or "")[:300] or None))
-            for version in self.store.list_versions(project_id):
+            for version in versions:
                 rows["gate_history"] += [(tenant, project_id, version.version, step, change.status, change.by,
                                           change.at, change.note) for step, change in enumerate(version.history, 1)]
             if latest:
@@ -332,20 +256,17 @@ class SupersetView:
                                   record.get("action"), record.get("project_id"), record.get("outcome"),
                                   ", ".join(record.get("metrics") or []), ", ".join(record.get("datasets") or []),
                                   (record.get("git_commit") or "")[:12] or None, " ".join(note.split())[:300]))
-        # ── the registries and dbt, as rows: what Data Quality and Impact Analysis are drawn from ──────────
-        nodes = self.store.list_lineage()
-        node_of = {node["name"]: node for node in reversed(nodes)}            # production's, when it knows the model
+        # ── the registries, as rows: which governed dataset and metric each project's charts are drawn from ──
         used_dataset: dict[str, set[str]] = {}
         used_metric: dict[str, set[str]] = {}
-        for body in self.store.list_projects():
-            project_id, latest = body["project_id"], self.store.latest_version(body["project_id"])
+        for body, versions in projects:
+            project_id, latest = body["project_id"], versions[-1] if versions else None
             charts = (body.get("engine") or {}).get("charts", {})
             try:
                 spec = DashboardSpec(**body["spec"]) if body.get("spec") else None
-            except ValueError:
+            except (ValueError, TypeError):
                 spec = None                                                   # an older engine's: not read as usage
             for component in spec.components if spec else []:
-                dataset = self.registry.datasets.get(component.dataset or "")
                 used_dataset.setdefault(component.dataset or "", set()).add(project_id)
                 used_metric.setdefault(component.metric, set()).add(project_id)
                 rows["usage"].append((
@@ -353,42 +274,22 @@ class SupersetView:
                     latest.status if latest else (body.get("attempt") or {}).get("status") or "DRAFT",
                     latest.state if latest else "DEV", component.slot,
                     (charts.get(component.slot) or {}).get("name") or component.title, component.type,
-                    component.metric, component.dataset, component.dimension,
-                    dataset.source_model if dataset else None))
-            for version in self.store.list_versions(project_id):
+                    component.metric, component.dataset, component.dimension))
+            for version in versions:
                 package = version.package or {}
                 rows["deployments"] += [(body.get("tenant"), project_id, version.version, a.target, a.decision, a.by,
                                          a.at, a.comment, package.get("file"), (package.get("sha256") or "")[:16] or None,
                                          (version.git_commit or "")[:12] or None) for a in version.approvals]
-
-        def tests_of(node: Optional[dict[str, Any]]) -> tuple[int, int, int]:
-            tests = (node or {}).get("tests", [])
-            passed = sum(1 for test in tests if test.get("status") == "pass")
-            return len(tests), passed, len(tests) - passed
-
         for dataset in self.registry.datasets.values():
             rows["datasets"].append((
                 dataset.tenant, dataset.id, dataset.name, dataset.owner, dataset.domain or None,
                 "yes" if dataset.certified else "no", dataset.kind, dataset.environment, dataset.project,
-                dataset.source_model, f"{dataset.db_schema}.{dataset.source_model}" if dataset.db_schema else None,
-                dataset.version, dataset.freshness_sla_minutes, *tests_of(node_of.get(dataset.source_model)),
-                len(used_dataset.get(dataset.id, ()))))
+                dataset.relation or None,
+                dataset.version, dataset.freshness_sla_minutes, len(used_dataset.get(dataset.id, ()))))
         for metric in self.registry.metrics.values():
             rows["metrics"].append((metric.id, metric.name, metric.owner, "yes" if metric.certified else "no",
                                     metric.classification, metric.version, metric.unit or None,
                                     len(used_metric.get(metric.id, ()))))
-        feeds = {dataset.source_model: dataset.id for dataset in self.registry.datasets.values()}
-        for node in nodes:
-            path = node.get("path") or ""
-            layer = ("generated" if "ai_generated" in node.get("tags", []) else
-                     "seed" if node.get("resource_type") == "seed" else
-                     next((part for part in ("staging", "intermediate", "marts") if part in path), "model"))
-            rows["dbt_models"].append((node["name"], layer, node.get("environment"), node.get("materialized"),
-                                       (node.get("relation") or "").replace('"', ""),
-                                       ", ".join(parent["name"] for parent in node.get("depends_on", [])) or None,
-                                       *tests_of(node), feeds.get(node["name"])))
-            rows["dbt_tests"] += [(node["name"], node.get("environment"), test.get("name"), test.get("status") or "not run")
-                                  for test in node.get("tests", [])]
         # what each commit took from Superset — the trail has it, and the run says which version it became
         became = {run.request_id: run.version for run in self.store.list_runs(limit=500)}
         for record in self.audit.read(action="commit:edited_in_superset", limit=AUDIT_ROWS):
@@ -415,6 +316,9 @@ class SupersetView:
         connection = psycopg2.connect(self._dsn, connect_timeout=10, application_name="sharpsight-ai-bi view")
         try:
             with connection, connection.cursor() as cursor:          # one transaction: never read half-written
+                if not self._tables_ready:
+                    for table in RETIRED_TABLES:
+                        cursor.execute(f"drop table if exists {SCHEMA}.{table}")
                 for table, columns in TABLES.items():
                     if not self._tables_ready:                        # the definition may be an older one's
                         cursor.execute(f"drop table if exists {SCHEMA}.{table}")
@@ -447,9 +351,16 @@ class SupersetView:
         return None
 
     def ensure_dashboards(self) -> list[str]:
-        """Make the two dashboards if they are not there, or are an older version's. Returns what was made."""
+        """Make the dashboard if it is not there, or is an older version's, and delete those this engine no
+        longer makes. Returns what was made."""
         made: list[str] = []
+        self.retired = self.retire_dashboards()
         database_id = self.superset.ensure_database(*self._records_database, sql_lab=False)
+        # after the retired dashboards' charts, nothing is drawn from a retired table's dataset any more
+        for table in RETIRED_TABLES:
+            found = self.superset.find_dataset(database_id, SCHEMA, table)
+            if found:
+                self.superset.delete_dataset(found["id"])
         datasets: dict[str, int] = {}
         for table in TABLES:
             found = self.superset.find_dataset(database_id, SCHEMA, table)
@@ -470,6 +381,25 @@ class SupersetView:
                     "roles": [self.superset.ensure_role(name) for name in wanted_roles]})
         self._dashboards_ready = True
         return made
+
+    def retire_dashboards(self) -> list[str]:
+        """Delete the dashboards an earlier engine made and this one does not, with the charts it made on
+        them. Matched by slug and by the engine's own marks, never by title: a dashboard a person made, or one
+        that only shares a name, is not the engine's to delete. Returns the slugs deleted."""
+        deleted: list[str] = []
+        for slug in RETIRED_DASHBOARDS:
+            found = self.superset.get_dashboard(slug)
+            if not found or found.get("slug") != slug or not found.get("is_managed_externally") \
+                    or SYSTEM_TAG not in self.superset.dashboard_tags(found["id"]):
+                continue
+            for chart in self.superset.dashboard_charts(found["id"]):
+                # a chart a person added to it is theirs: only those _make wrote go with the dashboard
+                if (chart.get("description") or "").startswith(CHART_DESCRIPTION):
+                    self.superset.delete_chart(chart["id"])
+            self.superset.delete_dashboard(found["id"])
+            log.info("deleted %s (id %s): ADR 0027 removed it", slug, found["id"])
+            deleted.append(slug)
+        return deleted
 
     def _make(self, slug: str, view: dict[str, Any], datasets: dict[str, int]) -> int:
         existing = self.superset.get_dashboard(slug)
@@ -505,7 +435,7 @@ class SupersetView:
                     "slice_name": title, "viz_type": form["viz_type"], "datasource_id": datasets[table],
                     "datasource_type": "table", "dashboards": [dashboard_id],
                     "params": json.dumps({**form, "datasource": f"{datasets[table]}__table"}, ensure_ascii=False),
-                    "description": f"The AI BI engine's own records ({SCHEMA}.{table}).",
+                    "description": f"{CHART_DESCRIPTION}{table}).",
                     "is_managed_externally": True, "external_url": f"sharpsight://factory/{slug}/{key}"})
                 chart = self.superset.get_chart(chart_id) or {}
                 node = f"CHART-{key}"
@@ -521,12 +451,14 @@ class SupersetView:
         return dashboard_id
 
     # ── 3 · the gate, in Superset's own dashboard list ──────────────────────────────────────────────────────
-    def marks(self, body: dict[str, Any]) -> list[str]:
+    def marks(self, body: dict[str, Any], versions: Optional[list[Any]] = None) -> list[str]:
         """What Superset's own dashboard list should say of a project's dashboard: the environment and the gate
         it stands in, and its project. Three, and in that order of the alphabet, on purpose: the list shows the
         first two tags of a dashboard and counts the rest (seen on 6.1) — with a domain tag as well, the gate
         was the one hidden. The domain is said where it describes something: on the charts and the datasets."""
-        latest = self.store.latest_version(body["project_id"])
+        if versions is None:
+            versions = self.store.list_versions(body["project_id"])
+        latest = versions[-1] if versions else None
         gate = latest.status if latest else (body.get("attempt") or {}).get("status") or "DRAFT"
         return [GATE_TAG + gate, f"project:{body['project_id']}", f"env:{latest.state if latest else 'DEV'}"]
 
@@ -540,12 +472,12 @@ class SupersetView:
         with it — and a tag a person added is left alone. On its charts and datasets they never change
         (which project, which domain), so they are added once and not asked about again."""
         changed: list[dict[str, Any]] = []
-        for body in self.store.list_projects():
+        for body, versions in self._projects():
             engine = body.get("engine") or {}
             dashboard_id = engine.get("dashboard", {}).get("id")
             if dashboard_id is None or self.superset.get_dashboard(dashboard_id) is None:
                 continue
-            wanted = self.marks(body)
+            wanted = self.marks(body, versions)
             ours = [tag for tag in self.superset.dashboard_tags(dashboard_id) if tag.startswith(MANAGED_TAGS)]
             if sorted(ours) != sorted(wanted):
                 for tag in ours:
@@ -587,7 +519,9 @@ class SupersetView:
                                                     "action": "tagged", "tag": change["tag"]}],
                                   detail={"note": ", ".join(change["tags"]) + " in Superset's dashboard list", "was": change["was"]})
             loaded = {found.get("id"): found.get("version") for found in self.superset.extensions()}
-            self.last = {"at": utcnow(), "rows": published, "dashboards_made": made, "gates_tagged": len(tagged),
+            self.last = {"at": utcnow(), "rows": published, "dashboards_made": made,
+                         "dashboards_retired": list(self.retired), "gates_tagged": len(tagged),
+                         "projects_skipped": list(self.skipped),
                          # Superset's loader fails quietly — it prints, and starts without the extension:
                          # so it is asked, each time, whether sharpsight-bi.supx is among what it loaded
                          "extension": f"sharpsight.bi {loaded[EXTENSION]}" if EXTENSION in loaded else None}

@@ -15,7 +15,7 @@ Two providers are wired: `claude` (Anthropic) and `openai`. Each is a thin readi
   · whatever it names that the registry does not know is NOT trusted: `coerce_requirement` drops it and
     records it in `Requirement.unresolved`, exactly as the deterministic planner reports what it could not
     place. A model cannot smuggle an ungoverned metric, template or column past this step, so everything
-    downstream — policy, dbt, the specification, validation, review — is unchanged and does not know, or
+    downstream — policy, the specification, validation, review — is unchanged and does not know, or
     care, which of the three parsers wrote the requirement.
 
 The provider SDKs (`anthropic`, `openai`) are OPTIONAL and imported only when their provider is selected, so

@@ -112,15 +112,15 @@ button.ss-rail-link[aria-current="page"] { background: var(--ss-primary-wash); c
 
 /* ── how a chart is drawn: a row of kinds ────────────────────────────────────────────────────────────── */
 .ss-kindrow { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
-.ss-kindbtn { all: unset; box-sizing: border-box; display: grid; justify-items: center; gap: 2px;
+.ss-kind-button { all: unset; box-sizing: border-box; display: grid; justify-items: center; gap: 2px;
   padding: 6px 8px; min-width: 56px; border: 1px solid var(--ss-border); border-radius: var(--ss-radius-sm);
   cursor: pointer; font-size: 10px; color: var(--ss-muted); transition: border-color .12s, background .12s; }
-.ss-kindbtn:hover:not(:disabled) { border-color: var(--ss-primary-line); background: var(--ss-primary-wash);
+.ss-kind-button:hover:not(:disabled) { border-color: var(--ss-primary-line); background: var(--ss-primary-wash);
   color: var(--ss-primary-dark); }
-.ss-kindbtn[aria-pressed="true"] { border-color: var(--ss-primary); background: var(--ss-primary-wash);
+.ss-kind-button[aria-pressed="true"] { border-color: var(--ss-primary); background: var(--ss-primary-wash);
   color: var(--ss-primary-dark); font-weight: 600; }
-.ss-kindbtn:disabled { cursor: default; }
-.ss-kindbtn-icon { width: 18px; height: 18px; }
+.ss-kind-button:disabled { cursor: default; }
+.ss-kind-button-icon { width: 18px; height: 18px; }
 .ss-devices, .ss-zoom { display: inline-flex; gap: 2px; align-items: center; }
 .ss-device-icon { width: 15px; height: 15px; }
 

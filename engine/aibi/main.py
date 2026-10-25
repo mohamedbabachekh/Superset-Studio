@@ -23,7 +23,7 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
@@ -32,11 +32,11 @@ from pydantic import BaseModel, Field, field_validator
 from . import __version__, compatibility
 from .audit import AuditLog
 from .config import Settings, get_settings
+from .config import deploy_enabled as deploy_enabled_in_environment
 from .config import targets as config_targets
 from .copilot import Copilot, diff as spec_diff
 from .data_gateway import DataGateway
 from .deploy import Deployer
-from .dbt_runner import DbtRunner, lineage_from_artifacts, semantic_layer
 from .git_adapter import GitAdapter, GitError
 from .layout import problems as layout_problems
 from .layout import resolve as layout_in_force
@@ -44,25 +44,154 @@ from .layout import source as layout_source
 from .lifecycle import Lifecycle, LifecycleError
 from .llm import get_parser
 from .people import People
-from .models import HELD, ComponentSpec, DashboardSpec, RunRecord, utcnow
+from .models import HELD, ComponentSpec, DashboardSpec, Requirement, RunRecord, utcnow
 from .picture import PictureError, Pictures
 from .pipeline import Pipeline
-from .planner import new_steps
+from .planner import new_steps, slugify
 from .policy_engine import Identity, PolicyEngine, PolicyError
 from .registry import Registry, RegistryError
-from .store import Store
+from .store import ProjectUnreadable, Store
 from .superset_adapter import SupersetAdapter, SupersetError
 from .superset_view import SupersetView
 from .tools import Toolbox, ToolContext, ToolError
 from .visual_qa_agent import VisualQaAgent
 
 
+class _ReadAhead:
+    """The requirement parser, able to read a request BEFORE its run starts.
+
+    A run holds the lock of the project it is about (ProjectLocks, below), and for a generation that project is
+    named by the request itself: so the request is read when it arrives, to answer 409 there and then, and the
+    pipeline is handed that same reading instead of asking the parser — perhaps a model — a second time,
+    and perhaps being answered differently."""
+
+    def __init__(self, parser: Any):
+        self.inner = parser
+        self._held: dict[str, list[Requirement]] = {}
+        self._guard = threading.Lock()
+
+    @property
+    def name(self) -> str:
+        return self.inner.name
+
+    def __getattr__(self, attribute: str) -> Any:
+        return getattr(self.inner, attribute)
+
+    def read_ahead(self, prompt: str) -> Requirement:
+        requirement = self.inner.parse(prompt)
+        with self._guard:
+            self._held.setdefault(prompt, []).append(requirement)
+        return requirement
+
+    def forget(self, prompt: str) -> None:
+        """A request read ahead that will not run (refused with a 409): its reading is not kept."""
+        with self._guard:
+            held = self._held.get(prompt)
+            if held:
+                held.pop()
+                if not held:
+                    del self._held[prompt]
+
+    def parse(self, prompt: str) -> Requirement:
+        with self._guard:
+            held = self._held.get(prompt)
+            if held:
+                requirement = held.pop(0)
+                if not held:
+                    del self._held[prompt]
+                return requirement
+        return self.inner.parse(prompt)
+
+
+class ProjectLocks:
+    """One lock per project: what changes a project — a generation, a commit, a discard, a restore, a
+    deployment — runs alone ON THAT PROJECT, and does not wait for another project's. One global lock made an
+    audit wait 11 to 12 minutes behind 409s that had nothing to do with what it asked (ADR 0027).
+
+    A lock is not waited for: a second change to a busy project is refused with a 409 that names the project
+    and what holds it, because the person asking is the one who decides whether to try again."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+        self._holders: dict[str, str] = {}
+
+    def take(self, project_id: str, holder: str) -> None:
+        with self._guard:
+            lock = self._locks.setdefault(project_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail=(
+                f"project {project_id} is busy: {self._holders.get(project_id, 'another change')} is running on "
+                "it. Try again when it ends; other projects are not held up by it."))
+        self._holders[project_id] = holder
+
+    def release(self, project_id: str) -> None:
+        self._holders.pop(project_id, None)
+        self._locks[project_id].release()
+
+    def holder(self, project_id: str) -> Optional[str]:
+        return self._holders.get(project_id)
+
+    def run(self, project_id: str, holder: str, job: Callable[[], Any]) -> Any:
+        """`job`, holding the project's lock for as long as it takes."""
+        self.take(project_id, holder)
+        try:
+            return job()
+        finally:
+            self.release(project_id)
+
+
+class RunQueue:
+    """How many runs go at once. A run past that waits its turn — first come, first served — and says its
+    place: each one drives the BI engine and a browser, and the kit shares the machine with the platform."""
+
+    def __init__(self, capacity: int = 2):
+        self.capacity = capacity
+        self._turn = threading.Condition()
+        self._running: set[str] = set()
+        self._waiting: list[str] = []
+
+    def enter(self, run_id: str) -> Optional[int]:
+        """None when the run may start now; otherwise its place in the queue, from 1."""
+        with self._turn:
+            if not self._waiting and len(self._running) < self.capacity:
+                self._running.add(run_id)
+                return None
+            self._waiting.append(run_id)
+            return len(self._waiting)
+
+    def wait(self, run_id: str) -> None:
+        with self._turn:
+            while run_id in self._waiting:
+                if self._waiting[0] == run_id and len(self._running) < self.capacity:
+                    self._waiting.pop(0)
+                    self._running.add(run_id)
+                    break
+                self._turn.wait()
+
+    def leave(self, run_id: str) -> None:
+        with self._turn:
+            self._running.discard(run_id)
+            if run_id in self._waiting:
+                self._waiting.remove(run_id)
+            self._turn.notify_all()
+
+    def place(self, run_id: str) -> Optional[int]:
+        with self._turn:
+            return self._waiting.index(run_id) + 1 if run_id in self._waiting else None
+
+
+# Kept by the module, not by the service: every route that changes a project goes through them, and so does a
+# test that gives this module a stand-in service.
+PROJECT_LOCKS = ProjectLocks()
+RUNS = RunQueue()
+
+
 class Service:
     def __init__(self, settings: Settings):
         self.settings = settings
         state = settings.state_dir
-        self.registry = Registry(settings.registry_dir, generated_dir=state / "registry" / "datasets",
-                                 prod_manifest=settings.dbt_prod_state_dir / "manifest.json")
+        self.registry = Registry(settings.registry_dir, generated_dir=state / "registry" / "datasets")
         self.policy = PolicyEngine(self.registry)
         self.audit = AuditLog(state / "audit", settings.secrets())
         self.store = Store(state / "control-plane.sqlite")
@@ -70,14 +199,12 @@ class Service:
         self.superset = SupersetAdapter(settings.superset_url, settings.superset_user, settings.superset_password)
         self.tools = Toolbox(
             registry=self.registry, policy=self.policy, gateway=DataGateway(settings.reader_dsn, self.policy),
-            dbt=DbtRunner(settings.dbt_env(), settings.dbt_prod_state_dir), git=self.git, superset=self.superset,
-            store=self.store, audit=self.audit,
+            git=self.git, superset=self.superset, store=self.store, audit=self.audit,
             visual=VisualQaAgent(settings.superset_url, settings.superset_user, settings.superset_password,
                                  self.registry.policies,
                                  {kind: v.engine_type for kind, v in self.registry.visualizations.items()}),
             state_dir=state, bi_database_name=settings.superset_database_name,
-            bi_database_uri=settings.superset_database_uri, superset_public_url=settings.superset_public_url,
-            dbt_dev_schema=settings.dbt_dev_schema)
+            bi_database_uri=settings.superset_database_uri, superset_public_url=settings.superset_public_url)
         self.lifecycle = Lifecycle(self.tools, settings.exports_dir)
         # the Studio's tiles: one picture of the dashboard, cut per slot (aibi/picture.py)
         self.pictures = Pictures(self.tools.visual, state)
@@ -87,8 +214,8 @@ class Service:
         self.deployer = Deployer(self.store, self.audit, self.lifecycle, self.policy, self.registry)
         self.targets = config_targets()
         self.people = People(self.registry, self.policy, self.superset, self.audit, settings.superset_user)
-        self.parser = get_parser(settings.llm_provider, self.registry, model=settings.llm_model,
-                                 api_key=settings.llm_api_key, base_url=settings.llm_base_url)
+        self.parser = _ReadAhead(get_parser(settings.llm_provider, self.registry, model=settings.llm_model,
+                                            api_key=settings.llm_api_key, base_url=settings.llm_base_url))
         self.pipeline = Pipeline(self.tools, self.lifecycle, self.parser)
         # Superset is the interface: the engine's own records are shown there — tables, two dashboards, the
         # gate of each project as a tag (superset_view.py). A Superset session of its own: it runs beside a
@@ -99,8 +226,7 @@ class Service:
             self.git.projects.path, settings.records_dsn,
             (settings.superset_database_name.replace("(read-only)", "records (read-only)"),
              settings.records_database_uri))
-        # one generation at a time: each drives dbt and a browser, and two would also race on one dashboard
-        self.busy = threading.Lock()
+        RUNS.capacity = settings.parallel_runs
         self._compatibility: tuple[float, dict[str, Any]] = (0.0, {})
 
     def compatibility(self, fresh: bool = False) -> dict[str, Any]:
@@ -114,18 +240,12 @@ class Service:
         return found
 
     def bootstrap(self) -> None:
-        commit = self.git.sync_governed_project(self.settings.dbt_project_dir)
         self.git.projects.ensure()
-        nodes = lineage_from_artifacts(self.settings.dbt_prod_state_dir, "prod")
-        self.store.save_lineage(nodes)
-        self.dbt_semantic_layer = semantic_layer(self.settings.dbt_prod_state_dir,
-                                                 [m.key for m in self.registry.metrics.values()])
         self.audit.record(action="service:start", user="system", request_id="-", actor="system",
                           ai_model=self.parser.name,
-                          git_commit=commit,
-                          detail={"version": __version__, "dbt_project_commit": commit, "dbt_models": len(nodes),
+                          detail={"version": __version__,
                                   "untested_components": self.compatibility(fresh=True)["untested"],
-                                  "dbt_semantic_layer": self.dbt_semantic_layer,
+                                  "deploy_enabled": self.settings.deploy_enabled,
                                   "datasets": len(self.registry.datasets), "metrics": len(self.registry.metrics),
                                   "templates": len(self.registry.templates)})
 
@@ -158,6 +278,12 @@ async def _registry(_, exc: RegistryError):
 @app.exception_handler(LifecycleError)
 async def _lifecycle(_, exc: LifecycleError):
     return JSONResponse(status_code=409, content={"error": str(exc)})
+
+
+@app.exception_handler(ProjectUnreadable)
+async def _unreadable(_, exc: ProjectUnreadable):
+    # the project's stored body is broken: said as such, and not as the engine failing
+    return JSONResponse(status_code=409, content={"error": str(exc), "code": "project_unreadable"})
 
 
 @app.exception_handler(ToolError)
@@ -193,9 +319,6 @@ SUPERSET_MAY = frozenset({
     ("GET", "/projects/{project_id}/report"), ("GET", "/datasets/{dataset_id}/lineage"),
     # the immutable package a version was cut as (§47.2 « Export Package »): reading it is not promoting it
     ("GET", "/projects/{project_id}/versions/{version}/package"),
-    # where a version may go, where it has been, and taking it there — never approving it to go
-    ("GET", "/targets"), ("GET", "/projects/{project_id}/deployments"),
-    ("POST", "/projects/{project_id}/versions/{version}/deploy"),
     # the explorer's governed lists (the brief's section 7): read-only, and filtered to this person
     ("GET", "/datasets"), ("GET", "/metrics"), ("GET", "/templates"),
     # one governed dataset, for the Studio's data-modelling screen: its registry metadata and its COLUMNS —
@@ -205,8 +328,32 @@ SUPERSET_MAY = frozenset({
 })
 
 
+# Where a version may go, where it has been, and taking it there — never approving it to go. Parked with
+# deployment itself (ADR 0027: one Superset in v1): Superset's token is allowed them only when
+# AIBI_DEPLOY_ENABLED is on, and with it off the routes answer 404 to everyone.
+DEPLOY_MAY = frozenset({
+    ("GET", "/targets"), ("GET", "/projects/{project_id}/deployments"),
+    ("POST", "/projects/{project_id}/versions/{version}/deploy"),
+})
+
+
+def deploy_enabled() -> bool:
+    """The running service's setting; read from the environment when there is no service (a test, a check)."""
+    settings = getattr(service, "settings", None)
+    found = getattr(settings, "deploy_enabled", None)
+    return deploy_enabled_in_environment() if found is None else bool(found)
+
+
+def _deploy_parked() -> None:
+    if not deploy_enabled():
+        raise HTTPException(status_code=404, detail=(
+            "deploying a version to another Superset is not part of v1 (ADR 0027): there is one Superset. "
+            "AIBI_DEPLOY_ENABLED=true turns it back on."))
+
+
 def superset_may(method: str, route: str) -> bool:
-    return (method.upper(), route) in SUPERSET_MAY
+    pair = (method.upper(), route)
+    return pair in SUPERSET_MAY or (pair in DEPLOY_MAY and deploy_enabled())
 
 
 def _same(presented: str, expected: str) -> bool:
@@ -255,7 +402,8 @@ def health() -> dict[str, Any]:
             "ai_model": service.parser.name,
             "registry": {"datasets": len(service.registry.datasets), "metrics": len(service.registry.metrics),
                          "templates": len(service.registry.templates)},
-            "dbt_semantic_layer": service.dbt_semantic_layer,
+            # projects whose stored record cannot be read: left out of every list, and counted here
+            "unreadable_projects": _unreadable_projects(),
             # when the engine's records were last copied to where Superset draws them, and how many — and
             # why not, if the last attempt failed (it is tried again within a minute)
             "shown_in_superset": {**service.view.last, "error": service.view.error},
@@ -350,27 +498,72 @@ class GenerateRequest(BaseModel):
     wait: bool = False
 
 
+def _launch(run: RunRecord, job: Callable[[], Any], locked: Optional[str], wait: bool = False) -> Optional[int]:
+    """Start `job` as the run's own thread, in its turn (RUNS), and release the lock of the project `locked`
+    when it ends — the caller took that lock. Returns the run's place when it has to wait, None otherwise."""
+    def work() -> None:
+        try:
+            RUNS.wait(run.id)
+            job()
+        finally:
+            RUNS.leave(run.id)
+            if locked:
+                PROJECT_LOCKS.release(locked)
+
+    try:
+        place = RUNS.enter(run.id)
+        if wait:
+            work()
+            return None
+        threading.Thread(target=work, name=f"run-{run.id}", daemon=True).start()
+        return place
+    except BaseException:
+        # nothing will run, so nothing may stay held: neither its turn nor the project
+        if not wait:
+            RUNS.leave(run.id)
+            if locked:
+                PROJECT_LOCKS.release(locked)
+        raise
+
+
+def _started(run: RunRecord, place: Optional[int], **more: Any) -> dict[str, Any]:
+    return {"run_id": run.id, "request_id": run.request_id, "status": "running", "project_id": run.project_id,
+            **({"queued": True, "place": place} if place else {}), **more}
+
+
+def _target_of(prompt: str) -> Optional[str]:
+    """The project a generation request is about, read the way the pipeline reads it (slugify(subject)).
+    None when the request cannot be read: the pipeline reads it again, and its run says why it could not."""
+    read = getattr(service.parser, "read_ahead", service.parser.parse)
+    try:
+        return slugify(read(prompt).subject)
+    except Exception:  # noqa: BLE001 — a request that cannot be read is the run's to report, not this route's
+        return None
+
+
 @app.post("/projects/generate")
 def generate(request: GenerateRequest, response: Response, identity: Identity = Depends(caller)) -> Any:
     service.policy.require(identity, "bi.generate")
-    if not service.busy.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="a generation is already running; this kit runs one at a time")
+    target = _target_of(request.prompt)
     run = RunRecord(id=uuid.uuid4().hex[:12], request_id=str(uuid.uuid4()), user=identity.user,
-                    prompt=request.prompt, ai_model=service.parser.name, steps=new_steps())
-    service.store.save_run(run)
-
-    def work() -> None:
+                    project_id=target, prompt=request.prompt, ai_model=service.parser.name, steps=new_steps())
+    if target:
         try:
-            service.pipeline.execute(run, identity)
-        finally:
-            service.busy.release()
-
+            PROJECT_LOCKS.take(target, f"run {run.id} by {identity.user}")
+        except HTTPException:
+            getattr(service.parser, "forget", lambda prompt: None)(request.prompt)
+            raise
+    try:
+        service.store.save_run(run)
+    except BaseException:
+        if target:
+            PROJECT_LOCKS.release(target)
+        raise
+    place = _launch(run, lambda: service.pipeline.execute(run, identity), target, wait=request.wait)
     if request.wait:
-        work()
         return service.store.get_run(run.id)
-    threading.Thread(target=work, name=f"run-{run.id}", daemon=True).start()
     response.status_code = 202
-    return {"run_id": run.id, "request_id": run.request_id, "status": "running"}
+    return _started(run, place)
 
 
 @app.get("/runs/{run_id}")
@@ -378,7 +571,9 @@ def get_run(run_id: str, identity: Identity = Depends(reader)) -> Any:
     run = service.store.get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"no run {run_id}")
-    return run
+    place = RUNS.place(run_id)
+    # a run waiting its turn is still `running` to whoever polls it; it also says where it stands
+    return {**run.model_dump(), "queued": True, "place": place} if place else run
 
 
 @app.get("/runs")
@@ -452,30 +647,27 @@ def project_commit(project_id: str, body: Commit, response: Response, identity: 
     spec = DashboardSpec(**project["spec"])
     spec.components = [ComponentSpec(**found["_adopted"][c.slot]) if c.slot in found["_adopted"] else c
                        for c in spec.components]
-    if not service.busy.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="a generation is already running; this kit runs one at a time")
     taken = {c["slot"]: c["changed"] for c in found["charts"] if c["slot"] in found["would_take"]}
     run = RunRecord(id=uuid.uuid4().hex[:12], request_id=str(uuid.uuid4()), user=identity.user, project_id=project_id,
                     prompt=(f"Commit of what was edited in Superset for {project_id} ({', '.join(sorted(taken))})"
                             + (f": {body.comment}" if body.comment else "")),
                     ai_model=service.parser.name, steps=new_steps())
-    service.store.save_run(run)
-    service.audit.record(action="commit:edited_in_superset", user=identity.user, request_id=run.request_id,
-                         actor="human", project_id=project_id, metrics=spec.metrics(),
-                         detail={"taken": taken, "comment": body.comment, "from_version": found["version"],
-                                 "set_back": {c["slot"]: c["not_carried"] for c in found["charts"] if c["not_carried"]},
-                                 "undone_on_the_dashboard": found["on_the_dashboard"]})
-
-    def work() -> None:
-        try:
-            service.pipeline.execute(run, identity, edited=(project_id, spec))
-        finally:
-            service.busy.release()
-
-    threading.Thread(target=work, name=f"run-{run.id}", daemon=True).start()
+    PROJECT_LOCKS.take(project_id, f"run {run.id} by {identity.user}")
+    try:
+        service.store.save_run(run)
+        service.audit.record(action="commit:edited_in_superset", user=identity.user, request_id=run.request_id,
+                             actor="human", project_id=project_id, metrics=spec.metrics(),
+                             detail={"taken": taken, "comment": body.comment, "from_version": found["version"],
+                                     "set_back": {c["slot"]: c["not_carried"] for c in found["charts"]
+                                                  if c["not_carried"]},
+                                     "undone_on_the_dashboard": found["on_the_dashboard"]})
+    except BaseException:
+        PROJECT_LOCKS.release(project_id)
+        raise
+    place = _launch(run, lambda: service.pipeline.execute(run, identity, edited=(project_id, spec)), project_id)
     response.status_code = 202
-    return {"run_id": run.id, "request_id": run.request_id, "status": "running", "taken": sorted(taken),
-            "set_back": found["would_set_back"], "undone_on_the_dashboard": found["on_the_dashboard"]}
+    return _started(run, place, taken=sorted(taken), set_back=found["would_set_back"],
+                    undone_on_the_dashboard=found["on_the_dashboard"])
 
 
 # ── the Studio ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -633,7 +825,8 @@ def _studio_payload(project: dict[str, Any], identity: Identity) -> dict[str, An
         # here and is not meant to be: PROD needs a second person, on the command line.
         "versions": [{"version": v.version, "status": v.status, "state": v.state, "created_at": v.created_at,
                       "created_by": v.created_by, "title": v.title,
-                      "git_commit": v.git_commit, "package": (v.package or {}).get("name"),
+                      # the package's file name, as lifecycle.build_package records it (`file`)
+                      "git_commit": v.git_commit, "package": (v.package or {}).get("file"),
                       "validation": (v.validation or {}).get("summary") or {}}
                      for v in service.store.list_versions(project["project_id"])],
         "ask": service.copilot.examples(spec, template),
@@ -749,36 +942,36 @@ def commit_draft(project_id: str, body: Commit, response: Response, identity: Id
     if latest and latest.status in HELD:
         raise LifecycleError(f"{project_id} v{latest.version} is {latest.status}: this kit has one BI engine, so a "
                              "commit would rewrite the promoted dashboard in place")
-    if not service.busy.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="a generation is already running; this kit runs one at a time")
     run = RunRecord(id=uuid.uuid4().hex[:12], request_id=str(uuid.uuid4()), user=identity.user, project_id=project_id,
                     prompt=(f"Commit of the Studio draft of {project_id}"
                             + (f": {body.comment}" if body.comment else "")),
                     ai_model=service.parser.name, steps=new_steps())
-    service.store.save_run(run)
-    service.audit.record(action="commit:studio_draft", user=identity.user, request_id=run.request_id, actor="human",
-                         project_id=project_id, metrics=spec.metrics(),
-                         detail={"comment": body.comment, "from_version": latest.version if latest else None,
-                                 "layout_of": layout_source(spec), "saved_at": project["draft"]["saved_at"],
-                                 "saved_by": project["draft"]["saved_by"]})
+    PROJECT_LOCKS.take(project_id, f"run {run.id} by {identity.user}")
+    try:
+        service.store.save_run(run)
+        service.audit.record(action="commit:studio_draft", user=identity.user, request_id=run.request_id,
+                             actor="human", project_id=project_id, metrics=spec.metrics(),
+                             detail={"comment": body.comment, "from_version": latest.version if latest else None,
+                                     "layout_of": layout_source(spec), "saved_at": project["draft"]["saved_at"],
+                                     "saved_by": project["draft"]["saved_by"]})
+    except BaseException:
+        PROJECT_LOCKS.release(project_id)
+        raise
 
     def work() -> None:
-        try:
-            done = service.pipeline.execute(run, identity, edited=(project_id, spec))
-            if done.status == "succeeded":
-                # the draft became the version: what is left to edit is the version itself — unless a newer
-                # draft was saved meanwhile, which is kept, to be committed or thrown away on its own
-                body_now = service.store.get_project(project_id) or {}
-                held = body_now.get("draft")
-                if held is not None and (_token(held), held.get("saved_at")) == committed:
-                    body_now.pop("draft")
-                    service.store.save_project(project_id, body_now, utcnow())
-        finally:
-            service.busy.release()
+        done = service.pipeline.execute(run, identity, edited=(project_id, spec))
+        if done.status == "succeeded":
+            # the draft became the version: what is left to edit is the version itself — unless a newer
+            # draft was saved meanwhile, which is kept, to be committed or thrown away on its own
+            body_now = service.store.get_project(project_id) or {}
+            held = body_now.get("draft")
+            if held is not None and (_token(held), held.get("saved_at")) == committed:
+                body_now.pop("draft")
+                service.store.save_project(project_id, body_now, utcnow())
 
-    threading.Thread(target=work, name=f"run-{run.id}", daemon=True).start()
+    place = _launch(run, work, project_id)
     response.status_code = 202
-    return {"run_id": run.id, "request_id": run.request_id, "status": "running", "layout_of": layout_source(spec)}
+    return _started(run, place, layout_of=layout_source(spec))
 
 
 class ProposeRequest(BaseModel):
@@ -858,7 +1051,7 @@ class Deploy(BaseModel):
     comment: str = Field(default="", max_length=500)
 
 
-@app.get("/targets")
+@app.get("/targets", dependencies=[Depends(_deploy_parked)])
 def deployment_targets(identity: Identity = Depends(reader)) -> Any:
     """Where a version may be deployed from here. A target is a Superset somewhere else, named in this
     service's environment and written down nowhere in the repository."""
@@ -867,7 +1060,7 @@ def deployment_targets(identity: Identity = Depends(reader)) -> Any:
             for name, target in sorted(service.targets.items())]
 
 
-@app.get("/projects/{project_id}/deployments")
+@app.get("/projects/{project_id}/deployments", dependencies=[Depends(_deploy_parked)])
 def deployments(project_id: str, identity: Identity = Depends(reader)) -> Any:
     """Every deployment of this project, most recent last — what went where, when, by whom, and what was
     read back."""
@@ -875,7 +1068,7 @@ def deployments(project_id: str, identity: Identity = Depends(reader)) -> Any:
     return project.get("deployments") or []
 
 
-@app.post("/projects/{project_id}/versions/{version}/deploy")
+@app.post("/projects/{project_id}/versions/{version}/deploy", dependencies=[Depends(_deploy_parked)])
 def deploy(project_id: str, version: str, body: Deploy, request: Request,
            identity: Identity = Depends(caller)) -> Any:
     """Take a version to another Superset, and prove it arrived.
@@ -895,13 +1088,8 @@ def deploy(project_id: str, version: str, body: Deploy, request: Request,
     refused = service.deployer.refusal(record, target, body.gate)
     if refused:
         raise LifecycleError(refused)
-    if not service.busy.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="a generation is already running; this kit runs one at a time")
-    try:
-        return service.deployer.deploy(record, target, body.gate, identity.user, str(uuid.uuid4()),
-                                       uuid.uuid4().hex[:12])
-    finally:
-        service.busy.release()
+    return PROJECT_LOCKS.run(project_id, f"a deployment by {identity.user}", lambda: service.deployer.deploy(
+        record, target, body.gate, identity.user, str(uuid.uuid4()), uuid.uuid4().hex[:12]))
 
 
 @app.get("/projects/{project_id}/report")
@@ -950,33 +1138,59 @@ def picture(project_id: str, slot: str, identity: Identity = Depends(reader)) ->
 
 
 # ── projects and versions ───────────────────────────────────────────────────────────────────────────────────
-@app.get("/projects")
-def projects(identity: Identity = Depends(reader)) -> Any:
+def _listed(body: dict[str, Any]) -> dict[str, Any]:
+    latest = service.store.latest_version(body["project_id"])
+    attempt = body.get("attempt") or {}
+    return {"project_id": body["project_id"], "title": body.get("title"), "template": body.get("template"),
+            "created_by": body.get("created_by"),
+            # where its latest version stands among the quality gates — and, for a project that
+            # has no version, where its only attempt stopped
+            "version": latest.version if latest else None,
+            "status": latest.status if latest else attempt.get("status"),
+            "environment": latest.state if latest else "DEV",
+            # the last generation asked of it, whether or not it produced a version
+            "last_attempt": {k: attempt.get(k) for k in ("run_id", "status", "version", "by", "error")}
+            if attempt else None,
+            "dashboard": ((body.get("engine") or {}).get("dashboard") or {}).get("url")}
+
+
+def _readable_projects(tenant: Optional[str]) -> list[dict[str, Any]]:
+    """Each project as the list shows it, each read on its own: one whose record is broken is left out, logged
+    and counted (/health), and the others are listed. One stored field this version did not know once made
+    this a 500, and the SQL Lab panel and the records copy went down with it."""
     found = []
     for body in service.store.list_projects():
-        if body.get("tenant") != identity.tenant:
+        if tenant is not None and body.get("tenant") != tenant:
             continue
-        latest = service.store.latest_version(body["project_id"])
-        attempt = body.get("attempt") or {}
-        found.append({"project_id": body["project_id"], "title": body.get("title"), "template": body.get("template"),
-                      "created_by": body.get("created_by"),
-                      # where its latest version stands among the quality gates — and, for a project that
-                      # has no version, where its only attempt stopped
-                      "version": latest.version if latest else None,
-                      "status": latest.status if latest else attempt.get("status"),
-                      "environment": latest.state if latest else "DEV",
-                      # the last generation asked of it, whether or not it produced a version
-                      "last_attempt": {k: attempt.get(k) for k in ("run_id", "status", "version", "by", "error")}
-                      if attempt else None,
-                      "dashboard": (body.get("engine") or {}).get("dashboard", {}).get("url")})
+        project_id = str(body.get("project_id"))
+        try:
+            found.append(_listed(body))
+        except Exception as exc:  # noqa: BLE001 — whatever is wrong with one record, the list still answers
+            service.store.mark_unreadable(project_id, f"{type(exc).__name__}: {str(exc)[:300]}")
+            continue
+        service.store.unreadable.pop(project_id, None)
     return found
+
+
+def _unreadable_projects() -> dict[str, Any]:
+    try:
+        _readable_projects(None)
+    except Exception as exc:  # noqa: BLE001 — the store itself: /health says so rather than failing
+        return {"count": None, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+    broken = dict(service.store.unreadable)
+    return {"count": len(broken), "projects": broken}
+
+
+@app.get("/projects")
+def projects(identity: Identity = Depends(reader)) -> Any:
+    return _readable_projects(identity.tenant)
 
 
 @app.get("/projects/{project_id}")
 def project(project_id: str, identity: Identity = Depends(reader)) -> Any:
     body = _project(project_id, identity)
     return {"project": {k: body.get(k) for k in ("project_id", "title", "template", "tenant", "created_by",
-                                                 "created_at", "spec", "spec_valid", "engine", "dbt", "attempt")},
+                                                 "created_at", "spec", "spec_valid", "engine", "attempt")},
             "versions": service.store.list_versions(project_id),
             "git": service.git.projects.log(limit=20, path=project_id)}
 
@@ -1060,12 +1274,8 @@ def reject(project_id: str, rejection: Rejection, identity: Identity = Depends(c
 @app.post("/projects/{project_id}/discard")
 def discard(project_id: str, identity: Identity = Depends(caller)) -> Any:
     _project(project_id, identity)
-    if not service.busy.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="a generation is running on this BI engine; try again after it")
-    try:
-        return service.lifecycle.discard(identity, project_id, str(uuid.uuid4()))
-    finally:
-        service.busy.release()
+    return PROJECT_LOCKS.run(project_id, f"a discard by {identity.user}",
+                             lambda: service.lifecycle.discard(identity, project_id, str(uuid.uuid4())))
 
 
 @app.post("/projects/{project_id}/restore")
@@ -1078,16 +1288,15 @@ def restore(project_id: str, request: Restore, identity: Identity = Depends(call
         raise LifecycleError("a dashboard in PROD is not restored in place: generate a new version and promote it")
     spec = service.lifecycle.specification_at(project_id, request.version)
     ctx = _context(identity, project_id)
-    if not service.busy.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="a generation is running on this BI engine; try again after it")
-    try:
+
+    def put_back() -> dict[str, Any]:
         verdict = service.tools.save_dashboard_spec(ctx, spec=spec)
         if not verdict.passed:
             raise LifecycleError("that version's specification is no longer valid: "
                                  + "; ".join(f"{c.name} {c.detail}" for c in verdict.failures))
-        applied = service.tools.apply_specification(ctx)
-    finally:
-        service.busy.release()
+        return service.tools.apply_specification(ctx)
+
+    applied = PROJECT_LOCKS.run(project_id, f"a restore by {identity.user}", put_back)
     service.audit.record(action="restore", user=identity.user, request_id=ctx.request_id, actor="human",
                          project_id=project_id, detail={"restored_version": request.version},
                          superset_assets=[{"type": "dashboard", "id": applied["dashboard"]["id"], "action": "restored"}])

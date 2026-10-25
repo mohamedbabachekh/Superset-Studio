@@ -7,9 +7,12 @@ from aibi.chart_agent import ChartAgent
 from aibi.dataset_agent import DatasetAgent
 from aibi.models import ComponentSpec, DashboardSpec
 
+# what the former transformation path registered for the brief's map, in the volume of a kit that ran it
+GENERATED = "cem.cem_qoe__qoe_daily_region_iso"
+
 
 def _specified(registry, dashboards, semantic, policy, requirement):
-    """Draft → resolve → specify, the way the pipeline does it once the geographic dataset exists."""
+    """Draft → resolve → specify, the way the pipeline does it: every component on a governed dataset."""
     identity = policy.identify("dev.user")
     template = registry.template(requirement.template)
     metrics, _ = semantic.find_metrics(requirement)
@@ -28,16 +31,16 @@ def _specified(registry, dashboards, semantic, policy, requirement):
     return spec, gaps, notes + spec_notes, identity, template, agent, candidates
 
 
-def test_the_certified_mart_is_preferred_and_the_map_is_what_is_missing(registry, dashboards, semantic, policy, requirement):
-    spec, gaps, _, _, _, agent, _ = _specified(registry, dashboards, semantic, policy, requirement)
+def test_the_certified_mart_is_preferred_and_nothing_is_missing(registry, dashboards, semantic, policy, requirement):
+    """The map's region code is a column of the mart: the brief's request leaves no gap, so nothing has to be
+    built for it, and nothing is read from the uncertified site layer."""
+    spec, gaps, _, _, _, _, _ = _specified(registry, dashboards, semantic, policy, requirement)
     assert {c.dataset for c in spec.components} == {"cem.qoe_daily"}          # never the uncertified site layer
-    assert [(d.slot, g.need.role, g.base.id) for d, g in gaps] == [("map_1", "geo_region", "cem.qoe_daily")]
-    provider = agent.provider_for(gaps[0][1], policy.permitted_datasets(policy.identify("dev.user")))
-    assert provider[0].id == "cem.region" and provider[1] == ["region"] and provider[2] == "region_iso"
+    assert gaps == []
 
 
-def test_the_briefs_request_becomes_the_briefs_specification(with_generated, dashboards, semantic, policy, requirement):
-    spec, gaps, notes, identity, _, _, _ = _specified(with_generated, dashboards, semantic, policy, requirement)
+def test_the_briefs_request_becomes_the_briefs_specification(registry, dashboards, semantic, policy, requirement):
+    spec, gaps, notes, identity, _, _, _ = _specified(registry, dashboards, semantic, policy, requirement)
     assert gaps == []
     assert spec.dashboard.id == "cem-qoe-overview" and spec.dashboard.title == "CEM QoE Overview"
     assert spec.filters == ["date", "region", "rat"]
@@ -49,39 +52,26 @@ def test_the_briefs_request_becomes_the_briefs_specification(with_generated, das
         ("trend_1", "line", "cem.qoe_score", "date", "cem.qoe_daily"),
         ("distribution_1", "histogram", "cem.qoe_score", None, "cem.qoe_daily"),
         ("ranking_1", "bar", "cem.qoe_score", "region", "cem.qoe_daily"),
-        ("map_1", "map", "cem.qoe_score", "region_iso", "cem.cem_qoe__qoe_daily_region_iso"),
+        ("map_1", "map", "cem.qoe_score", "region_iso", "cem.qoe_daily"),
     ]
     report = dashboards.validate(spec, identity)
     assert report.passed, [f"{c.name}: {c.subject} {c.detail}" for c in report.failures]
     assert notes == []
 
 
-def test_a_generated_dataset_is_its_projects_own(with_generated, dashboards, semantic, policy, requirement, geo_plan):
-    """Another project asking for the same map does not build on this project's draft, and cannot overwrite
-    it: it finds the gap again and plans a model, and a dataset, under its own name."""
-    from aibi.dbt_agent import DbtAgent
-    from aibi.registry import RegistryError
-
-    registry = with_generated
-    identity = policy.identify("dev.user")
+def test_a_dataset_an_earlier_engine_generated_is_not_built_on(registry, semantic, policy, requirement):
+    """What the former transformation path registered for a project is still read (a discard must find it),
+    and never chosen again, by that project or another: nothing rebuilds it, so it only grows stale."""
+    mart = registry.dataset("cem.qoe_daily")
+    stale = mart.model_copy(update={"id": GENERATED, "certified": False, "generated_by": "sharpsight-ai",
+                                    "project": "cem-qoe", "environment": "dev", "db_schema": "bi_dev",
+                                    "source_model": "aigen_cem_qoe__qoe_daily_region_iso"})
+    registry.datasets[stale.id] = stale
     metrics, _ = semantic.find_metrics(requirement)
     agent = DatasetAgent(registry, semantic)
-    mine = agent.discover(requirement, policy.permitted_datasets(identity), metrics, "cem-qoe")
-    theirs = agent.discover(requirement, policy.permitted_datasets(identity), metrics, "cem-qoe-regional")
-    assert "cem.cem_qoe__qoe_daily_region_iso" in {c.dataset.id for c in mine}
-    assert "cem.cem_qoe__qoe_daily_region_iso" not in {c.dataset.id for c in theirs}
-
-    drafts, _ = dashboards.draft(requirement, registry.template("executive"), metrics)
-    map_draft = next(d for d in drafts if d.slot == "map_1")
-    _, gap = agent.resolve(map_draft.need(), theirs)
-    provider = agent.provider_for(gap, policy.permitted_datasets(identity))
-    plan = DbtAgent(registry).plan("cem-qoe-regional", [gap], [provider])
-    assert plan.name == "aigen_cem_qoe_regional__qoe_daily_region_iso"
-    assert plan.dataset_id == "cem.cem_qoe_regional__qoe_daily_region_iso"
-
-    stolen = DbtAgent(registry).dataset_for(geo_plan, "cem-qoe-regional", "bi_dev")
-    with pytest.raises(RegistryError, match="was generated for BI project cem-qoe"):
-        registry.register_generated(stolen)
+    for project in ("cem-qoe", "cem-qoe-regional", None):
+        found = agent.discover(requirement, policy.permitted_datasets(policy.identify("dev.user")), metrics, project)
+        assert GENERATED not in {c.dataset.id for c in found}
 
 
 def test_a_specification_has_no_room_for_arbitrary_state():
@@ -153,8 +143,8 @@ def _charts(spec):
     return {c.slot: {"id": 100 + i, "uuid": f"u{i}", "name": c.slot} for i, c in enumerate(spec.components)}
 
 
-def test_the_layout_is_the_templates_and_empty_slots_give_their_room_away(with_generated, dashboards, semantic, policy, requirement):
-    spec, *_ , template, _, _ = _specified(with_generated, dashboards, semantic, policy, requirement)
+def test_the_layout_is_the_templates_and_empty_slots_give_their_room_away(registry, dashboards, semantic, policy, requirement):
+    spec, *_ , template, _, _ = _specified(registry, dashboards, semantic, policy, requirement)
     position = dashboards.layout(spec, template, _charts(spec))
     # each section the specification names is announced by a header above its first row
     assert position["GRID_ID"]["children"] == ["HEADER-headline", "ROW-kpis", "HEADER-evolution", "ROW-trend",
@@ -171,10 +161,10 @@ def test_the_layout_is_the_templates_and_empty_slots_give_their_room_away(with_g
                for row in position["GRID_ID"]["children"] if row.startswith("ROW-"))
 
 
-def test_filters_are_scoped_to_the_charts_that_have_the_column(with_generated, dashboards, semantic, policy, requirement):
-    spec, *_ = _specified(with_generated, dashboards, semantic, policy, requirement)
+def test_filters_are_scoped_to_the_charts_that_have_the_column(registry, dashboards, semantic, policy, requirement):
+    spec, *_ = _specified(registry, dashboards, semantic, policy, requirement)
     charts = _charts(spec)
-    filters = dashboards.native_filters(spec, {"cem.qoe_daily": 7, "cem.cem_qoe__qoe_daily_region_iso": 8}, charts)
+    filters = dashboards.native_filters(spec, {"cem.qoe_daily": 7}, charts)
     assert [(f["name"], f["filterType"]) for f in filters] == [
         ("Date", "filter_time"), ("Region", "filter_select"), ("RAT", "filter_select")]
     region = filters[1]
@@ -194,8 +184,8 @@ def test_the_stylesheet_holds_token_values_and_nothing_else(registry, dashboards
     assert "@import" not in css and "url(" not in css and "<" not in css
 
 
-def test_charts_reference_saved_metrics_never_formulas(with_generated, registry, dashboards, semantic, policy, requirement):
-    spec, *_, template, _, _ = _specified(with_generated, dashboards, semantic, policy, requirement)
+def test_charts_reference_saved_metrics_never_formulas(registry, dashboards, semantic, policy, requirement):
+    spec, *_, template, _, _ = _specified(registry, dashboards, semantic, policy, requirement)
     agent = ChartAgent(registry)
     for component in spec.components:
         dataset, metric = registry.dataset(component.dataset), registry.metric(component.metric)
@@ -204,14 +194,14 @@ def test_charts_reference_saved_metrics_never_formulas(with_generated, registry,
         if component.type != "histogram":
             assert metric.key in (form.get("metric"), *(form.get("metrics") or []))
     by_slot = {c.slot: c for c in spec.components}
-    map_form = agent.form_data(by_slot["map_1"], registry.dataset("cem.cem_qoe__qoe_daily_region_iso"),
-                               registry.metric("cem.qoe_score"), 8, template, "inwi", "superset_seq_1")
+    map_form = agent.form_data(by_slot["map_1"], registry.dataset("cem.qoe_daily"),
+                               registry.metric("cem.qoe_score"), 7, template, "inwi", "superset_seq_1")
     assert map_form["viz_type"] == "country_map" and map_form["select_country"] == "morocco"
     assert map_form["entity"] == "region_iso"
 
 
 # ── every key a registry file carries is enforced ───────────────────────────────────────────────────────────
-def test_a_metric_is_only_broken_down_by_what_the_registry_allows(with_generated, registry, dashboards, policy):
+def test_a_metric_is_only_broken_down_by_what_the_registry_allows(registry, dashboards, policy):
     registry.metrics["cem.qoe_score"].dimensions[:] = ["date", "rat"]            # no longer by region
     dev = policy.identify("dev.user")
     ranking = _spec(slot="ranking_1", type="bar", metric="cem.qoe_score", dimension="region", dataset="cem.qoe_daily")
@@ -219,14 +209,14 @@ def test_a_metric_is_only_broken_down_by_what_the_registry_allows(with_generated
     assert "its dimensions are date, rat" in failed["metric may be broken down by the dimension"]
     # and the map's code falls with the region it is a function of
     on_map = _spec(slot="map_1", type="map", metric="cem.qoe_score", dimension="region_iso",
-                   dataset="cem.cem_qoe__qoe_daily_region_iso")
+                   dataset="cem.qoe_daily")
     assert "metric may be broken down by the dimension" in {c.name for c in dashboards.validate(on_map, dev).failures}
 
 
-def test_a_joined_column_is_allowed_through_the_key_that_determines_it(with_generated, dashboards, policy):
-    assert with_generated.dataset("cem.cem_qoe__qoe_daily_region_iso").columns["region_iso"].determined_by == ["region"]
+def test_a_joined_column_is_allowed_through_the_key_that_determines_it(registry, dashboards, policy):
+    assert registry.dataset("cem.qoe_daily").columns["region_iso"].determined_by == ["region"]
     on_map = _spec(slot="map_1", type="map", metric="cem.qoe_score", dimension="region_iso",
-                   dataset="cem.cem_qoe__qoe_daily_region_iso")
+                   dataset="cem.qoe_daily")
     assert dashboards.validate(on_map, policy.identify("dev.user")).passed
 
 
@@ -250,17 +240,3 @@ def test_no_registry_file_carries_a_key_nothing_reads(registry):
         assert set(template.spacing) <= {"card_padding"}
         assert set(template.typography) <= {"chart_title", "kpi_value"}
     assert not hasattr(registry.metric("cem.qoe_score"), "higher_is_better")
-
-
-def test_dbts_own_semantic_layer_is_read_and_set_beside_the_registry(tmp_path, registry):
-    import json
-
-    from aibi.dbt_runner import semantic_layer
-
-    keys = [m.key for m in registry.metrics.values()]
-    assert semantic_layer(tmp_path, keys) == {"available": False, "semantic_models": [], "metrics": [], "also_in_registry": []}
-    (tmp_path / "semantic_manifest.json").write_text(json.dumps({
-        "semantic_models": [{"name": "qoe"}], "metrics": [{"name": "qoe_score"}, {"name": "revenue"}]}))
-    read = semantic_layer(tmp_path, keys)
-    assert read["available"] and read["semantic_models"] == ["qoe"]
-    assert read["also_in_registry"] == ["qoe_score"]          # one number, two definitions: said, not resolved

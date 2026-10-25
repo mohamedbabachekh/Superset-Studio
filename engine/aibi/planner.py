@@ -14,27 +14,23 @@ from typing import Iterable, Optional
 from .models import Requirement, StepRecord, TemplateDef, ViewIntent
 from .registry import Registry, RegistryError
 
-# The generation, step by step. The numbers are the brief's (section 9) and they are what a run reports.
+# The generation, step by step, as a run reports it. What a request needs is planned straight on the governed
+# datasets: there is no transformation step, so a component no governed dataset can serve is left out and
+# said, never built for. A check that fails ends the run with its sentence; nothing fixes and re-renders on
+# its own (ADR 0027).
 PLAN: list[tuple[str, str]] = [
     ("parse_requirement", "Parse the requirement"),
     ("find_datasets", "Find certified datasets"),
     ("find_metrics", "Find certified metrics"),
     ("identify_missing_data", "Identify missing data"),
-    ("determine_transformations", "Determine transformations"),
-    ("generate_dbt_model", "Generate the dbt model"),
-    ("dbt_compile", "Compile with dbt"),
-    ("dbt_test", "Run dbt tests"),
-    ("dbt_run", "Run the model"),
-    ("register_dataset", "Register the resulting dataset"),
     ("generate_specification", "Generate the dashboard specification"),
     ("validate_specification", "Validate the specification"),
     ("create_superset_assets", "Create Superset datasets, charts and dashboard"),
+    ("set_dashboard_owners", "Make the requester the dashboard's owner"),
     ("retrieve_dashboard_data", "Retrieve the dashboard's data"),
     ("validate_query_results", "Validate the query results"),
     ("render_screenshot", "Render a screenshot"),
     ("visual_qa", "Run visual QA"),
-    ("fix_problems", "Fix detected problems"),
-    ("re_render", "Re-render"),
     ("store_version", "Store the final version"),
     ("git_commit", "Create the Git commit"),
     ("mark_ready_for_review", "Mark READY_FOR_REVIEW"),
@@ -132,6 +128,8 @@ class DeterministicParser:
 
         views: list[ViewIntent] = []
         filters: list[str] = []
+        listed: list[str] = []
+        bare: list[str] = []
         for sentence in re.split(r"(?<=[.;!?])\s+|\n+", text):
             clause = sentence.strip().rstrip(".;!?")
             if not clause:
@@ -142,28 +140,33 @@ class DeterministicParser:
                         filters.append(column)
                 continue
             show = self._SHOW.match(clause)
-            if not show:
+            if show:
+                listed += re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", show.group(1))
+            elif match_vocabulary(clause, self._intents):
+                bare.append(clause)
+        # A short request that names its one view without « show » (« map of QoE by region », « carte de la QoE
+        # par région ») is read as that view. Only when no clause says « show »: a request that lists its views
+        # is read by its list, and its other sentences are not taken for views.
+        for item in listed or bare:
+            item = item.strip()
+            if not item:
                 continue
-            for item in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", show.group(1)):
-                item = item.strip()
-                if not item:
-                    continue
-                intents = match_vocabulary(item, self._intents)
-                if not intents:
-                    unresolved.append(f"« {item} » is not a view the planner knows")
-                    continue
-                dimensions = [key for _, _, key in match_vocabulary(item, self._dimensions)]
-                item_metrics = [key for _, _, key in match_vocabulary(item, self._metrics)]
-                grains = [key for _, _, key in match_vocabulary(item, self._grains)]
-                intent = intents[0][2]
-                views.append(ViewIntent(
-                    intent=intent, phrase=item,
-                    metric=item_metrics[0] if item_metrics else None,
-                    # « daily » names a grain for a trend, not a dimension to break it down by
-                    dimension=next((d for d in dimensions if not (intent == "trend" and d == "date")), None),
-                    time_grain=grains[0] if grains else None,
-                    prefer=self.registry.lexicon.get("intents", {}).get(intent, {}).get("prefers"),
-                ))
+            intents = match_vocabulary(item, self._intents)
+            if not intents:
+                unresolved.append(f"« {item} » is not a view the planner knows")
+                continue
+            dimensions = [key for _, _, key in match_vocabulary(item, self._dimensions)]
+            item_metrics = [key for _, _, key in match_vocabulary(item, self._metrics)]
+            grains = [key for _, _, key in match_vocabulary(item, self._grains)]
+            intent = intents[0][2]
+            views.append(ViewIntent(
+                intent=intent, phrase=item,
+                metric=item_metrics[0] if item_metrics else None,
+                # « daily » names a grain for a trend, not a dimension to break it down by
+                dimension=next((d for d in dimensions if not (intent == "trend" and d == "date")), None),
+                time_grain=grains[0] if grains else None,
+                prefer=self.registry.lexicon.get("intents", {}).get(intent, {}).get("prefers"),
+            ))
 
         # whose colours: only when the request says so, in words the lexicon lists
         lowered = " ".join(text.lower().replace("’", "'").split())

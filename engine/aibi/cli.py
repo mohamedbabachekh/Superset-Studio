@@ -153,7 +153,6 @@ def report(run: dict[str, Any], user: str) -> int:
           f"sha256 {record['package'].get('sha256', '')[:16]}…")
     print(f"  dashboard      {record['dashboard'].get('url')}")
     print(f"  git commit     {record['git_commit']}")
-    print(f"  dbt commit     {record['dbt_commit']}")
     print(f"  superset       {record['superset_asset_version']}")
     print(f"  template       {record['template_version']}")
     print(f"  validation     {record['validation']['checks']} checks, {record['validation']['failures']} failed, "

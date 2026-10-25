@@ -12,8 +12,6 @@ from urllib.parse import quote
 @dataclass(frozen=True)
 class Settings:
     registry_dir: Path
-    dbt_project_dir: Path          # the governed project, mounted read-only
-    dbt_prod_state_dir: Path       # the production build's artifacts, published by the dbt-runner
     state_dir: Path                # this service's own volume: repositories, workspaces, audit, packages
     exports_dir: Path              # the kit's ./exports, where a package lands for whoever carries it on
 
@@ -24,9 +22,9 @@ class Settings:
     reader_password: str
     records_reader_user: str
     records_reader_password: str
-    dbt_dev_user: str
-    dbt_dev_password: str
-    dbt_dev_schema: str
+    # the role that writes the engine's own records into `bi_factory`, for Superset to draw (records_dsn)
+    records_writer_user: str
+    records_writer_password: str
 
     superset_url: str              # as this container reaches it
     superset_public_url: str       # as a person's browser reaches it
@@ -42,6 +40,12 @@ class Settings:
     llm_model: str = ""
     llm_api_key: str = ""
     llm_base_url: str = ""
+    # Deploying a version to ANOTHER Superset is out of v1 (ADR 0027: one Superset). Off, its three routes
+    # answer 404 and Superset's token is not allowed them; deploy.py keeps its code and its tests.
+    deploy_enabled: bool = False
+    # how many generations or commits run at once; the next ones wait their turn, and say their place. Each
+    # drives the BI engine and a browser, and the kit shares the machine with the platform
+    parallel_runs: int = 2
 
     @property
     def reader_dsn(self) -> str:
@@ -51,10 +55,9 @@ class Settings:
     @property
     def records_dsn(self) -> str:
         """Where the engine copies its OWN records for Superset to draw: the schema `bi_factory`, which the
-        draft-building role owns (sql/bootstrap.sql). The same role, and no new secret: it can write to two
-        schemas — drafts and this copy — and to nothing governed."""
+        records-writer role owns (sql/bootstrap.sql). It writes there and to nothing governed."""
         return (f"host={self.warehouse_host} port={self.warehouse_port} dbname={self.warehouse_db} "
-                f"user={self.dbt_dev_user} password={self.dbt_dev_password}")
+                f"user={self.records_writer_user} password={self.records_writer_password}")
 
     @property
     def records_database_uri(self) -> str:
@@ -70,22 +73,9 @@ class Settings:
         return (f"postgresql+psycopg2://{quote(self.reader_user)}:{quote(self.reader_password, safe='')}"
                 f"@{self.warehouse_host}:{self.warehouse_port}/{self.warehouse_db}")
 
-    def dbt_env(self) -> dict[str, str]:
-        return {
-            "DBT_TARGET": "dev",
-            "DBT_HOST": self.warehouse_host,
-            "DBT_PORT": str(self.warehouse_port),
-            "DBT_DBNAME": self.warehouse_db,
-            "DBT_USER": self.dbt_dev_user,
-            "DBT_PASSWORD": self.dbt_dev_password,
-            "DBT_SCHEMA": self.dbt_dev_schema,
-            "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
-            "DO_NOT_TRACK": "1",
-        }
-
     def secrets(self) -> list[str]:
         """Every value that must never appear in a log, an audit record or an API answer."""
-        return [s for s in (self.reader_password, self.records_reader_password, self.dbt_dev_password,
+        return [s for s in (self.reader_password, self.records_reader_password, self.records_writer_password,
                             self.superset_password, self.api_token, self.superset_gateway_token,
                             self.llm_api_key)
                 if s]
@@ -102,8 +92,6 @@ def _env(name: str, default: str | None = None) -> str:
 def get_settings() -> Settings:
     return Settings(
         registry_dir=Path(_env("AIBI_REGISTRY_DIR", "/app/governance/registry")),
-        dbt_project_dir=Path(_env("AIBI_DBT_PROJECT_DIR", "/app/governance/dbt")),
-        dbt_prod_state_dir=Path(_env("AIBI_DBT_PROD_STATE", "/var/lib/dbt-prod")),
         state_dir=Path(_env("AIBI_STATE_DIR", "/var/lib/ai-bi")),
         exports_dir=Path(_env("AIBI_EXPORTS_DIR", "/app/exports")),
         warehouse_host=_env("AIBI_WAREHOUSE_HOST", "devkit-db"),
@@ -113,9 +101,8 @@ def get_settings() -> Settings:
         reader_password=_env("AIBI_READER_PASSWORD", ""),
         records_reader_user=_env("AIBI_RECORDS_READER_USER", "bi_records_reader"),
         records_reader_password=_env("AIBI_RECORDS_READER_PASSWORD", ""),
-        dbt_dev_user=_env("AIBI_DBT_DEV_USER", "aibi_dbt_dev"),
-        dbt_dev_password=_env("AIBI_DBT_DEV_PASSWORD", ""),
-        dbt_dev_schema=_env("AIBI_DBT_DEV_SCHEMA", "bi_dev"),
+        records_writer_user=_env("AIBI_RECORDS_WRITER_USER", "aibi_records_writer"),
+        records_writer_password=_env("AIBI_RECORDS_WRITER_PASSWORD", ""),
         superset_url=_env("AIBI_SUPERSET_URL", "http://superset-devkit:8088").rstrip("/"),
         superset_public_url=_env("AIBI_SUPERSET_PUBLIC_URL", "http://127.0.0.1:3002").rstrip("/"),
         superset_user=_env("AIBI_SUPERSET_USER", "sharpsight-ai"),
@@ -127,7 +114,14 @@ def get_settings() -> Settings:
         llm_model=_env("AIBI_LLM_MODEL", ""),
         llm_api_key=_env("AIBI_LLM_API_KEY", ""),
         llm_base_url=_env("AIBI_LLM_BASE_URL", ""),
+        deploy_enabled=deploy_enabled(),
+        parallel_runs=max(1, int(_env("AIBI_PARALLEL_RUNS", "2"))),
     )
+
+
+def deploy_enabled() -> bool:
+    """AIBI_DEPLOY_ENABLED, read as a yes: `true`, `1` or `yes`. Anything else, or nothing, is off."""
+    return os.environ.get("AIBI_DEPLOY_ENABLED", "").strip().lower() in ("true", "1", "yes")
 
 
 def targets() -> dict[str, Any]:

@@ -3,22 +3,23 @@
 # Superset is started with a configuration layer over its own and two more mounts (the last service below):
 # Superset is the engine's interface, so what the engine shows a person is added to Superset itself.
 #
-#   bash ai-bi.sh            start the kit AND the engine (writes the engine's secrets into .env on first use)
+#   bash ai-bi.sh start      start the kit AND the engine (writes the engine's secrets into .env on first use)
 #   bash ai-bi.sh demo       the brief's request, end to end
 #   bash ai-bi.sh --stop     stop the engine's containers, leave the kit running
+#   bash ai-bi.sh            the help, and nothing started
 #
 # or by hand:  docker compose -p sharpsight-superset-devkit -f docker-compose.yaml -f docker-compose.ai-bi.yaml up -d
 #
 # What starts, in order:
-#   aibi-db-init         one-shot · four database roles, four schemas, the landed CEM extract (synthetic)
-#   dbt-runner           one-shot · builds the governed dbt project into `bi`, publishes dbt's artifacts
+#   aibi-db-init         one-shot · the database roles, the schemas, the landed CEM extract (synthetic) and the
+#                                   QoE mart built from it in SQL (ADR 0027: no transformation tool in v1)
 #   aibi-superset-init   one-shot · the engine's own Superset account
 #   sharpsight-ai-bi     the service, on 127.0.0.1:${AIBI_PORT:-3003}
 #
-# WHO HOLDS WHICH PASSWORD — the point of having four containers rather than one:
+# WHO HOLDS WHICH PASSWORD — the point of having three containers rather than one:
 #   the database owner's   aibi-db-init only, for the seconds it runs
-#   bi_builder's           dbt-runner only (production build)
-#   aibi_dbt_dev's         the service: may create in `bi_dev`, nowhere else
+#   bi_builder's           aibi-db-init only: the role that owns schema `bi`, where the governed mart is built
+#   aibi_records_writer's  the service: writes the copy of its own records Superset draws (bi_factory), nowhere else
 #   bi_reader's            the service, and Superset's BI connection: reads, never writes
 #   bi_records_reader's    the service, for Superset's second connection: reads the copy of the engine's own
 #                          records (bi_factory) and nothing else; SQL Lab is closed on it
@@ -29,25 +30,20 @@
 
 name: sharpsight-superset-devkit
 
-x-warehouse: &warehouse
-  DBT_HOST: devkit-db
-  DBT_PORT: "5432"
-  DBT_DBNAME: devkit
-
 services:
   aibi-db-init:
     image: postgres:16.4
     environment:
       PGPASSWORD: "${DEVKIT_DB_PASSWORD:?set DEVKIT_DB_PASSWORD in .env}"
-      BUILDER_PW: "${AIBI_BUILDER_PASSWORD:?run ai-bi.sh once: it writes the engine's secrets into .env}"
-      DEV_PW: "${AIBI_DBT_DEV_PASSWORD:?run ai-bi.sh once: it writes the engine's secrets into .env}"
-      READER_PW: "${AIBI_READER_PASSWORD:?run ai-bi.sh once: it writes the engine's secrets into .env}"
-      RECORDS_PW: "${AIBI_RECORDS_READER_PASSWORD:?run ai-bi.sh once: it writes the engine's secrets into .env}"
+      BUILDER_PW: "${AIBI_BUILDER_PASSWORD:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
+      RECORDS_WRITER_PW: "${AIBI_RECORDS_WRITER_PASSWORD:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
+      READER_PW: "${AIBI_READER_PASSWORD:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
+      RECORDS_PW: "${AIBI_RECORDS_READER_PASSWORD:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         psql -h devkit-db -U devkit -d devkit -q -t \
-             -v builder_pw="$$BUILDER_PW" -v dev_pw="$$DEV_PW" -v reader_pw="$$READER_PW" \
+             -v builder_pw="$$BUILDER_PW" -v records_writer_pw="$$RECORDS_WRITER_PW" -v reader_pw="$$READER_PW" \
              -v records_pw="$$RECORDS_PW" \
              -f /sql/bootstrap.sql
     volumes:
@@ -56,30 +52,6 @@ services:
       devkit-db:
         condition: service_healthy
     restart: "no"
-
-  # What Airflow triggers in the target architecture. Here: once, at every start.
-  dbt-runner:
-    build:
-      context: ./engine
-    image: sharpsight-ai-bi:0.2.0
-    command: ["python", "-m", "aibi.dbt_build"]
-    environment:
-      <<: *warehouse
-      DBT_TARGET: prod
-      DBT_USER: bi_builder
-      DBT_PASSWORD: "${AIBI_BUILDER_PASSWORD}"
-      DBT_SCHEMA: bi
-    volumes:
-      - ./governance/dbt:/app/governance/dbt:ro
-      - aibi-dbt-prod:/var/lib/dbt-prod
-      - aibi-dbt-docs:/var/lib/dbt-docs
-    depends_on:
-      aibi-db-init:
-        condition: service_completed_successfully
-    restart: "no"
-    deploy:
-      resources:
-        limits: { cpus: "1.0", memory: 512m }
 
   # The engine signs in to Superset as itself, never as the kit's admin: what it creates is attributed to it in
   # Superset's own logs. Admin, because it must create the BI connection — in this DEV Superset. The account is
@@ -92,7 +64,7 @@ services:
       SUPERSET_REDIS_URL: "redis://devkit-redis:6379/0"
       PYTHONPATH: "/app/pythonpath"
       AIBI_SUPERSET_USER: "${AIBI_SUPERSET_USER:-sharpsight-ai}"
-      AIBI_SUPERSET_PASSWORD: "${AIBI_SUPERSET_PASSWORD:?run ai-bi.sh once: it writes the engine's secrets into .env}"
+      AIBI_SUPERSET_PASSWORD: "${AIBI_SUPERSET_PASSWORD:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -116,32 +88,30 @@ services:
       AIBI_READER_PASSWORD: "${AIBI_READER_PASSWORD}"
       AIBI_RECORDS_READER_USER: bi_records_reader
       AIBI_RECORDS_READER_PASSWORD: "${AIBI_RECORDS_READER_PASSWORD}"
-      AIBI_DBT_DEV_USER: aibi_dbt_dev
-      AIBI_DBT_DEV_PASSWORD: "${AIBI_DBT_DEV_PASSWORD}"
-      AIBI_DBT_DEV_SCHEMA: bi_dev
+      AIBI_RECORDS_WRITER_USER: aibi_records_writer
+      AIBI_RECORDS_WRITER_PASSWORD: "${AIBI_RECORDS_WRITER_PASSWORD}"
       AIBI_SUPERSET_URL: "http://superset-devkit:8088"
       AIBI_SUPERSET_PUBLIC_URL: "http://${DEVKIT_BIND:-127.0.0.1}:${DEVKIT_PORT:-3002}"
       AIBI_SUPERSET_USER: "${AIBI_SUPERSET_USER:-sharpsight-ai}"
       AIBI_SUPERSET_PASSWORD: "${AIBI_SUPERSET_PASSWORD}"
-      AIBI_API_TOKEN: "${AIBI_API_TOKEN:?run ai-bi.sh once: it writes the engine's secrets into .env}"
-      AIBI_SUPERSET_GATEWAY_TOKEN: "${AIBI_SUPERSET_GATEWAY_TOKEN:?run ai-bi.sh once: it writes the engine's secrets into .env}"
+      AIBI_API_TOKEN: "${AIBI_API_TOKEN:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
+      AIBI_SUPERSET_GATEWAY_TOKEN: "${AIBI_SUPERSET_GATEWAY_TOKEN:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
       # Which model reads a request. `none` (the default) is the deterministic planner — it calls nobody.
       # `claude` or `openai` put a model in front of it (aibi/llm.py); the key stays here, out of the image.
       AIBI_LLM_PROVIDER: "${AIBI_LLM_PROVIDER:-none}"
       AIBI_LLM_MODEL: "${AIBI_LLM_MODEL:-}"
       AIBI_LLM_API_KEY: "${AIBI_LLM_API_KEY:-}"
       AIBI_LLM_BASE_URL: "${AIBI_LLM_BASE_URL:-}"
+      # Deployment to another Superset is parked in v1 (ADR 0027): the engine refuses it unless this says true.
+      AIBI_DEPLOY_ENABLED: "${AIBI_DEPLOY_ENABLED:-false}"
     ports:
       # Loopback, and not negotiable the way the kit's own port is: the API trusts the user named in a header
       # because the caller holds the gateway's token. It is the portal's backend, not something to browse to.
       - "127.0.0.1:${AIBI_PORT:-3003}:8080"
     volumes:
-      # the governed registries and the governed dbt project: read-only. The service cannot edit either. Each is
-      # mounted at the path it has in the repository, under /app, so a test finds a file the same way in the
-      # container as in a checkout.
+      # the governed registries: read-only, so the service cannot edit them. Mounted at the path they have in the
+      # repository, under /app, so a test finds a file the same way in the container as in a checkout.
       - ./governance/registry:/app/governance/registry:ro
-      - ./governance/dbt:/app/governance/dbt:ro
-      - aibi-dbt-prod:/var/lib/dbt-prod:ro
       # read by the engine's own tests only: the rule of who sees what in Superset is stated there too
       - ./studio/addon:/app/studio/addon:ro
       # …and that the bundle Superset loads is the one these sources build
@@ -149,12 +119,13 @@ services:
       - ./docker-compose.ai-bi.yaml:/app/docker-compose.ai-bi.yaml:ro
       # …and that the « run » environment hands the engine the variables it actually reads
       - ./docker-compose.run-target.yaml:/app/docker-compose.run-target.yaml:ro
-      # its own state: the two git repositories, the AI's dbt workspaces, the audit log, the packages
+      # its own state: the git history of the projects, the audit log, the packages
       - aibi-state:/var/lib/ai-bi
       # a .ssbi package lands beside the dashboards you export by hand
       - ./exports:/app/exports
     depends_on:
-      dbt-runner:
+      # the mart and the roles exist before the service reads them
+      aibi-db-init:
         condition: service_completed_successfully
       aibi-superset-init:
         condition: service_completed_successfully
@@ -176,11 +147,10 @@ services:
 
   # WHAT SHARPSIGHT ADDS TO SUPERSET ITSELF. Superset is the interface: the engine has no page of its own. This
   # extends the kit's Superset service — compose merges it with the one in docker-compose.yaml — with a
-  # configuration layer over the kit's own (studio/addon/), and dbt's documentation to serve, read-only.
+  # configuration layer over the kit's own (studio/addon/), and the Studio's own files, read-only.
   superset-devkit:
     environment:
       SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config_ai_bi.py
-      SHARPSIGHT_DBT_DOCS_DIR: /app/sharpsight/dbt-docs
       SHARPSIGHT_RBAC_FILE: /app/sharpsight/rbac.yaml
       # The extension's backend runs inside Superset and asks the engine, for the person signed in to Superset.
       # That makes Superset a gateway (accepted on 2026-10-04, for validate and commit only). It holds a token of
@@ -188,7 +158,7 @@ services:
       # validation, a commit, a run, and what the Studio does — and refuses it everywhere else, approvals first
       # (aibi/main.py, SUPERSET_MAY).
       SHARPSIGHT_ENGINE_URL: "http://sharpsight-ai-bi:8080"
-      SHARPSIGHT_ENGINE_TOKEN: "${AIBI_SUPERSET_GATEWAY_TOKEN:?run ai-bi.sh once: it writes the engine's secrets into .env}"
+      SHARPSIGHT_ENGINE_TOKEN: "${AIBI_SUPERSET_GATEWAY_TOKEN:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
       # the bundle Superset may load: its checksum, said HERE and not in the folder the bundle is in — whoever
       # could replace the bundle there could replace a checksum beside it (written by studio/extension/build.py)
       SHARPSIGHT_EXTENSION_SHA256: "4bdb7169cc9653829c759a33d7c7873740ce1fd7a4249b900fdf444c2e6a12bb"
@@ -202,11 +172,8 @@ services:
       - ./studio/addon/sharpsight_bi.py:/app/pythonpath/sharpsight_bi.py:ro
       - ./studio/addon/templates:/app/sharpsight/templates:ro
       - ./studio/web:/app/sharpsight/studio:ro
-      - aibi-dbt-docs:/app/sharpsight/dbt-docs:ro
-      # who may see which entry of the SharpSight menu, and read dbt's documentation: the same file the engine reads
+      # who may see which entry of the SharpSight menu: the same file the engine reads
       - ./governance/registry/security/rbac.yaml:/app/sharpsight/rbac.yaml:ro
 
 volumes:
   aibi-state:
-  aibi-dbt-prod:
-  aibi-dbt-docs:      # dbt's documentation site, written by dbt-runner, read by Superset. Rewritten at every build.

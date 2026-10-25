@@ -71,7 +71,7 @@ class AuditLog:
     # ── writing ─────────────────────────────────────────────────────────────────────────────────────────────
     def record(self, *, action: str, user: str, request_id: str, actor: str = "ai", ai_model: str = "none",
                project_id: Optional[str] = None, datasets: Optional[list[str]] = None,
-               sql: Optional[str] = None, dbt_files: Optional[list[dict[str, str]]] = None,
+               sql: Optional[str] = None,
                superset_assets: Optional[list[dict[str, Any]]] = None,
                validation: Optional[dict[str, Any]] = None, deployment: Optional[dict[str, Any]] = None,
                outcome: str = "ok", detail: Optional[dict[str, Any]] = None,
@@ -88,7 +88,6 @@ class AuditLog:
             "datasets": datasets or [],
             "metrics": metrics or [],       # the governed metrics the action read or used
             "sql": sql,
-            "dbt_files": dbt_files or [],
             "superset_assets": superset_assets or [],
             "validation": validation,
             "visual_qa": visual_qa,         # what the render showed and what the visual checks found

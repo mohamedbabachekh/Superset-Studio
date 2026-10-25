@@ -245,7 +245,7 @@ largest (`order_desc`, `row_limit`): two different settings.
 
 **The Morocco map shipped in 6.1 is the older sixteen-region division** (`MA-01` … `MA-16`: « Grand Casablanca »,
 « Souss - Massa - Draâ »…), not today's twelve regions. A reference table using the current codes joins
-perfectly and draws an empty map. → `governance/dbt/seeds/dim_region.csv` was written from the image's own geometry.
+perfectly and draws an empty map. → the region reference (`dim_region`) was written from the image's own geometry.
 
 **Superset's image has no browser, so its screenshot endpoints cannot work here** — and there is no dashboard
 version history or restore in the API at all. → the engine renders with its own headless browser, and keeps
@@ -292,9 +292,11 @@ again, harmless but alarming. → a dataset is refreshed only when the registry 
 makes compose recreate a container that was running perfectly well. Starting the engine that way restarted the
 kit's own Superset. → `ai-bi.sh` builds the engine's image only, then `up -d`.
 
-**dbt.** 1.10 announces at every run that it is no longer patched; the engine pins 1.12. A generic test's
-inputs go under `arguments:` (`require_generic_test_arguments_property`), or every test warns. And `dbt docs
-generate` rewrites `run_results.json` with its own compile — the build's results must be copied aside first.
+**A tool that earns nothing still costs every run.** The lessons this file kept about dbt were removed with dbt on 2026-10-24, because it transformed only demo rows ([ADR 0027](adr/0027-copilot-first-v1.md)).
+Its generation steps finished in 2 of 37 runs, both only to add a region code a map needed, at 44 to 82 s each,
+and left one copy of the mart per project — one of them 20 days stale under a PROD chart. → the region code is
+a column of the mart, built once at bootstrap; a request that needs what a governed dataset lacks is told so.
+The removed lessons are in git history.
 
 ### Access, and the roads a generation does not take (same day, second pass)
 
@@ -456,12 +458,6 @@ and an asset is dropped cannot be Superset's picture of the dashboard: it is the
 **A live dashboard is never « network idle ».** A test that waits for the network to go quiet waits for ever
 once Superset is in the page. → wait for what was asked — the Studio's own « updating » mark to go.
 
-**`dbt docs generate` writes a whole site, in one file.** `target/index.html` reads `manifest.json` and
-`catalog.json` from beside it: published with them, it is dbt's own documentation and lineage graph, with
-nothing to build. Its `<body>` has no height of its own (the page is laid out absolutely), which a test reads
-as « hidden »; and it asks for two images named `{{ getIcon(…) }}` before its templates are filled — two 404s
-that are dbt's, not the kit's.
-
 **Reading a chart back needs the same vocabulary in both directions.** A chart's settings are built from a
 specification's component; a chart edited in Explore is read back into one. Where the two do not meet — a
 title compared as a field rather than as what people read — an untouched chart reads as changed. The test
@@ -506,9 +502,9 @@ each kind of person, and of the database as each role.
 engine's. In the same list it means « a person approved this for PROD ». → a tag for the first, the badge for
 the second only.
 
-**A volume another container mounts cannot be removed.** Once Superset mounted the volume dbt's artifacts are
-published in, `--erase` could no longer delete it, and said nothing. → the documentation has a volume of its
-own, rewritten at every build; the artifacts keep theirs, which nothing else mounts.
+**A volume another container mounts cannot be removed.** Once Superset mounted a volume the engine published
+files into, `--erase` could no longer delete it, and said nothing. → a volume Superset mounts is never one
+`--erase` is asked to delete; each gets its own.
 
 **What an extension system offers is read from the pinned image, not from the newest documentation.** The
 brief listed panels on dashboards, a chat, a semantic layer. The image (`apache-superset-core 0.1.0rc3`) has
@@ -522,7 +518,7 @@ thing the tags were for, was the one hidden. Seen in the picture of the list, no
 all four. → three tags on a dashboard, chosen so that the environment and the gate come first; the domain goes
 on the charts and the datasets, where it describes something.
 
-**Hiding a menu entry protects nothing.** dbt's documentation was gated by the permission to see its entry —
+**Hiding a menu entry protects nothing.** A documentation page was gated by the permission to see its entry —
 which Superset's own role sync gives to every standard role. Every signed-in account could read every model's
 SQL, including one the engine refuses a model's schema. → the route asks the rule itself (a role granted a
 dataset), and the entry is shown by that same rule: one rule, read from rbac.yaml, used twice. Found by a
@@ -629,7 +625,9 @@ extension host put it there, and a page of ours is not an extension. → the tok
 Flask's own `csrf_token()`, with Superset's `/api/v1/security/csrf_token/` as the fallback, because the
 extension's API refuses a write without it (`csrf_exempt = False`, the lesson above).
 
-**A workspace can be looked at without starting Superset.** `python studio/web/preview.py` serves the same page
+**A workspace can be looked at without starting Superset — and that is not enough.** *(The preview below was
+removed in wave 1 of [ADR 0027](adr/0027-copilot-first-v1.md) with the rest of the test debris: a stand-in
+engine says nothing about the real loop.)* `python studio/web/preview.py` served the same page
 against a stand-in for the extension's API; `--check` drives it in a browser and holds it to thirteen
 promises — the moves it offers, the minimum widths, the section a chart may not leave, the draft it saves,
 undo. Thirteen checks in nine seconds, against a kit that takes a minute to start and real data to be

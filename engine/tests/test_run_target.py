@@ -18,6 +18,13 @@ from aibi.config import targets
 from aibi.deploy import Target
 
 
+@pytest.fixture(autouse=True)
+def _deploying_is_on(monkeypatch):
+    """The run target is where a deployment goes, and deployment is parked in v1 behind AIBI_DEPLOY_ENABLED
+    (ADR 0027): these tests turn it on for themselves."""
+    monkeypatch.setenv("AIBI_DEPLOY_ENABLED", "true")
+
+
 def _overlay() -> dict:
     here = Path(__file__).resolve()
     for folder in (Path("/app"), *here.parents):

@@ -1,15 +1,20 @@
-"""A request, carried through its twenty-two steps to a version awaiting review — or stopped, saying where.
+"""A request, carried through its steps to a version awaiting review — or stopped, saying where.
 
-The steps are the brief's (section 9), in its order, and a run records each one: when it started, what it
-found, why it was skipped. A step that fails stops the run there. Nothing after a failure is attempted, and
-a version is only ever written by a run that reached the end with a validation that passed — there is no
-« generated but not quite valid » VERSION for a reviewer to find.
+The steps are `planner.PLAN`, in its order, and a run records each one: when it started, what it found, why
+it was skipped. A step that fails stops the run there. Nothing after a failure is attempted, and a version is
+only ever written by a run that reached the end with a validation that passed — there is no « generated but
+not quite valid » VERSION for a reviewer to find. Nor does the engine fix what a check found and try again
+on its own (ADR 0027): a failed check ends the run with its sentence, for the person to act on.
+
+What a request needs is planned straight on the governed datasets. There is no transformation step: a map
+reads `region_iso` from the QoE mart itself, and a component no governed dataset can serve is drawn another
+way its slot accepts, or left out and said.
 
 Beside the steps run the quality gates (section 31): DRAFT → AI_GENERATED → VALIDATING → READY_FOR_REVIEW, or
 VALIDATION_FAILED. They are kept on the project as its last attempt — so a run stopped at a gate leaves its
 record there, with what stopped it, even though it leaves no version.
 
-Everything that touches data, dbt, git or the BI engine goes through the tool layer. The decisions between
+Everything that touches data, git or the BI engine goes through the tool layer. The decisions between
 the tools are the agents'.
 """
 from __future__ import annotations
@@ -22,9 +27,9 @@ from .dashboard_agent import Draft
 from .dataset_agent import Candidate, DatasetAgent, Gap
 from .lifecycle import Lifecycle
 from .llm import RequirementParser
-from .models import (HELD, Attempt, DashboardSpec, DatasetDef, ModelPlan, ProjectVersion, Requirement, RunRecord,
-                     StepRecord, ValidationReport, utcnow)
-from .planner import slugify
+from .models import (HELD, Attempt, DashboardSpec, ProjectVersion, Requirement, RunRecord, StepRecord,
+                     ValidationReport, utcnow)
+from .planner import PLAN, slugify
 from .policy_engine import Identity, PolicyError
 from .store import Store
 from .tools import Toolbox, ToolContext
@@ -38,9 +43,11 @@ class ValidationFailed(PipelineError):
     """What was generated did not pass a check. The project is left at VALIDATION_FAILED."""
 
 
+# every step a run goes through, by key, in order
+STEPS: tuple[str, ...] = tuple(key for key, _ in PLAN)
 # the steps during which the project is VALIDATING: whatever stops a run there is a failed validation
 VALIDATION_STEPS = ("validate_specification", "create_superset_assets", "retrieve_dashboard_data",
-                    "validate_query_results", "render_screenshot", "visual_qa", "fix_problems", "re_render")
+                    "validate_query_results", "render_screenshot", "visual_qa")
 ENGINE = "sharpsight-ai"
 
 
@@ -117,14 +124,6 @@ class _Steps:
         self.store.save_run(self.run)
 
 
-def _dbt_ok(outcome: dict[str, Any], what: str) -> dict[str, Any]:
-    if not outcome["ok"]:
-        failed = "; ".join(f"{f['unique_id']}: {f['message']}" for f in outcome["failures"]) or outcome["output"][-600:]
-        # a generated model that does not compile, build or pass its tests is a generated asset that failed
-        raise ValidationFailed(f"{what} failed — {failed}")
-    return {k: outcome[k] for k in ("command", "duration_ms", "statuses", "nodes")}
-
-
 class Pipeline:
     def __init__(self, tools: Toolbox, lifecycle: Lifecycle, parser: RequirementParser):
         self.tools = tools
@@ -192,7 +191,7 @@ class Pipeline:
         return (f"the dashboard was put back as version {latest.version}" +
                 ("" if drift is None else f", but {drift}"))
 
-    # ── the twenty-two steps ────────────────────────────────────────────────────────────────────────────────
+    # ── the steps ────────────────────────────────────────────────────────────────────────────────────────────
     def _run(self, run: RunRecord, ctx: ToolContext, steps: _Steps, notes: list[str], gates: _Gates) -> None:
         tools, registry = self.tools, self.registry
         identity = ctx.identity
@@ -258,19 +257,9 @@ class Pipeline:
                     drafts.remove(draft)
                     notes.append(f"« {draft.phrase or draft.slot} » left out: {draft.metric.name} is not valid on "
                                  "any dataset the requester may read")
-            step.summary = {"components": [{"slot": d.slot, "type": d.type, "metric": d.metric.id,
-                                            "dataset": d.dataset} for d in drafts],
-                            "missing": [gap.describe() | {"slot": draft.slot} for draft, gap in gaps]}
-
-        with steps.step("determine_transformations") as step:
-            closable: list[tuple[Draft, Gap]] = []
-            providers = []
+            # Nothing is built to close a gap: the component is drawn as the next type its slot accepts that a
+            # governed dataset can serve, or it is left out, and either way the run says so.
             for draft, gap in gaps:
-                provider = self.datasets.provider_for(gap, permitted)
-                if provider is not None and (not closable or gap.base.id == closable[0][1].base.id):
-                    closable.append((draft, gap))
-                    providers.append(provider)
-                    continue
                 alternative = tools.dashboards.fallback(draft, template)
                 if alternative is not None and self._resolve(alternative, candidates, []) and alternative.dataset:
                     drafts[drafts.index(draft)] = alternative
@@ -278,30 +267,10 @@ class Pipeline:
                 else:
                     drafts.remove(draft)
                     notes.append(f"« {draft.phrase or draft.slot} » left out: {gap.reason}, and no governed "
-                                 "dimension can supply it")
-            plan: Optional[ModelPlan] = None
-            reason = "every component is served by an existing dataset"
-            if closable:
-                plan = tools.dbt_agent.plan(project_id, [gap for _, gap in closable], providers)
-                reason = plan.reason
-            else:
-                # a model this project generated before is rebuilt, so that what is validated is today's data
-                mine = [d.dataset for d in drafts if d.dataset and registry.dataset(d.dataset).project == project_id]
-                if mine and project.get("model_plan"):
-                    plan = ModelPlan(**project["model_plan"])
-                    reason = f"{mine[0]} was generated for this project earlier; it is rebuilt"
-            step.summary = {"transformation_needed": plan is not None, "reason": reason,
-                            "plan": plan.model_dump() if plan else None}
-
-        dbt_results: list[dict[str, Any]] = []
-        if plan is None:
-            self._no_transformation(steps)
-        else:
-            dataset = self._transform(ctx, steps, plan, project_id, dbt_results)
-            candidates.append(Candidate(dataset, 0.0, ["generated for this project"]))
-            for draft, gap in closable:
-                draft.dataset = dataset.id
-                draft.dimension = gap.need.column or dataset.columns_with_role(gap.need.role)[0]
+                                 "dataset can supply it")
+            step.summary = {"components": [{"slot": d.slot, "type": d.type, "metric": d.metric.id,
+                                            "dataset": d.dataset} for d in drafts],
+                            "missing": [gap.describe() | {"slot": draft.slot} for draft, gap in gaps]}
 
         with steps.step("generate_specification") as step:
             spec, spec_notes = tools.dashboards.specify(project_id, requirement, template, drafts,
@@ -309,19 +278,19 @@ class Pipeline:
             notes.extend(spec_notes)
             step.summary = {"specification": spec.model_dump(exclude_none=True), "notes": spec_notes}
         gates.move("AI_GENERATED", f"specification {spec.dashboard.id} v{spec.dashboard.version}: "
-                                   f"{len(spec.components)} components on template {template.id}"
-                                   + (f", and the dbt model {plan.name}" if plan else ""))
+                                   f"{len(spec.components)} components on template {template.id}")
 
         self._build(run, ctx, steps, notes, gates, project_id=project_id, requirement=requirement,
-                    template=template, metrics=metrics, spec=spec, dbt_results=dbt_results)
+                    template=template, metrics=metrics, spec=spec)
 
     # ── a specification a person changed by editing in Superset ──────────────────────────────────────────────
     def _run_edited(self, run: RunRecord, ctx: ToolContext, steps: _Steps, notes: list[str], gates: _Gates,
                     project_id: str, spec: DashboardSpec) -> None:
         """A commit of what was edited in Superset: there is no sentence to read and nothing to discover — the
-        project has its specification, and a person changed charts of it in Superset's own Explore — so steps
-        2 to 5 have nothing to do. From step 12 on it is the same road, checks and gates included: the
-        specification is applied again, so what Superset holds afterwards is its governed form."""
+        project has its specification, and a person changed charts of it in Superset's own Explore — so finding
+        datasets, metrics and what is missing has nothing to do. From the specification on it is the same
+        road, checks and gates included: the specification is applied again, so what Superset holds afterwards
+        is its governed form."""
         tools, registry, identity = self.tools, self.registry, ctx.identity
         with steps.step("parse_requirement") as step:
             project = self.store.get_project(project_id)
@@ -339,70 +308,20 @@ class Pipeline:
                                       parser="Superset (edited by a person)")
             step.summary = {"project_id": project_id, "template": template.id, "metrics": requirement.metrics,
                             "read_by": requirement.parser, "reason": "edited in Superset: there is no sentence to read"}
-        for key in ("find_datasets", "find_metrics", "identify_missing_data", "determine_transformations"):
+        for key in ("find_datasets", "find_metrics", "identify_missing_data"):
             steps.skip(key, "the project has its specification; what was edited in Superset was taken into it")
         metrics = [registry.metrics[m] for m in spec.metrics() if m in registry.metrics]
-        dbt_results: list[dict[str, Any]] = []
-        mine = [d for d in spec.datasets() if d in registry.datasets and registry.datasets[d].project == project_id]
-        if mine and project.get("model_plan"):
-            # a dataset this project generated earlier is rebuilt, so that what is validated is today's data
-            self._transform(ctx, steps, ModelPlan(**project["model_plan"]), project_id, dbt_results)
-        else:
-            self._no_transformation(steps)
         with steps.step("generate_specification") as step:
             spec.dashboard.version = self.lifecycle.next_version(project_id)
             step.summary = {"specification": spec.model_dump(exclude_none=True), "edited_by": identity.user}
         self._build(run, ctx, steps, notes, gates, project_id=project_id, requirement=requirement,
-                    template=template, metrics=metrics, spec=spec, dbt_results=dbt_results)
+                    template=template, metrics=metrics, spec=spec)
 
-    # ── steps 6 to 10 ───────────────────────────────────────────────────────────────────────────────────────
-    @staticmethod
-    def _no_transformation(steps: _Steps) -> None:
-        for key in ("generate_dbt_model", "dbt_compile", "dbt_test", "dbt_run", "register_dataset"):
-            steps.skip(key, "no transformation is needed")
-
-    def _transform(self, ctx: ToolContext, steps: _Steps, plan: ModelPlan, project_id: str,
-                   dbt_results: list[dict[str, Any]]) -> DatasetDef:
-        tools, registry = self.tools, self.registry
-        with steps.step("generate_dbt_model") as step:
-            generated = tools.generate_dbt_model(ctx, plan=plan)
-            project = tools.project(ctx)
-            step.summary = {"model": plan.name, "files": generated["files"],
-                            "branch": project["dbt"]["branch"], "commit": generated["commit"],
-                            "target_schema": tools.dbt_dev_schema}
-        with steps.step("dbt_compile") as step:
-            outcome = tools.compile_dbt(ctx, select=plan.name)
-            step.summary = _dbt_ok(outcome, "dbt compile")
-        with steps.step("dbt_test") as step:
-            # what the model is built FROM is tested before it is built
-            outcome = tools.run_dbt_test(ctx, select=f"1+{plan.name}", exclude=plan.name)
-            dbt_results.append({"stage": "upstream tests", **outcome})
-            step.summary = _dbt_ok(outcome, "the tests of the model's sources")
-        with steps.step("dbt_run") as step:
-            outcome = tools.run_dbt_model(ctx, select=plan.name)
-            dbt_results.append({"stage": "run", **outcome})
-            built = _dbt_ok(outcome, "dbt run")
-            outcome = tools.run_dbt_test(ctx, select=plan.name)
-            dbt_results.append({"stage": "model tests", **outcome})
-            step.summary = {"run": built, "tests": _dbt_ok(outcome, "the generated model's own tests")}
-        with steps.step("register_dataset") as step:
-            node = self.store.lineage_for(plan.name) or {}
-            dataset = tools.dbt_agent.dataset_for(plan, project_id, tools.dbt_dev_schema, node.get("columns") or None)
-            path = registry.register_generated(dataset)
-            rows = tools.execute_readonly_sql(ctx, sql=tools.sql.row_count(dataset),
-                                              purpose=f"inspect the built {dataset.id}").scalar()
-            step.summary = {"dataset": dataset.id, "certified": False, "relation": dataset.relation,
-                            "rows": rows, "added_columns": [c for j in plan.joins for c in j.add_columns],
-                            "registered_in": path.name,
-                            "lineage": [p["name"] for p in node.get("depends_on", [])],
-                            "tests": node.get("tests", [])}
-        return dataset
-
-    # ── steps 12 to 22 ──────────────────────────────────────────────────────────────────────────────────────
+    # ── from the specification to a version awaiting review ──────────────────────────────────────────────────
     def _build(self, run: RunRecord, ctx: ToolContext, steps: _Steps, notes: list[str], gates: _Gates, *,
-               project_id: str, requirement: Requirement, template: Any, metrics: list[Any], spec: DashboardSpec,
-               dbt_results: list[dict[str, Any]]) -> None:
-        tools, registry, identity = self.tools, self.registry, ctx.identity
+               project_id: str, requirement: Requirement, template: Any, metrics: list[Any],
+               spec: DashboardSpec) -> None:
+        tools = self.tools
         gates.move("VALIDATING", "the specification, then the dashboard built from it")
         with steps.step("validate_specification") as step:
             verdict = tools.save_dashboard_spec(ctx, spec=spec)
@@ -417,6 +336,12 @@ class Pipeline:
                             "charts": {slot: {"id": c["id"], "name": c["name"], "engine_type": c["engine_type"]}
                                        for slot, c in applied["charts"].items()},
                             "filters": applied["filters"], "template": f"{template.id}@{template.version}"}
+
+        with steps.step("set_dashboard_owners") as step:
+            # the requester owns their draft: without it Superset answers them 404 on the dashboard they asked for
+            owners = tools.set_superset_owners(ctx)
+            step.summary = {"dashboard": owners["dashboard"], "owners": owners["owners"],
+                            "read_back": owners["owner_ids"]}
 
         with steps.step("retrieve_dashboard_data") as step:
             retrieved = tools.get_dashboard_data(ctx)
@@ -435,51 +360,13 @@ class Pipeline:
         with steps.step("visual_qa") as step:
             report = tools.validate_dashboard(ctx, visual=True)
             step.summary = self._verdict(report)
-
-        if report.passed:
-            steps.skip("fix_problems", "validation found nothing to fix")
-            steps.skip("re_render", "nothing was changed after the first render")
-        else:
-            short_names = {m.id: m.short_name for m in metrics if m.short_name}
-            limit = int(registry.policies.get("visual", {}).get("max_fix_iterations", 3))
-            applied_fixes: list[dict[str, Any]] = []
-            with steps.step("fix_problems") as step:
-                iteration = 0
-                while not report.passed and iteration < limit:
-                    fixes = tools.visual.propose_fixes(report, spec, template, short_names)
-                    if not fixes:
-                        break
-                    iteration += 1
-                    for fix in fixes:
-                        fix.apply(spec)
-                        applied_fixes.append({"iteration": iteration, "slot": fix.slot, "problem": fix.code,
-                                              "fix": fix.description})
-                        # a correction the engine makes on its own is an action of its own
-                        self.audit.record(action="fix", user=identity.user, request_id=ctx.request_id, actor="ai",
-                                          ai_model=ctx.ai_model, project_id=project_id,
-                                          visual_qa={"iteration": iteration, "slot": fix.slot, "problem": fix.code,
-                                                     "fix": fix.description})
-                    verdict = tools.save_dashboard_spec(ctx, spec=spec)
-                    if not verdict.passed:
-                        raise ValidationFailed("a fix produced a specification that is not valid: "
-                                               + "; ".join(c.detail for c in verdict.failures))
-                    tools.apply_specification(ctx)
-                    tools.get_dashboard_data(ctx)
-                    renders = tools.render_dashboard_screenshot(ctx)
-                    report = tools.validate_dashboard(ctx, visual=True)
-                step.summary = {"iterations": iteration, "fixes": applied_fixes,
-                                "left_unfixed": [f"{c.category} · {c.name} · {c.subject}: {c.detail}"
-                                                 for c in report.failures]}
-                notes.extend(f"fixed automatically — {f['slot']}: {f['fix']}" for f in applied_fixes)
-            with steps.step("re_render") as step:
-                step.summary = {"renders": [r.describe() for r in renders], **self._verdict(report)}
-                if not report.passed:
-                    raise ValidationFailed(
-                        f"validation still fails after {len(applied_fixes)} automatic fix(es): "
-                        + "; ".join(f"{c.category} · {c.name} · {c.subject}: {c.detail}" for c in report.failures[:6]))
+            if not report.passed:
+                # a failed check ends the run with its sentence: nothing is changed and re-rendered on its own
+                raise ValidationFailed("validation failed: " + "; ".join(
+                    f"{c.category} · {c.name} · {c.subject}: {c.detail}" for c in report.failures[:6]))
 
         with steps.step("store_version") as step:
-            record = self.lifecycle.store_version(ctx, requirement.model_dump(), report, dbt_results, notes,
+            record = self.lifecycle.store_version(ctx, requirement.model_dump(), report, notes=notes,
                                                   history=gates.attempt.history)
             step.summary = {"version": record.version, "superset_asset_version": record.superset_asset_version,
                             "dataset_versions": record.dataset_versions, "metric_versions": record.metric_versions,
@@ -487,8 +374,8 @@ class Pipeline:
 
         with steps.step("git_commit") as step:
             record = self.lifecycle.commit_version(ctx, record)
-            step.summary = {"git_commit": record.git_commit, "dbt_commit": record.dbt_commit,
-                            "tag": f"{project_id}/v{record.version}", "repository": "bi-projects"}
+            step.summary = {"git_commit": record.git_commit, "tag": f"{project_id}/v{record.version}",
+                            "repository": "bi-projects"}
 
         with steps.step("mark_ready_for_review") as step:
             record = self.lifecycle.mark_ready(ctx, record)

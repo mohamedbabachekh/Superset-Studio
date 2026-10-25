@@ -36,6 +36,7 @@ in Redis when Redis comes up empty — the very moment the cache is empty too, a
 
     python devkit_refresh.py --status         each dashboard: its schedule, its charts, last and next refresh
     python devkit_refresh.py --now 12         re-query dashboard 12 now (--now all: every dashboard)
+    python devkit_refresh.py --help           the usage; it never starts a second refresher
 
 What it does NOT do:
   · warm a dashboard nobody has opened yet: what a page asks is learnt by watching it ask. Open a newly scheduled
@@ -573,11 +574,36 @@ def ask_now(which: str) -> None:
           "docker compose -p sharpsight-superset-devkit logs -f devkit-refresh shows it")
 
 
-if __name__ == "__main__":
-    if "--status" in sys.argv:
+USAGE = """usage: python devkit_refresh.py [--status | --now <id|all> | --help]
+
+  (no argument)     run the refresher: the scheduler the devkit-refresh container starts, and nothing else should
+  --status          each dashboard: its schedule, its charts, last and next refresh
+  --now <id|all>    re-query dashboard <id> now (all: every dashboard); the running refresher does it
+  --help, -h        this text
+
+A dashboard's schedule is a tag on it in Superset: refresh:06:30, refresh:30m, refresh:2h or refresh:off."""
+
+
+def main(argv: list[str]) -> int:
+    # A help request, or an option this file does not know, prints the usage and stops. Starting the refresher
+    # is reserved for the bare command, because a second refresher beside the container's would replay every
+    # recorded request twice and race it on the cache entries both stretch.
+    if any(a in ("--help", "-h", "help") for a in argv):
+        print(USAGE)
+        return 0
+    if "--status" in argv:
         status()
-    elif "--now" in sys.argv:
-        i = sys.argv.index("--now")
-        ask_now(sys.argv[i + 1] if len(sys.argv) > i + 1 else "all")
-    else:
-        Refresher().run()
+        return 0
+    if "--now" in argv:
+        i = argv.index("--now")
+        ask_now(argv[i + 1] if len(argv) > i + 1 else "all")
+        return 0
+    if argv:
+        print(f"unknown: {' '.join(argv)}\n\n{USAGE}", file=sys.stderr)
+        return 2
+    Refresher().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

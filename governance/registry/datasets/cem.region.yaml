@@ -9,8 +9,8 @@ dataset:
   owner: CEM
   certified: true
   kind: dimension
-  source_type: dbt
-  source_model: dim_region
+  source_type: postgresql
+  relation: bi.dim_region
   freshness_sla_minutes: null
   domain: cem
   tenant: default

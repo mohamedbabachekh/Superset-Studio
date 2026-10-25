@@ -74,7 +74,7 @@ users:
 # ONE declaration, enforced in two places that must agree: the data gateway rewrites every reference to the
 # dataset into a filtered subquery, and the BI engine is given the same predicate as a row-level rule for the
 # role (aibi/tools.py, apply_superset_access). A policy on a dataset follows it into every dataset DERIVED
-# from it — the generated map dataset inherits the mart's.
+# from it, so a dataset declared as derived from the mart inherits the mart's.
 #
 # A role without a policy does not lift another role's: someone holding both sees the restricted rows.
 row_filters:

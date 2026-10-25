@@ -77,9 +77,9 @@ def test_superset_is_compared_with_the_specification_chart_by_chart(registry, po
         def get_chart(self, chart_id):
             return holds.get(chart_id)
 
-    tools = Toolbox(registry=registry, policy=policy, gateway=None, dbt=None, git=None, superset=_Engine(),
+    tools = Toolbox(registry=registry, policy=policy, gateway=None, git=None, superset=_Engine(),
                     store=Store(tmp_path / "s.sqlite"), audit=AuditLog(tmp_path / "t"), visual=None, state_dir=tmp_path,
-                    bi_database_name="BI", bi_database_uri="", superset_public_url="", dbt_dev_schema="bi_dev")
+                    bi_database_name="BI", bi_database_uri="", superset_public_url="")
     spec = DashboardSpec(dashboard={"id": "t", "template": "executive", "title": "T"}, components=[KPI, TREND, BAR])
     for chart_id, component in zip((1, 2, 3), (KPI, TREND, BAR)):
         _, _, holds[chart_id] = _as_superset_holds(registry, component)
@@ -127,9 +127,9 @@ def test_what_was_changed_on_the_dashboard_itself_is_named_before_it_is_undone(r
         def dashboard_charts(self, key):
             return on_it
 
-    tools = Toolbox(registry=registry, policy=policy, gateway=None, dbt=None, git=None, superset=_Engine(),
+    tools = Toolbox(registry=registry, policy=policy, gateway=None, git=None, superset=_Engine(),
                     store=Store(tmp_path / "s.sqlite"), audit=AuditLog(tmp_path / "t"), visual=None, state_dir=tmp_path,
-                    bi_database_name="BI", bi_database_uri="", superset_public_url="", dbt_dev_schema="bi_dev")
+                    bi_database_name="BI", bi_database_uri="", superset_public_url="")
     body = {"spec": spec.model_dump(), "engine": engine}
     assert tools.dashboard_differences(body) == []                    # as the engine left it: nothing to name
 
@@ -176,6 +176,4 @@ def test_superset_and_the_engine_state_the_same_rule_of_who_sees_what(registry, 
                                              "sharpsight_bi_reviewer"]
     for entry, slug in leads_to.items():
         assert sorted(shown[entry]) == view.audience(slug), entry
-    # the documentation: a role granted a dataset, or one of the audiences above — and not a role granted none
-    assert "sharpsight_cem_analyst" in shown[addon.DBT_DOCS] and "sharpsight_viewer" not in shown[addon.DBT_DOCS]
     assert addon.audiences(tmp_path / "no-such-file.yaml") == {name: set() for name in shown}

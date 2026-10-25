@@ -258,3 +258,54 @@ def test_a_clipped_title_is_shortened_from_the_registry(registry):
     fixes = agent.propose_fixes(report, spec, template, {"cem.qoe_score": "QoE"})
     fixes[0].apply(spec)
     assert spec.component("ranking_1").title == "QoE by region"
+
+
+# ── the package a version was cut as, as the Studio is told of it ──────────────────────────────────────────
+def test_the_studio_names_the_package_lifecycle_built_for_a_packaged_version(registry, policy, semantic, tmp_path):
+    """lifecycle.build_package records the package's file name under `file`; the Studio's list of versions
+    read `name`, so a packaged version was shown with no package and its Export stayed off."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from aibi import main
+    from aibi.copilot import Copilot
+    from aibi.dashboard_agent import DashboardAgent
+    from aibi.lifecycle import Lifecycle
+    from aibi.models import ProjectVersion
+    from aibi.store import Store
+
+    spec = {"dashboard": {"id": "cem-qoe", "template": "executive", "title": "CEM QoE Overview"},
+            "components": [{"slot": "kpi_1", "type": "big_number", "metric": "cem.qoe_score",
+                            "dataset": "cem.qoe_daily"}]}
+    repo = tmp_path / "projects"
+    (repo / "cem-qoe").mkdir(parents=True)
+    (repo / "cem-qoe" / "manifest.yaml").write_text("format: ssbi/1\n", encoding="utf-8", newline="\n")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "safe.directory=*"]
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "v1"]):
+        subprocess.run(git + command, cwd=repo, check=True, capture_output=True)
+    commit = subprocess.run(git + ["rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
+                            text=True).stdout.strip()
+
+    store = Store(tmp_path / "s.sqlite")
+    tools = SimpleNamespace(store=store, registry=registry, git=SimpleNamespace(projects=SimpleNamespace(path=repo)),
+                            superset=None, audit=AuditLog(tmp_path / "audit"), state_dir=tmp_path)
+    lifecycle = Lifecycle(tools, tmp_path / "exports")
+    record = ProjectVersion(project_id="cem-qoe", version="1.0.0", created_by="dev.user", request_id="r",
+                            git_commit=commit, validation={"passed": True}, title="CEM QoE Overview")
+    record.package = lifecycle.build_package(record)
+    store.save_version(record)
+    store.save_project("cem-qoe", {"project_id": "cem-qoe", "tenant": "default", "created_by": "dev.user",
+                                   "spec": spec, "engine": {}}, "now")
+
+    dashboards = DashboardAgent(registry, policy, semantic)
+    main_service = SimpleNamespace(registry=registry, policy=policy, store=store, tools=SimpleNamespace(
+        dashboards=dashboards), copilot=Copilot(registry, policy, dashboards),
+        pictures=SimpleNamespace(taken=lambda project_id: None))
+    saved, main.service = main.service, main_service
+    try:
+        versions = main.studio("cem-qoe", policy.identify("dev.user"))["versions"]
+    finally:
+        main.service = saved
+    assert record.package["file"] == "cem-qoe-1.0.0.ssbi"
+    assert versions[0]["package"] == record.package["file"] == store.get_version("cem-qoe", "1.0.0").package["file"]
+    assert lifecycle.package_path(store.get_version("cem-qoe", "1.0.0")).name == versions[0]["package"]

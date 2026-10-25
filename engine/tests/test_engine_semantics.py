@@ -65,18 +65,33 @@ def test_reading_the_registries_needs_less_than_acting(policy):
     reading = {"list_datasets", "get_dataset", "get_dataset_schema", "get_metric", "list_metrics", "get_dimension",
                "list_dashboard_templates", "get_dashboard_template", "validate_sql"}
     assert {name for name, capability in needs.items() if capability == "bi.read"} == reading
-    # everything that runs a query, builds a model or touches the BI engine
-    assert {needs[name] for name in ("execute_readonly_sql", "get_dataset_sample", "generate_dbt_model",
-                                     "run_dbt_model", "create_superset_chart", "update_superset_dashboard",
+    # everything that runs a query or touches the BI engine
+    assert {needs[name] for name in ("execute_readonly_sql", "get_dataset_sample", "create_superset_chart",
+                                     "update_superset_dashboard", "set_superset_owners",
                                      "commit_project_version")} == {"tools.use"}
     reviewer = policy.identify("lead.reviewer")
     assert "bi.read" in reviewer.capabilities and "tools.use" not in reviewer.capabilities
     # the brief's tools (section 19) are all there, under its own names
     assert {"get_dataset", "get_dataset_schema", "get_dataset_sample", "list_datasets", "get_metric", "list_metrics",
-            "get_dimension", "get_dashboard_template", "execute_readonly_sql", "validate_sql", "generate_dbt_model",
-            "compile_dbt", "run_dbt_model", "run_dbt_test", "create_superset_dataset", "create_superset_chart",
-            "create_superset_dashboard", "update_superset_dashboard", "get_dashboard_data", "validate_dashboard",
+            "get_dimension", "get_dashboard_template", "execute_readonly_sql", "validate_sql",
+            "create_superset_dataset", "create_superset_chart", "create_superset_dashboard",
+            "update_superset_dashboard", "get_dashboard_data", "validate_dashboard",
             "render_dashboard_screenshot", "commit_project_version", "create_deployment_package"} <= set(needs)
+    # and none that builds a model: nothing is transformed from a request (ADR 0027)
+    assert not {name for name in needs if "dbt" in name}
+
+
+def test_a_run_has_no_transformation_and_no_fix_loop():
+    """A generation plans on the governed datasets and stops at a failed check with its sentence: the dbt
+    steps and the auto-fix loop are gone from what a run goes through, not merely skipped."""
+    from aibi import pipeline
+
+    removed = {"generate_dbt_model", "dbt_compile", "dbt_test", "dbt_run", "register_dataset", "fix_problems",
+               "re_render"}
+    assert not removed & set(pipeline.STEPS)
+    assert not removed & set(pipeline.VALIDATION_STEPS)
+    assert set(pipeline.VALIDATION_STEPS) <= set(pipeline.STEPS)
+    assert "set_dashboard_owners" in pipeline.STEPS
 
 
 def test_the_dashboard_carries_no_colour_scheme_of_its_own(dashboards, registry):
@@ -88,7 +103,7 @@ def test_the_dashboard_carries_no_colour_scheme_of_its_own(dashboards, registry)
     assert metadata["filter_bar_orientation"] == "HORIZONTAL" and metadata["cross_filters_enabled"] is True
 
 
-def test_filter_state_is_what_the_dashboard_reads_from_its_address(with_generated, dashboards):
+def test_filter_state_is_what_the_dashboard_reads_from_its_address(dashboards):
     spec = DashboardSpec(dashboard={"id": "cem-qoe-overview", "template": "executive", "title": "T"},
                          filters=["date", "region", "rat"], components=[_component()])
     mask = dashboards.filter_state(spec, {"date": "Last week", "region": "Oriental"})

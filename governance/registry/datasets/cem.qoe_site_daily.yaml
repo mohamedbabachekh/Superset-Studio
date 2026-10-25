@@ -5,8 +5,8 @@ dataset:
   name: CEM QoE Site Daily
   owner: CEM
   certified: false
-  source_type: dbt
-  source_model: int_cem__qoe_site_daily
+  source_type: postgresql
+  relation: bi.int_cem__qoe_site_daily
   freshness_sla_minutes: 1440
   domain: cem
   tenant: default

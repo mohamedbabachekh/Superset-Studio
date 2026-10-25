@@ -1,69 +1,92 @@
--- The warehouse side of the AI BI engine: four roles, four schemas, and a landed CEM extract.
+-- The warehouse side of the AI BI engine: four roles, three schemas, a landed CEM extract and the governed mart.
 --
 -- Run by the `aibi-db-init` service on EVERY start, as the kit's database owner, and idempotent — the kit's own
 -- kit/initdb/ scripts run only when PostgreSQL creates its data directory, which a kit installed last week already did.
 --
---   role            may                                           used by
---   bi_builder      create in `bi`, read `cem_landing`            the dbt-runner (production build)
---   aibi_dbt_dev    read `bi`, create in `bi_dev` and             the AI BI service: a generated model goes into bi_dev,
---                   `bi_factory` ONLY                             its own records (projects, gates, audit) into bi_factory
---   bi_reader       read `bi` and `bi_dev`, write nothing         the data gateway, and Superset's BI connection
---   bi_records_reader  read `bi_factory`, write nothing           Superset's SECOND connection, closed to SQL Lab:
---                                                                 the two dashboards over the engine's records
+--   role                 may                                       used by
+--   bi_builder           create in `bi`, read `cem_landing`        this file, which builds the mart as that role
+--   aibi_records_writer  create in `bi_factory` ONLY               the AI BI service: its own records (projects,
+--                                                                  gates, audit), copied there for Superset
+--   bi_reader            read `bi`, write nothing                  the data gateway, and Superset's BI connection
+--   bi_records_reader    read `bi_factory`, write nothing          Superset's SECOND connection, closed to SQL Lab:
+--                                                                  the dashboard over the engine's records
 --
--- The AI service never holds bi_builder's password or the owner's: what it can damage is one schema of drafts
--- and the copy of its own records that Superset draws (the records themselves are in its volume, not here).
--- That copy holds the audit trail: the role every BI chart reads through cannot see it.
+-- The AI service never holds bi_builder's password or the owner's: what it can damage is the copy of its own
+-- records that Superset draws (the records themselves are in its volume, not here). That copy holds the audit
+-- trail: the role every BI chart reads through cannot see it.
+--
+-- The governed mart was built by dbt until ADR 0027; it is now mart_cem_qoe_daily.sql, included below. The role
+-- dbt's development builds ran as, and the schema of drafts they wrote, are retired here once, on the first
+-- start after the change: what that role owned (the engine's records in bi_factory) passes to the records
+-- writer, and the drafts are dropped.
 \set ON_ERROR_STOP on
 
-select 'create role bi_builder login'   where not exists (select from pg_roles where rolname = 'bi_builder')   \gexec
-select 'create role aibi_dbt_dev login' where not exists (select from pg_roles where rolname = 'aibi_dbt_dev') \gexec
-select 'create role bi_reader login'    where not exists (select from pg_roles where rolname = 'bi_reader')    \gexec
-select 'create role bi_records_reader login' where not exists (select from pg_roles where rolname = 'bi_records_reader') \gexec
+-- A password left unset would otherwise stop the file at a syntax error that names neither the variable nor
+-- where it comes from.
+\if :{?records_writer_pw}
+\else
+do $$ begin raise exception 'records_writer_pw is not set: aibi-db-init passes it to psql with -v, from the records writer''s password in .env'; end $$;
+\endif
 
-alter role bi_builder   password :'builder_pw';
-alter role aibi_dbt_dev password :'dev_pw';
-alter role bi_reader    password :'reader_pw';
-alter role bi_records_reader password :'records_pw';
+select 'create role bi_builder login'          where not exists (select from pg_roles where rolname = 'bi_builder')          \gexec
+select 'create role aibi_records_writer login' where not exists (select from pg_roles where rolname = 'aibi_records_writer') \gexec
+select 'create role bi_reader login'           where not exists (select from pg_roles where rolname = 'bi_reader')           \gexec
+select 'create role bi_records_reader login'   where not exists (select from pg_roles where rolname = 'bi_records_reader')   \gexec
+
+alter role bi_builder          password :'builder_pw';
+alter role aibi_records_writer password :'records_writer_pw';
+alter role bi_reader           password :'reader_pw';
+alter role bi_records_reader   password :'records_pw';
 
 -- Read-only in the role itself, not only in the code that uses it: a session that forgets to ask still cannot write.
 alter role bi_reader set default_transaction_read_only = on;
 alter role bi_reader set statement_timeout = '30s';
 alter role bi_records_reader set default_transaction_read_only = on;
 alter role bi_records_reader set statement_timeout = '30s';
-alter role aibi_dbt_dev set statement_timeout = '120s';
+alter role aibi_records_writer set statement_timeout = '120s';
+
+-- ── the retired dbt role, once ─────────────────────────────────────────────────────────────────────────────
+-- REASSIGN moves what it owned, the bi_factory schema and its tables, to the records writer, so the engine's
+-- records survive the change. DROP OWNED then takes back the grants it held and its default privileges, without
+-- which PostgreSQL refuses to drop the role.
+select exists (select from pg_roles where rolname = 'aibi_dbt_dev') as retire_dbt_role \gset
+\if :retire_dbt_role
+reassign owned by aibi_dbt_dev to aibi_records_writer;
+drop owned by aibi_dbt_dev;
+drop role aibi_dbt_dev;
+\endif
+drop schema if exists bi_dev cascade;
 
 create schema if not exists cem_landing;
-create schema if not exists bi     authorization bi_builder;
-create schema if not exists bi_dev authorization aibi_dbt_dev;
-create schema if not exists bi_factory authorization aibi_dbt_dev;
+create schema if not exists bi         authorization bi_builder;
+create schema if not exists bi_factory authorization aibi_records_writer;
 
 comment on schema bi_factory  is 'the AI BI engine''s own records, copied here so that Superset can draw them — rewritten whole';
-comment on schema cem_landing is 'the CEM extract as landed — synthetic in this kit, cem_to_mart.py''s output with a real cluster';
-comment on schema bi          is 'governed dbt models (target prod) — built by the dbt-runner only';
-comment on schema bi_dev      is 'models generated by the AI BI service on its own branch (target dev) — drafts';
+comment on schema cem_landing is 'the CEM extract as landed — synthetic in this kit, a real extract''s with a real cluster';
+comment on schema bi          is 'the governed relations — built by mart_cem_qoe_daily.sql, as bi_builder, at every start';
 
 grant usage on schema cem_landing to bi_builder;
-grant usage on schema bi          to aibi_dbt_dev, bi_reader;
-grant usage on schema bi_dev      to bi_reader;
+grant usage on schema bi          to bi_reader;
 grant usage on schema bi_factory  to bi_records_reader;
 
-grant select on all tables in schema bi     to aibi_dbt_dev, bi_reader;
-grant select on all tables in schema bi_dev to bi_reader;
+grant select on all tables in schema bi         to bi_reader;
 grant select on all tables in schema bi_factory to bi_records_reader;
-alter default privileges for role bi_builder   in schema bi     grant select on tables to aibi_dbt_dev, bi_reader;
-alter default privileges for role aibi_dbt_dev in schema bi_dev grant select on tables to bi_reader;
-alter default privileges for role aibi_dbt_dev in schema bi_factory grant select on tables to bi_records_reader;
+alter default privileges for role bi_builder          in schema bi         grant select on tables to bi_reader;
+alter default privileges for role aibi_records_writer in schema bi_factory grant select on tables to bi_records_reader;
 -- an install that ran the first version of this file gave bi_reader the engine's records too: taken back
 revoke all on schema bi_factory from bi_reader;
 revoke all on all tables in schema bi_factory from bi_reader;
-alter default privileges for role aibi_dbt_dev in schema bi_factory revoke select on tables from bi_reader;
+alter default privileges for role aibi_records_writer in schema bi_factory revoke select on tables from bi_reader;
 
 -- ── the landed extract ─────────────────────────────────────────────────────────────────────────────────────
 -- SYNTHETIC. Sixteen regions, four sites each, four technologies, ninety days ending yesterday. Every value
 -- is a pure function of (site, technology, day), so two installs draw the same dashboard and a test can
--- assert a number. The table is refilled whole, in one transaction, exactly as cem_to_mart.py replaces an
--- extract — a chart never reads it half-written.
+-- assert a number. The table is refilled whole, in one transaction, exactly as tools/draft/cem_to_mart.py would
+-- replace an extract — a chart never reads it half-written.
+--
+-- The lines from « landing:begin » to « landing:end » are pure SQL: engine/tests/test_mart_sql.py runs them in a
+-- throwaway database to build the mart from the same 23,040 rows.
+-- landing:begin
 create table if not exists cem_landing.site_kpi_daily (
     kpi_date            date           not null,
     site_id             text           not null,
@@ -153,7 +176,20 @@ from kpis;
 
 commit;
 
+-- landing:end
 analyze cem_landing.site_kpi_daily;
 
 select 'cem_landing.site_kpi_daily: ' || count(*) || ' rows, ' || min(kpi_date) || ' → ' || max(kpi_date)
 from cem_landing.site_kpi_daily;
+
+-- ── the governed mart ──────────────────────────────────────────────────────────────────────────────────────
+-- Built as bi_builder, so that it owns what it builds, as it did under dbt, and its default privileges give
+-- bi_reader the new tables. The grant after it covers a table an older install built as another role.
+set role bi_builder;
+\ir mart_cem_qoe_daily.sql
+reset role;
+grant select on all tables in schema bi to bi_reader;
+
+select 'bi.mart_cem_qoe_daily: ' || count(*) || ' rows, ' || count(distinct region) || ' regions, '
+       || count(*) filter (where region_iso is null) || ' without a region code'
+from bi.mart_cem_qoe_daily;

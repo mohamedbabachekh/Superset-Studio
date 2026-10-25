@@ -1,31 +1,26 @@
 """What SharpSight adds to Superset itself when the AI BI engine is on.
 
-Superset is the interface. Nothing here is a screen of our own: it is entries in Superset's own top bar and
-one route.
+Superset is the interface. What is here is entries in Superset's own top bar, and SharpSight's pages under
+that same bar (the Projects page and the Studio), rendered with Superset's own template.
 
-    SharpSight ▸ BI Factory          projects, gates, the checks of each validation      ┐
-               ▸ Data Quality        governed datasets, dbt models and their tests       │ Superset dashboards
-               ▸ Impact Analysis     what a change to a dataset or a metric would touch  │ over the engine's
-               ▸ Releases            what was approved, by whom, and what shipped        │ own records
-               ▸ Audit trail         every action, by whom, how it ended                 ┘
-               ▸ Data models (dbt)   dbt's own documentation site, served here behind Superset's sign-in
+    SharpSight ▸ Projects            the BI projects, each opening its Studio     a page of ours
+               ▸ Audit trail         every action, by whom, how it ended          a Superset dashboard over
+                                                                                  the engine's own records
 
-The dashboards are made by the engine through Superset's REST API, like any other dashboard. The documentation
-is the file `dbt docs generate` writes; the dbt-runner publishes it into a volume this container mounts
-read-only.
+The dashboard is made by the engine through Superset's REST API, like any other dashboard. The four that drew
+the engine's other tables raw (BI Factory, Data Quality, Impact Analysis, Releases) left v1 (ADR 0027): a
+person finds their work on the Projects page, so the menu no longer leads to them.
 
 WHO SEES WHAT. An entry is shown to a person who may open what it leads to, and to nobody else. The rule is
 SharpSight's — governance/registry/security/rbac.yaml, mounted here read-only — and it is the same rule the engine uses to
 grant the dashboards (aibi/people.py, aibi/superset_view.py): a capability, held by a role, carried into
 Superset as the role `sharpsight_<role>`.
 
-    the four dashboards of the factory   bi.generate, bi.approve_uat or bi.approve_prod
-    the audit trail                      audit.read
-    dbt's documentation                  a role that is granted at least one dataset, or one of the above —
-                                         the engine refuses a model's schema to anyone else, so this does too
+    the projects       bi.generate, bi.approve_uat or bi.approve_prod
+    the audit trail    audit.read
 
-An administrator of Superset sees all of it. The route checks the rule itself: hiding an entry is not what
-protects the documentation.
+An administrator of Superset sees all of it. Each page checks the rule itself: hiding an entry is not what
+protects a page.
 
 Everything goes through Flask-AppBuilder's public API (`add_link`, a blueprint, the security manager) — the same
 calls Superset makes for its own menu — so a Superset upgrade does not have to know about it.
@@ -43,24 +38,16 @@ CATEGORY = "SharpSight"
 ROLE_PREFIX = "sharpsight_"                       # aibi/people.py: an rbac.yaml role, as a Superset role
 FACTORY = ("bi.generate", "bi.approve_uat", "bi.approve_prod")
 TRAIL = ("audit.read",)
-DBT_DOCS = "Data models (dbt)"
 # The entry into the Studio: the projects of SharpSight, each opening its own workspace. A page of ours,
 # not a dashboard — so its audience is stated here and nowhere else.
 PROJECTS = "Projects"
-# name, French label, where it leads, the capabilities it is for (None: the documentation's own rule)
+# name, French label, where it leads, the capabilities it is for
 LINKS = (
     (PROJECTS, "Projets", "/sharpsight/projects/", FACTORY),
-    ("BI Factory", "Fabrique BI", "/superset/dashboard/sharpsight-bi-factory/", FACTORY),
-    ("Data Quality", "Qualité des données", "/superset/dashboard/sharpsight-data-quality/", FACTORY),
-    ("Impact Analysis", "Analyse d’impact", "/superset/dashboard/sharpsight-impact-analysis/", FACTORY),
-    ("Releases", "Livraisons", "/superset/dashboard/sharpsight-releases/", FACTORY),
     ("Audit trail", "Journal d’audit", "/superset/dashboard/sharpsight-audit-trail/", TRAIL),
-    (DBT_DOCS, "Modèles de données (dbt)", "/sharpsight/dbt-docs/", None),
 )
-# dbt's site is one file that reads these two from beside it; nothing else in the volume is served
-_DOCS_FILES = ("index.html", "manifest.json", "catalog.json")
 # the Studio's own files, served as they are in the repository — named here, so that nothing else in that
-# folder (its preview server, anything a developer leaves there) is reachable from Superset
+# folder (anything a developer leaves there) is reachable from Superset
 STUDIO_FILES = ("studio.js", "view.js", "state.js", "api.js", "ui.js", "studio.css")
 # Superset's own extensions API, and the one sharpsight-bi.supx contributes (studio/extension/)
 EXTENSION_APIS = ("ExtensionsRestApi", "SharpSightBiApi")
@@ -78,9 +65,7 @@ def audiences(rbac_file: Path) -> dict[str, set[str]]:
         return {ROLE_PREFIX + name for name, role in roles.items()
                 if any(c in (role.get("capabilities") or []) for c in capabilities)}
 
-    reads_models = {ROLE_PREFIX + name for name, role in roles.items() if role.get("datasets")}
-    return {name: (reads_models | holding(FACTORY + TRAIL)) if capabilities is None else holding(capabilities)
-            for name, _, _, capabilities in LINKS}
+    return {name: holding(capabilities) for name, _, _, capabilities in LINKS}
 
 
 def install(app) -> None:  # noqa: ANN001  (the Flask application Superset built)
@@ -150,22 +135,7 @@ def install(app) -> None:  # noqa: ANN001  (the Flask application Superset built
                         security.add_permission_role(role, granted)
         state["ordered"] = True
 
-    docs_dir = Path(os.environ.get("SHARPSIGHT_DBT_DOCS_DIR", "/app/sharpsight/dbt-docs"))
     pages = Blueprint("sharpsight_bi", __name__, url_prefix="/sharpsight")
-
-    @pages.route("/dbt-docs/")
-    @pages.route("/dbt-docs/<path:name>")
-    def dbt_docs(name: str = "index.html"):  # noqa: ANN202
-        if not current_user.is_authenticated:
-            return redirect(f"{appbuilder.get_url_for_login}?next={request.path}")
-        if not may(DBT_DOCS):
-            abort(403)
-        if name not in _DOCS_FILES:
-            abort(404)
-        if not (docs_dir / name).is_file():
-            return ("dbt's documentation has not been published yet: it is written by the engine's production "
-                    "build (bash ai-bi.sh).", 404, {"Content-Type": "text/plain; charset=utf-8"})
-        return send_from_directory(docs_dir, name, max_age=0)
 
     # A page of ours under Superset's own top bar. 6.1.0 takes an extension panel in SQL Lab and nowhere
     # else, so the Studio is this: Superset's own page template, its application, its session, its theme.
@@ -232,5 +202,5 @@ def install(app) -> None:  # noqa: ANN001  (the Flask application Superset built
         return send_from_directory(studio_dir, name, max_age=0)
 
     app.register_blueprint(pages)
-    app.logger.info("sharpsight: %d menu entries under « %s », dbt documentation from %s, audiences of %d roles",
-                    len(LINKS), CATEGORY, docs_dir, len(set().union(*allowed.values())))
+    app.logger.info("sharpsight: %d menu entries under « %s », audiences of %d roles",
+                    len(LINKS), CATEGORY, len(set().union(*allowed.values())))

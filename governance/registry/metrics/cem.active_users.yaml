@@ -24,4 +24,3 @@ metric:
   lineage:
     datasets: [cem.qoe_daily]
     columns: [active_users, date]
-    dbt_models: [mart_cem_qoe_daily]

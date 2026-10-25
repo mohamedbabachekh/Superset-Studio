@@ -7,8 +7,10 @@ dataset:
   name: CEM QoE Daily
   owner: CEM
   certified: true
-  source_type: dbt
-  source_model: mart_cem_qoe_daily
+  source_type: postgresql
+  # Where it is, said here and nowhere else: the mart is one SQL build run at bootstrap (engine/sql), with
+  # dim_region joined in so that a map reads region_iso straight from it.
+  relation: bi.mart_cem_qoe_daily
   # Daily data: a day and a half old is late, an hour old is not. Measured on `loaded_at`.
   freshness_sla_minutes: 1440
   domain: cem
@@ -33,6 +35,17 @@ columns:
     role: dimension
     classification: public
     description: Administrative region, as named by the bundled map.
+  region_iso:
+    type: text
+    label: Region code
+    role: geo_region
+    classification: public
+    description: ISO 3166-2 code of the region, as the bundled country map expects it (MA-01 … MA-16).
+    # a function of the region: whatever may be broken down by region may be drawn on the map by its code
+    determined_by: [region]
+    geo:
+      standard: iso_3166_2
+      country: morocco
   rat:
     type: string
     role: dimension

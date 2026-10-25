@@ -24,6 +24,13 @@ from aibi.deploy import Deployer, Target
 from aibi.models import DashboardSpec, ProjectVersion
 from aibi.superset_adapter import SupersetError
 
+
+@pytest.fixture(autouse=True)
+def _deploying_is_on(monkeypatch):
+    """Deployment is parked in v1 (ADR 0027) behind AIBI_DEPLOY_ENABLED. These tests are about what it does
+    when it is on, so they turn it on — and only for themselves."""
+    monkeypatch.setenv("AIBI_DEPLOY_ENABLED", "true")
+
 SPEC = {
     "dashboard": {"id": "cem-qoe", "template": "executive", "title": "CEM QoE Overview", "version": "1.0.0"},
     "filters": ["date"],
@@ -608,9 +615,9 @@ def test_the_kit_applies_access_with_the_helper_a_deployment_uses(registry, poli
     superset.rules[3] = {"id": 3, "name": shared, "clause": "region = 'Oriental'",
                          "tables": [{"id": 501}], "roles": [{"id": 1}]}
     store = Store(tmp_path / "s.sqlite")
-    tools = Toolbox(registry=registry, policy=policy, gateway=None, dbt=None, git=None, superset=superset,
+    tools = Toolbox(registry=registry, policy=policy, gateway=None, git=None, superset=superset,
                     store=store, audit=AuditLog(tmp_path / "t"), visual=None, state_dir=tmp_path,
-                    bi_database_name="BI", bi_database_uri="", superset_public_url="", dbt_dev_schema="bi_dev")
+                    bi_database_name="BI", bi_database_uri="", superset_public_url="")
     store.save_project("cem-qoe", {"project_id": "cem-qoe", "tenant": "default", "spec": SPEC, "spec_valid": True,
                                    "engine": {"dashboard": {"id": 42}, "datasets": {"cem.qoe_daily": 501}}}, "now")
     calls = []
@@ -631,3 +638,54 @@ def test_the_kit_applies_access_with_the_helper_a_deployment_uses(registry, poli
     with pytest.raises(SupersetError):
         tools.apply_superset_access(ctx)
     assert superset.roles_set is None
+
+
+def _ask(app, method: str, path: str, headers: dict | None = None) -> tuple[int, bytes]:
+    """One request, in process, straight to the ASGI app: the engine's image carries no HTTP client library
+    for Starlette's TestClient, and this needs none. The app's lifespan is not run, so no service starts."""
+    import asyncio
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
+             "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+             "headers": [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()],
+             "client": ("test", 1), "server": ("test", 80)}
+    sent: list[dict] = []
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    asyncio.run(app(scope, receive, send))
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    return status, b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+
+
+# ── parked behind its flag ──────────────────────────────────────────────────────────────────────────────────
+def test_with_the_flag_on_the_deploy_routes_answer_and_superset_may_ask_them(monkeypatch):
+    from aibi import main
+
+    for pair in (("GET", "/targets"), ("GET", "/projects/{project_id}/deployments"),
+                 ("POST", "/projects/{project_id}/versions/{version}/deploy")):
+        assert main.superset_may(*pair), pair
+    # past the flag, the next thing a call meets is who is calling: no token is a 401, not the parked 404
+    monkeypatch.setattr(main, "service", SimpleNamespace(settings=SimpleNamespace(
+        api_token="gateway", superset_gateway_token="superset")))
+    assert _ask(main.app, "GET", "/targets")[0] == 401
+
+
+def test_with_the_flag_unset_the_deploy_routes_are_parked(monkeypatch):
+    """v1 has one Superset (ADR 0027): with AIBI_DEPLOY_ENABLED unset the three routes answer 404 to whoever
+    asks — before anything else is looked at — and Superset's token is not allowed them."""
+    from aibi import main
+
+    monkeypatch.delenv("AIBI_DEPLOY_ENABLED", raising=False)
+    monkeypatch.setattr(main, "service", None)
+    assert _ask(main.app, "GET", "/targets")[0] == 404
+    assert _ask(main.app, "POST", "/projects/x/versions/1.0.0/deploy")[0] == 404
+    assert _ask(main.app, "GET", "/projects/x/deployments")[0] == 404
+    parked = {("GET", "/targets"), ("GET", "/projects/{project_id}/deployments"),
+              ("POST", "/projects/{project_id}/versions/{version}/deploy")}
+    assert not parked & main.SUPERSET_MAY
+    assert not any(main.superset_may(*pair) for pair in parked)

@@ -25,4 +25,3 @@ metric:
   lineage:
     datasets: [cem.qoe_daily]
     columns: [qoe_score, active_users]
-    dbt_models: [mart_cem_qoe_daily]

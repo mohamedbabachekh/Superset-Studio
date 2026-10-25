@@ -93,16 +93,21 @@ def test_the_bundle_is_laid_out_as_superset_reads_one():
     assert '"X-SharpSight-User": g.user.username' in api and "request.headers" not in api
 
 
-def test_the_engine_answers_superset_s_token_for_what_a_developer_does_and_no_other():
+def test_the_engine_answers_superset_s_token_for_what_a_developer_does_and_no_other(monkeypatch):
     """Superset holds a token of its own. « The extension approves nothing » must not rest on the extension's
     source: with that token the engine itself refuses everything but what a developer DOES — the projects,
     the Studio and its draft, a validation, a commit, a run, and the governed lists the explorer shows — so
     nothing inside Superset can approve, promote, restore or read the audit trail."""
-    from aibi.main import SUPERSET_MAY, app, superset_may
+    from aibi import main
+    from aibi.main import DEPLOY_MAY, SUPERSET_MAY, app, superset_may
 
     routes = {(method, route.path) for route in app.routes for method in getattr(route, "methods", None) or ()
               if method not in ("HEAD", "OPTIONS")}
     assert SUPERSET_MAY <= routes, "a call Superset may make is not a route of the engine"
+    assert DEPLOY_MAY <= routes, "a parked deployment call is not a route of the engine"
+    # read from the environment, not from a service an earlier test may have left behind
+    monkeypatch.setattr(main, "service", None)
+    monkeypatch.delenv("AIBI_DEPLOY_ENABLED", raising=False)
     allowed = sorted(pair for pair in routes if superset_may(*pair))
     assert allowed == [("DELETE", "/projects/{project_id}/draft"),
                        ("GET", "/datasets"),
@@ -111,13 +116,11 @@ def test_the_engine_answers_superset_s_token_for_what_a_developer_does_and_no_ot
                        ("GET", "/metrics"),
                        ("GET", "/projects"),
                        ("GET", "/projects/{project_id}/changes"),
-                       ("GET", "/projects/{project_id}/deployments"),
                        ("GET", "/projects/{project_id}/picture/{slot}"),
                        ("GET", "/projects/{project_id}/report"),
                        ("GET", "/projects/{project_id}/studio"),
                        ("GET", "/projects/{project_id}/versions/{version}/package"),
                        ("GET", "/runs/{run_id}"),
-                       ("GET", "/targets"),
                        ("GET", "/templates"),
                        ("POST", "/projects/{project_id}/alter"),
                        ("POST", "/projects/{project_id}/commit"),
@@ -126,16 +129,21 @@ def test_the_engine_answers_superset_s_token_for_what_a_developer_does_and_no_ot
                        ("POST", "/projects/{project_id}/draft/validate"),
                        ("POST", "/projects/{project_id}/pictures"),
                        ("POST", "/projects/{project_id}/propose"),
-                       # a deployment CARRIES OUT an approval that exists; the approval itself is refused
-                       # below with every other decision, and stays on the command line
-                       ("POST", "/projects/{project_id}/versions/{version}/deploy"),
                        ("PUT", "/projects/{project_id}/draft")]
+    # Deployment is parked in v1 (ADR 0027): Superset's token reaches where a version may go, where it has
+    # been and taking it there only once AIBI_DEPLOY_ENABLED turns deployment back on. A deployment CARRIES
+    # OUT an approval that exists; the approval itself is refused below with every other decision.
+    monkeypatch.setenv("AIBI_DEPLOY_ENABLED", "true")
+    assert sorted(pair for pair in routes if superset_may(*pair)) == sorted(allowed + [
+        ("GET", "/targets"), ("GET", "/projects/{project_id}/deployments"),
+        ("POST", "/projects/{project_id}/versions/{version}/deploy")])
     for refused in (("POST", "/projects/{project_id}/approve"), ("POST", "/projects/{project_id}/reject"),
                     ("POST", "/projects/{project_id}/restore"), ("POST", "/projects/{project_id}/discard"),
                     ("POST", "/projects/generate"), ("GET", "/audit"), ("POST", "/people/sync"),
                     ("POST", "/tools/{name}")):
         assert refused in routes and not superset_may(*refused), refused
-    # and what the extension's backend asks is exactly what the engine answers it for
+    # and what the extension's backend asks is exactly what the engine answers it for: the parked deployment
+    # calls are still in the extension, and answer 404 through it while deployment is off
     api = (_folder() / "backend" / "src" / "sharpsight" / "bi" / "api.py").read_text(encoding="utf-8")
     asked = set(re.findall(r'self\._engine(?:_file)?\("(GET|POST|PUT|DELETE)", f?"([^"]+)"', api))
-    assert asked == set(SUPERSET_MAY)
+    assert asked == set(SUPERSET_MAY | DEPLOY_MAY)

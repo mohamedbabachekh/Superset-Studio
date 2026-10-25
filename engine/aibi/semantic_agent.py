@@ -80,7 +80,8 @@ class SemanticAgent:
                 "unit": metric.unit, "aggregation": metric.aggregation, "additive": metric.additive,
                 "dimensions": metric.dimensions, "classification": metric.classification,
                 "documentation": " ".join(metric.documentation.split()),
-                "lineage": metric.lineage.model_dump()}
+                # the datasets and columns it is computed from: the registry's own lineage, and all of it
+                "lineage": {"datasets": metric.lineage.datasets, "columns": metric.lineage.columns}}
 
     @staticmethod
     def columns_in(expression: str, known: list[str]) -> list[str]:

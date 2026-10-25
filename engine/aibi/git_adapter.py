@@ -1,17 +1,13 @@
-"""Git, as the engine uses it: two repositories in the service's own volume.
+"""Git, as the engine uses it: one repository in the service's own volume.
 
-  repos/dbt          a mirror of the governed dbt project on `main`, and one branch per BI project
-                     (`ai/<project>`) checked out as its own worktree. The AI writes ONLY there.
   repos/bi-projects  what each BI project is: its specification, its assets, its reports — one commit per
-                     version, one tag per promotion.
+                     version, one tag per promotion. It is the release record of every version that goes Live.
 
-The governed dbt project itself is mounted read-only into the container. Nothing here can push to it: there
-is no remote, and a generated model reaches the real project the way any model does — a person merges it.
+There is no remote, so nothing here can push anywhere.
 """
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -72,63 +68,9 @@ class GitRepo:
         return [dict(zip(("commit", "date", "subject"), line.split("\x1f"))) for line in out.splitlines() if line]
 
 
-# cem_to_mart.py sits in the checkout's governance/dbt/ folder because it lands the source this project reads, but it is
-# the kit's own script (run in Superset's image), not part of the governed project: mirroring it would put it in
-# every project's workspace and every package.
-_IGNORED = {".git", "target", "logs", "dbt_packages", ".user.yml", "__pycache__", "cem_to_mart.py"}
-
-
 class GitAdapter:
     def __init__(self, state_dir: Path):
-        self.dbt = GitRepo(state_dir / "repos" / "dbt")
         self.projects = GitRepo(state_dir / "repos" / "bi-projects")
-        self.workspaces = state_dir / "workspaces"
-
-    # ── the governed dbt project ────────────────────────────────────────────────────────────────────────────
-    def sync_governed_project(self, source: Path) -> str:
-        """Mirror the mounted, read-only dbt project onto `main`. Returns the commit `main` now stands on."""
-        self.dbt.ensure()
-        self.dbt.git("checkout", "-q", "main")
-        for entry in self.dbt.path.iterdir():
-            if entry.name == ".git":
-                continue
-            shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
-        for entry in source.iterdir():
-            if entry.name in _IGNORED:
-                continue
-            target = self.dbt.path / entry.name
-            if entry.is_dir():
-                shutil.copytree(entry, target, ignore=shutil.ignore_patterns(*_IGNORED))
-            else:
-                shutil.copy2(entry, target)
-        self.dbt.commit_all("Sync the governed dbt project")
-        return self.dbt.head()
-
-    def workspace(self, project_id: str) -> Path:
-        """The project's isolated dbt workspace: branch `ai/<project>`, brought up to date with `main`."""
-        branch = f"ai/{project_id}"
-        path = self.workspaces / project_id / "dbt"
-        if not (path / ".git").exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self.dbt.git("worktree", "prune")
-            if self.dbt.branch_exists(branch):
-                self.dbt.git("worktree", "add", str(path), branch)
-            else:
-                self.dbt.git("worktree", "add", "-b", branch, str(path), "main")
-        else:
-            merged = subprocess.run(
-                ["git", "-c", "safe.directory=*", "merge", "--no-edit", "-q", "main"],
-                cwd=str(path), env=self.dbt._env, capture_output=True, text=True)
-            if merged.returncode != 0:
-                self.dbt.git("merge", "--abort", cwd=path, check=False)
-                raise GitError(f"branch {branch} no longer merges with the governed project: "
-                               f"{merged.stderr.strip() or merged.stdout.strip()}")
-        return path
-
-    def commit_workspace(self, project_id: str, message: str) -> str:
-        path = self.workspaces / project_id / "dbt"
-        self.dbt.commit_all(message, cwd=path)
-        return self.dbt.head(cwd=path)
 
     # ── BI projects ─────────────────────────────────────────────────────────────────────────────────────────
     def project_dir(self, project_id: str) -> Path:

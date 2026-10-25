@@ -2,7 +2,9 @@
 
 It sees only what the requesting user may read — the list it works from comes out of the policy engine — and
 it prefers a certified dataset every time one can answer. When none can, it does not reach for an uncertified
-one quietly: it names the gap, and the dbt agent decides whether a transformation closes it.
+one quietly: it names the gap, and the component is drawn some other way the slot accepts or left out, and
+said. Nothing is built to close a gap: what a dashboard needs is a column of a governed dataset (the map's
+region code is one of the QoE mart's), or it is not there.
 """
 from __future__ import annotations
 
@@ -57,9 +59,10 @@ class DatasetAgent:
         wanted = {ds for metric in metrics for ds in metric.lineage.datasets}
         candidates: list[Candidate] = []
         for dataset in permitted:
-            # another project's draft is not a dataset to build on: it is uncertified, and its owner may
-            # rebuild or drop it at any time. What is shared between projects is what is governed.
-            if dataset.project and dataset.project != project_id:
+            # A dataset an earlier version of the engine generated for a project is not built on, by that
+            # project or another: nothing rebuilds it any more, so it only grows stale. What a dashboard
+            # reads is what is governed.
+            if dataset.generated_by or dataset.project:
                 continue
             score, reasons = 0.0, []
             if dataset.certified:
@@ -95,18 +98,3 @@ class DatasetAgent:
         missing = f"a column with the role {need.role}" if need.role else f"the column {need.column}"
         return None, Gap(need=need, base=valid[0].dataset,
                          reason=f"no dataset the metric is valid on has {missing}")
-
-    def provider_for(self, gap: Gap, permitted: list[DatasetDef]) -> Optional[tuple[DatasetDef, list[str], str]]:
-        """A dimension dataset that can supply what is missing: it has the column, and a key the base shares.
-        Certified providers first. Returns (dataset, join keys, column to add)."""
-        options = []
-        for dataset in permitted:
-            if dataset.id == gap.base.id or dataset.kind != "dimension":
-                continue
-            columns = dataset.columns_with_role(gap.need.role) if gap.need.role else (
-                [gap.need.column] if gap.need.column in dataset.columns else [])
-            keys = [k for k in dataset.join_keys if k in gap.base.columns]
-            if columns and keys and keys == dataset.join_keys:
-                options.append((dataset, keys, columns[0]))
-        options.sort(key=lambda option: (not option[0].certified, option[0].id))
-        return options[0] if options else None

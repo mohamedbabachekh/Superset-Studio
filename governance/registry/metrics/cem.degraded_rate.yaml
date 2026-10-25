@@ -22,4 +22,3 @@ metric:
   lineage:
     datasets: [cem.qoe_daily]
     columns: [degraded_users, active_users]
-    dbt_models: [mart_cem_qoe_daily]

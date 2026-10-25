@@ -12,16 +12,11 @@ components:
     tested: ["6.1"]
     through: REST API only (aibi/superset_adapter.py); never its metadata database
     verified_by: bash ai-bi.sh check-adapter <project>
-  dbt_core:
-    tested: ["1.12"]
-    through: the dbt command line, in the project's own workspace and branch
-  dbt_postgres:
-    tested: ["1.11"]
   python:
     tested: ["3.12"]
   postgresql:
     tested: ["16"]
-    through: the read-only data gateway (role bi_reader) and dbt
+    through: the read-only data gateway (role bi_reader); the QoE mart is one SQL build run at bootstrap
   playwright:
     tested: ["1.63"]
     through: headless Chromium, for screenshots and visual QA
@@ -30,7 +25,7 @@ components:
     through: the policy engine's reading of every SQL statement
   airflow:
     status: not_used
-    note: this kit has no scheduler; the governed dbt project is built by the dbt-runner one-shot
+    note: this kit has no scheduler; the QoE mart is rebuilt by its SQL build when the kit starts
   # Superset's own extension system, which sharpsight-bi.supx is loaded by. It has no version of its own to ask
   # for over the API: it is the one that came inside that Superset — apache-superset-core 0.1.0rc3 in 6.1.0, a
   # release candidate, behind ENABLE_EXTENSIONS — so « tested » is said of the Superset version. What it offers in
@@ -82,7 +77,7 @@ deployment_targets:
 
 # Where governed data may come from. Only what a dataset of the registry was actually built on is « tested ».
 connectors:
-  postgresql: {status: tested, through: dbt-postgres and the data gateway}
+  postgresql: {status: tested, through: the data gateway and the bootstrap SQL build}
   trino: {status: not_tested}
   spark: {status: not_tested}
   oracle: {status: not_tested}

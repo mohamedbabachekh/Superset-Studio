@@ -4,12 +4,13 @@ They are files, read at start and checked against each other. A registry that do
 the service rather than serving half of itself: a template naming a colour scheme nobody approved is found
 here, not on a customer's screen.
 
-Where a dataset physically lives is NOT in these files. It is read from dbt's own manifest, so the registry
-cannot drift from what dbt built.
+Where a dataset physically lives IS in these files: each dataset names its `relation` (« bi.mart_cem_qoe_daily »)
+in its own YAML, and nothing else is asked. One place to read it means one place to change it, and a relation
+nobody wrote down stops the load instead of being guessed.
 """
 from __future__ import annotations
 
-import json
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -42,12 +43,11 @@ def _explain(path: Path, exc: ValidationError) -> RegistryError:
 
 
 class Registry:
-    def __init__(self, registry_dir: Path, generated_dir: Optional[Path] = None,
-                 prod_manifest: Optional[Path] = None, default_schema: str = "bi"):
+    def __init__(self, registry_dir: Path, generated_dir: Optional[Path] = None):
+        # `generated_dir` holds what the former transformation path registered. Nothing writes there any more;
+        # it is still read so that discarding an old project can find, and take away, what it had generated.
         self.registry_dir = registry_dir
         self.generated_dir = generated_dir
-        self.prod_manifest = prod_manifest
-        self.default_schema = default_schema
         self.datasets: dict[str, DatasetDef] = {}
         self.metrics: dict[str, MetricDef] = {}
         self.templates: dict[str, TemplateDef] = {}
@@ -98,30 +98,31 @@ class Registry:
         matrix = root / "compatibility.yaml"
         self.compatibility = _load(matrix) if matrix.exists() else {}
 
-        self._resolve_physical()
         self._cross_check()
+
+    _RELATION = re.compile(r"^([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)$")
 
     def _add_dataset(self, path: Path) -> None:
         doc = _load(path)
+        header = dict(doc.get("dataset") or {})
+        relation = header.pop("relation", None)
+        if relation is not None:
+            # `schema.table`, both plain identifiers: the relation ends up inside SQL, so it is not taken loosely
+            found = self._RELATION.match(str(relation).strip())
+            if found is None:
+                raise RegistryError(f"{path.name}: relation « {relation} » is not schema.table")
+            if header.get("source_model") or header.get("db_schema"):
+                raise RegistryError(f"{path.name}: the dataset says where it is twice; `relation` alone says it")
+            header["db_schema"], header["source_model"] = found.groups()
         try:
-            dataset = DatasetDef(**doc.get("dataset", {}), columns=doc.get("columns", {}))
+            dataset = DatasetDef(**header, columns=doc.get("columns", {}))
         except ValidationError as exc:
             raise _explain(path, exc) from exc
+        if not dataset.db_schema:
+            raise RegistryError(f"{path.name}: dataset {dataset.id} names no relation (relation: schema.table)")
         if dataset.id in self.datasets:
             raise RegistryError(f"{path.name}: dataset {dataset.id} is defined twice")
         self.datasets[dataset.id] = dataset
-
-    def _resolve_physical(self) -> None:
-        """Each dbt-backed dataset's schema, from the production manifest."""
-        schemas: dict[str, str] = {}
-        if self.prod_manifest and self.prod_manifest.exists():
-            manifest = json.loads(self.prod_manifest.read_text(encoding="utf-8"))
-            for node in manifest.get("nodes", {}).values():
-                if node.get("resource_type") in ("model", "seed"):
-                    schemas[node.get("alias") or node["name"]] = node["schema"]
-        for dataset in self.datasets.values():
-            if dataset.db_schema is None:
-                dataset.db_schema = schemas.get(dataset.source_model, self.default_schema)
 
     def _cross_check(self) -> None:
         problems: list[str] = []
@@ -220,29 +221,7 @@ class Registry:
                    if d.source_model == table and (schema is None or d.db_schema == schema)]
         return matches[0] if len(matches) == 1 else None
 
-    # ── what the engine adds ────────────────────────────────────────────────────────────────────────────────
-    def register_generated(self, dataset: DatasetDef) -> Path:
-        """A dataset the engine built. It is written beside the governed ones, never among them, and it is
-        never certified: certification is a decision, and it is not this service's to take."""
-        if self.generated_dir is None:
-            raise RegistryError("this registry has nowhere to keep generated datasets")
-        if dataset.certified:
-            raise RegistryError("a generated dataset cannot be registered as certified")
-        existing = self.datasets.get(dataset.id)
-        if existing is not None and not existing.generated_by:
-            raise RegistryError(f"{dataset.id} is a governed dataset and cannot be replaced by a generated one")
-        if existing is not None and existing.project != dataset.project:
-            raise RegistryError(f"{dataset.id} was generated for BI project {existing.project} and cannot be "
-                                f"replaced by {dataset.project}")
-        self.generated_dir.mkdir(parents=True, exist_ok=True)
-        body = dataset.model_dump(exclude_none=True)
-        columns = body.pop("columns")
-        path = self.generated_dir / f"{dataset.id}.yaml"
-        path.write_text(yaml.safe_dump({"dataset": body, "columns": columns}, sort_keys=False, allow_unicode=True),
-                        encoding="utf-8")
-        self.datasets[dataset.id] = dataset
-        return path
-
+    # ── what an earlier version of the engine added ─────────────────────────────────────────────────────────
     def unregister_generated(self, dataset_id: str) -> None:
         dataset = self.datasets.get(dataset_id)
         if dataset is None or not dataset.generated_by:

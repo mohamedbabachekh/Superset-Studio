@@ -13,9 +13,9 @@ so a promotion here is the gate, the package, the record and a visible mark on t
 other machines. The package is what an installer on a real UAT or PROD would be given, which is the point of
 building and checksumming it.
 
-A project's folder in the `bi-projects` repository IS the package layout (manifest, dbt/, semantic/,
-datasets/, metrics/, superset/, dashboards/, charts/, security/, tests/, documentation/): a version is a
-commit of that folder, and a package is that commit, zipped, with the commit named in its manifest.
+A project's folder in the `bi-projects` repository IS the package layout (manifest, semantic/, datasets/,
+metrics/, superset/, dashboards/, charts/, security/, tests/, documentation/): a version is a commit of that
+folder, and a package is that commit, zipped, with the commit named in its manifest.
 """
 from __future__ import annotations
 
@@ -32,8 +32,7 @@ from typing import Any, Optional
 import yaml
 
 from . import __version__
-from .models import (HELD, Approval, DashboardSpec, ModelPlan, ProjectVersion, StatusChange, ValidationReport,
-                     utcnow)
+from .models import HELD, Approval, DashboardSpec, ProjectVersion, StatusChange, ValidationReport, utcnow
 from .policy_engine import Identity, PolicyError
 from .store import version_key
 from .tools import ToolContext, Toolbox
@@ -177,10 +176,15 @@ class Lifecycle:
         return f"{major}.{minor + 1}.0"
 
     def store_version(self, ctx: ToolContext, requirement: dict[str, Any], report: ValidationReport,
-                      dbt_results: list[dict[str, Any]], notes: list[str],
+                      dbt_results: Optional[list[dict[str, Any]]] = None, notes: Optional[list[str]] = None,
                       history: Optional[list[StatusChange]] = None) -> ProjectVersion:
         """Write everything this version IS into the project's folder. Nothing is committed yet.
-        `history`: the gates the run went through to get here; the version carries them on."""
+        `history`: the gates the run went through to get here; the version carries them on.
+
+        `dbt_results` is a legacy parameter, accepted and ignored: callers still pass it in its place, before
+        `notes`, and it goes in wave 3 with the last of them (ADR 0027). The package no longer has a folder
+        for the table builder, nor a file of its results."""
+        notes = list(notes or [])
         body = self.tools.project(ctx)
         project_id = body["project_id"]
         spec = DashboardSpec(**body["spec"])
@@ -197,10 +201,6 @@ class Lifecycle:
 
         datasets = [self.registry.dataset(ds) for ds in spec.datasets()]
         metrics = [self.registry.metric(m) for m in spec.metrics()]
-        plan = ModelPlan(**body["model_plan"]) if body.get("model_plan") else None
-        if plan:
-            datasets += [self.registry.dataset(j.dataset) for j in plan.joins
-                         if j.dataset not in {d.id for d in datasets}]
 
         _dump(folder / "dashboards" / f"{spec.dashboard.id}.spec.yaml", spec.model_dump(exclude_none=True))
         _dump(folder / "dashboards" / "requirement.yaml", requirement)
@@ -211,20 +211,6 @@ class Lifecycle:
         for metric in metrics:
             _dump(folder / "metrics" / f"{metric.id}.yaml", {"metric": metric.model_dump(exclude_none=True)})
 
-        # dbt: what was generated, and exactly which governed project it was built against
-        dbt_info = body.get("dbt") or {}
-        dbt_document: dict[str, Any] = {"governed_project_commit": self.git.dbt.git("rev-parse", "main"),
-                                        "generated": bool(plan)}
-        if plan:
-            workspace = self.git.workspaces / project_id / "dbt"
-            for entry in dbt_info.get("files", []):
-                target = folder / "dbt" / entry["path"]
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(workspace / entry["path"], target)
-            dbt_document.update(branch=dbt_info.get("branch"), commit=dbt_info.get("commit"),
-                                model=plan.name, plan=plan.model_dump())
-        _dump(folder / "dbt" / "dbt.yaml", dbt_document)
-
         lineage = {"metrics": {}, "datasets": {}}
         for metric in metrics:
             lineage["metrics"][metric.id] = {"version": metric.version, "certified": metric.certified,
@@ -233,7 +219,7 @@ class Lifecycle:
             node = self.store.lineage_for(dataset.source_model) or {}
             lineage["datasets"][dataset.id] = {
                 "version": dataset.version, "certified": dataset.certified, "relation": dataset.relation,
-                "dbt_model": dataset.source_model, "derived_from": dataset.derived_from,
+                "table": dataset.source_model, "derived_from": dataset.derived_from,
                 "built_from": [p["name"] for p in node.get("depends_on", [])],
                 "tests": node.get("tests", [])}
         _dump(folder / "semantic" / "lineage.yaml", lineage)
@@ -279,8 +265,6 @@ class Lifecycle:
         (folder / "tests" / "validation_report.json").write_text(
             json.dumps({"summary": report.summary(), "checks": [c.model_dump() for c in report.checks]},
                        indent=2, ensure_ascii=False), encoding="utf-8", newline="\n")
-        (folder / "tests" / "dbt_results.json").write_text(json.dumps(dbt_results, indent=2), encoding="utf-8",
-                                                           newline="\n")
 
         documentation = folder / "documentation"
         documentation.mkdir(parents=True, exist_ok=True)
@@ -290,13 +274,13 @@ class Lifecycle:
                 shutil.copy2(render.screenshot, documentation / Path(render.screenshot).name)
                 shots.append(Path(render.screenshot).name)
         (documentation / "README.md").write_text(
-            self._readme(spec, template, metrics, datasets, plan, report, notes, version, shots),
+            self._readme(spec, template, metrics, datasets, report, notes, version, shots),
             encoding="utf-8", newline="\n")
 
         record = ProjectVersion(
             project_id=project_id, version=version, created_by=identity.user, request_id=ctx.request_id,
             status=history[-1].status if history else "DRAFT", history=list(history or []),
-            title=spec.dashboard.title, dbt_commit=dbt_info.get("commit") or dbt_document["governed_project_commit"],
+            title=spec.dashboard.title,
             superset_asset_version=asset_version(bundle),
             dataset_versions={d.id: d.version for d in datasets},
             metric_versions={m.id: m.version for m in metrics},
@@ -311,12 +295,12 @@ class Lifecycle:
         # No status here: a version moves through the gates, and what it IS does not change when it does.
         return {"format": "ssbi/1", "project_id": record.project_id, "version": record.version,
                 "title": record.title, "created_by": record.created_by, "created_at": record.created_at, "request_id": record.request_id,
-                "dbt_commit": record.dbt_commit, "superset_asset_version": record.superset_asset_version,
+                "superset_asset_version": record.superset_asset_version,
                 "dataset_versions": record.dataset_versions, "metric_versions": record.metric_versions,
                 "template_version": record.template_version, "built_with": record.built_with,
                 "validation": record.validation, **extra}
 
-    def _readme(self, spec, template, metrics, datasets, plan, report, notes, version, shots) -> str:
+    def _readme(self, spec, template, metrics, datasets, report, notes, version, shots) -> str:
         summary = report.summary()
         lines = [f"# {spec.dashboard.title}", "",
                  f"BI project `{spec.dashboard.id}` · version {version} · template `{template.id}@{template.version}`",
@@ -341,10 +325,6 @@ class Lifecycle:
         for d in datasets:
             mark = "certified" if d.certified else "generated, NOT certified" if d.generated_by else "not certified"
             lines.append(f"- `{d.id}` v{d.version} — {mark} — `{d.relation}` — {d.description.strip()}")
-        if plan:
-            lines += ["", "## Generated transformation", "",
-                      f"`{plan.name}` — {plan.reason}. It is built on the project's own branch into the "
-                      "development schema, and reaches the governed dbt project only when a person merges it."]
         lines += ["", "## Validation", "",
                   f"{summary['checks']} checks, {summary['failures']} failed, {summary['warnings']} warnings.", "",
                   "| Category | Pass | Warn | Fail | Skipped |", "|---|---|---|---|---|"]
@@ -359,7 +339,7 @@ class Lifecycle:
     def commit_version(self, ctx: ToolContext, record: ProjectVersion) -> ProjectVersion:
         message = (f"{record.project_id} {record.version}: {record.title}\n\n"
                    f"Request {record.request_id} by {record.created_by}\n"
-                   f"Template {record.template_version} · dbt {record.dbt_commit[:12] if record.dbt_commit else '-'}\n"
+                   f"Template {record.template_version}\n"
                    f"Superset assets {record.superset_asset_version}")
         record.git_commit = self.tools.commit_project_version(ctx, message=message)["commit"]
         self.git.tag_project(record.project_id, record.version, "", f"{record.project_id} {record.version}")
@@ -380,7 +360,6 @@ class Lifecycle:
                           metrics=list(record.metric_versions), datasets=list(record.dataset_versions),
                           visual_qa=summary.get("by_category", {}).get("visual"),
                           detail={"version": record.version, "git_commit": record.git_commit,
-                                  "dbt_commit": record.dbt_commit,
                                   "superset_asset_version": record.superset_asset_version})
         return record
 
@@ -639,9 +618,9 @@ class Lifecycle:
         in the BI engine, the datasets it generated, its place among the projects. A project standing in UAT
         or PROD is not discarded: it is superseded, by a version.
 
-        What stays, on purpose: the commits in the bi-projects repository and the branch in the dbt one
-        (history), the governed datasets in the BI engine (other projects use them), and the generated table
-        in the development schema (the next production build of that name would replace it anyway)."""
+        What stays, on purpose: the commits in the bi-projects repository (history), the governed datasets
+        in the BI engine (other projects use them), and any table an older version generated in the
+        development schema, which a discard does not drop."""
         self.tools.policy.require(identity, "bi.generate")
         project = self.store.get_project(project_id)
         latest = self.store.latest_version(project_id)

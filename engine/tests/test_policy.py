@@ -3,7 +3,6 @@ from __future__ import annotations
 import pytest
 import yaml
 
-from aibi.dbt_agent import DbtAgent
 from aibi.policy_engine import PolicyEngine, PolicyError
 from aibi.registry import Registry
 from aibi.validation_agent import _HOSTILE
@@ -102,33 +101,19 @@ def test_every_query_runs_inside_a_row_limit(policy, dev):
     assert policy.secure_sql(GOOD, dev, 11).rstrip().endswith("limit 11")
 
 
-# ── generated dbt models ────────────────────────────────────────────────────────────────────────────────────
-def test_the_generated_model_passes_its_own_policy(registry, policy, dev, geo_plan):
-    text = DbtAgent(registry).render_sql(geo_plan, "cem-qoe", "req-1")
-    verdict = policy.validate_dbt_model(text, dev)
-    assert verdict.ok, verdict.problems
-    assert set(verdict.datasets) == {"cem.qoe_daily", "cem.region"}
-    assert "{{ ref('mart_cem_qoe_daily') }}" in text and "left join joined_1 on base.region = joined_1.region" in text
-
-
-@pytest.mark.parametrize("bad,why", [
-    ("{{ config(materialized='table', post_hook='drop schema bi cascade') }}\nselect * from {{ ref('dim_region') }}", "post_hook"),
-    ("{{ config(materialized='view') }}\nselect * from {{ ref('dim_region') }}", "not allowed for a generated model"),
-    ("select * from {{ ref('dim_region') }} where 1 = {{ run_query('delete from x') }}", "run_query"),
-    ("select * from {{ ref('some_private_model') }}", "not the model of a registered dataset"),
-    ("select * from {{ source('cem_landing', 'site_kpi_daily') }}", "ref() and config() only"),
-    ("select '{{ env_var(\"DBT_PASSWORD\") }}' as leaked from {{ ref('dim_region') }}", "env_var"),
-    ("select * from {{ ref('dim_region') }}; drop table bi.dim_region", "exactly one statement"),
-])
-def test_a_generated_model_cannot_run_anything_but_its_select(policy, dev, bad, why):
-    verdict = policy.validate_dbt_model(bad, dev)
+# ── the governed schema, and nothing else ───────────────────────────────────────────────────────────────────
+def test_a_query_outside_the_governed_schema_is_refused(policy, dev):
+    """The development schema the transformation path wrote to is gone with it: a chart that still reads it
+    reads a stale copy, and the gateway refuses it as it refuses any schema but `bi`."""
+    verdict = policy.validate_sql("select region, count(*) from bi_dev.aigen_cem_qoe__qoe_daily_region_iso group by region", dev)
     assert not verdict.ok
-    assert why in " ".join(verdict.problems)
+    assert any("bi_dev" in problem for problem in verdict.problems), verdict.problems
 
 
-def test_a_generated_model_cannot_read_what_its_requester_cannot(registry, policy, geo_plan):
-    text = DbtAgent(registry).render_sql(geo_plan, "cem-qoe", "req-1")
-    assert not policy.validate_dbt_model(text, policy.identify("guest.user")).ok
+def test_the_map_column_is_read_from_the_mart_itself(policy, dev):
+    verdict = policy.validate_sql("select region_iso, sum(active_users) from bi.mart_cem_qoe_daily group by region_iso", dev)
+    assert verdict.ok, verdict.problems
+    assert verdict.datasets == ["cem.qoe_daily"]
 
 
 # ── approvals ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -159,11 +144,11 @@ def test_the_ai_can_never_approve(registry_copy):
 
 # ── who a dashboard is for, and which rows they see ─────────────────────────────────────────────────────────
 EAST = "region in ('Oriental', 'Fès - Boulemane', 'Taza - Al Hoceima - Taounate')"
-GENERATED = "cem.cem_qoe__qoe_daily_region_iso"
+DERIVED = "cem.qoe_daily_derived"         # what the `with_derived` fixture (conftest.py) adds
 
 
-def test_a_dashboard_is_for_the_roles_granted_every_one_of_its_datasets(with_generated, policy):
-    datasets = [with_generated.dataset("cem.qoe_daily"), with_generated.dataset(GENERATED)]
+def test_a_dashboard_is_for_the_roles_granted_every_one_of_its_datasets(with_derived, policy):
+    datasets = [with_derived.dataset("cem.qoe_daily"), with_derived.dataset(DERIVED)]
     assert policy.audience(datasets) == ["bi_developer", "bi_release_manager", "bi_reviewer", "cem_analyst",
                                          "cem_regional_analyst"]
     # an auditor reads the trail, a viewer reads nothing of CEM: neither is granted the dashboard
@@ -182,27 +167,27 @@ def test_a_role_granted_only_some_of_the_datasets_is_not_in_the_audience(registr
     assert "mart_only" not in policy.audience([registry.dataset("cem.qoe_daily"), registry.dataset("cem.region")])
 
 
-def test_a_row_policy_follows_a_dataset_into_what_is_derived_from_it(with_generated, policy):
-    """The generated map dataset is the mart plus a column. Without this, the regional analyst's map would
-    show the whole country while every other chart showed three regions."""
-    mart, generated = with_generated.dataset("cem.qoe_daily"), with_generated.dataset(GENERATED)
+def test_a_row_policy_follows_a_dataset_into_what_is_derived_from_it(with_derived, policy):
+    """A dataset derived from the mart is the mart under another name. Without this, the regional analyst's
+    chart over it would show the whole country while every other chart showed three regions."""
+    mart, generated = with_derived.dataset("cem.qoe_daily"), with_derived.dataset(DERIVED)
     assert policy.role_row_policy("cem_regional_analyst", mart) == EAST
     assert policy.role_row_policy("cem_regional_analyst", generated) == EAST
     assert policy.role_row_policy("cem_analyst", generated) is None
     assert policy.row_rules([mart, generated]) == [
         {"role": "cem_regional_analyst", "dataset": "cem.qoe_daily", "clause": EAST},
-        {"role": "cem_regional_analyst", "dataset": GENERATED, "clause": EAST}]
+        {"role": "cem_regional_analyst", "dataset": DERIVED, "clause": EAST}]
     east = policy.identify("east.analyst")
     secured = policy.secure_sql(f"select region_iso, count(*) from {generated.relation} group by region_iso", east, 50)
     assert "region IN ('Oriental'" in secured and generated.relation in secured
 
 
-def test_a_derived_dataset_that_lost_the_policys_column_shows_the_role_nothing(with_generated, policy):
-    generated = with_generated.dataset(GENERATED)
+def test_a_derived_dataset_that_lost_the_policys_column_shows_the_role_nothing(with_derived, policy):
+    generated = with_derived.dataset(DERIVED)
     blind = generated.model_copy(update={
-        "id": "cem.cem_qoe__no_region", "source_model": "aigen_cem_qoe__no_region", "grain": ["date", "rat"],
-        "columns": {k: v for k, v in generated.columns.items() if k != "region"}})
-    with_generated.register_generated(blind)
+        "id": "cem.qoe_daily_no_region", "source_model": "qoe_daily_no_region", "grain": ["date", "rat"],
+        "columns": {k: v for k, v in generated.columns.items() if k not in ("region", "region_iso")}})
+    with_derived.datasets[blind.id] = blind
     assert policy.role_row_policy("cem_regional_analyst", blind) == "1 = 0"
     assert policy.role_row_policy("cem_analyst", blind) is None
 
@@ -227,13 +212,13 @@ def test_an_unrestricted_role_does_not_lift_a_restricted_one(registry_copy):
     assert policy.row_policy(policy.identify("lead.reviewer"), mart) is None
 
 
-def test_validation_reports_access_that_is_not_what_sharpsight_grants(with_generated, policy):
+def test_validation_reports_access_that_is_not_what_sharpsight_grants(registry, policy):
     from aibi.data_gateway import QueryLog
     from aibi.models import DashboardSpec
     from aibi.sql_agent import SqlAgent
     from aibi.validation_agent import ValidationAgent
 
-    agent = ValidationAgent(with_generated, policy, SqlAgent(), store=None)
+    agent = ValidationAgent(registry, policy, SqlAgent(), store=None)
     spec = DashboardSpec(dashboard={"id": "t", "template": "executive", "title": "T"}, components=[
         {"slot": "kpi_1", "type": "big_number", "metric": "cem.qoe_score", "dataset": "cem.qoe_daily"}])
     dev = policy.identify("dev.user")

@@ -88,14 +88,13 @@ Shared: `node()` (the element maker), `button()`, `field()`, `select()`, `pair()
 
 ## 3b · What a tile looks like, and where that comes from
 
-A tile shows what **Superset drew** — a photograph in Compose, the live chart in Live. Nothing in this
+A tile shows what **Superset drew** — a photograph in Compose (parked behind a flag by [ADR 0027](adr/0027-copilot-first-v1.md)), the live chart in Live. Nothing in this
 stylesheet styles a chart, and nothing should: a KPI that reads as a big number with a delta and a sparkline
 reads that way because Superset's `big_number_total` draws it that way.
 
-`studio/web/preview.py` draws stand-ins, in SVG, so the workspace can be looked at without a Superset — a line
-with its area, a histogram, a ranking with its values, a KPI with its delta. They are **invented numbers**,
-and they are drawn to look like what Superset draws for the same slot, because a canvas full of flat
-rectangles says nothing about whether the workspace around it reads well.
+The stand-in preview that drew **invented numbers** in SVG, so the workspace could be looked at without a
+Superset (`studio/web/preview.py`), was removed in wave 1 of [ADR 0027](adr/0027-copilot-first-v1.md): the
+workspace is judged on the running kit, against what Superset really draws.
 
 ## 4 · The layout
 
@@ -137,10 +136,10 @@ keystroke away in the palette (⌘K), which the builder's `⋯` opens.
 
 - `studio/web/studio.css` — the tokens and every class above, 540 lines, one file on purpose.
 - `studio/web/ui.js` — the primitives. If a pane needs something new, it goes here, not into the pane.
-- `studio/web/preview.py --check` — the workspace driven in a browser against a stand-in engine. A new component
-  with a behaviour gets a promise there; it is under a minute for eighty-two promises, and it is what caught
-  a rule for text fields stretching radio buttons, a focus handler cancelling its own click, and a check list
-  capped at 280px hiding the last three steps of a deployment.
+- The browser check against a stand-in engine (`studio/web/preview.py --check`) was removed with the preview
+  in wave 1. It had caught a rule for text fields stretching radio buttons, a focus handler cancelling its own
+  click, and a check list capped at 280px; a new component with a behaviour is now checked on the running kit
+  and by the engine's tests (`engine/tests/test_studio_surface.py`).
 
 ## 6 · Where this departs from the references
 
@@ -148,12 +147,12 @@ keystroke away in the palette (⌘K), which the builder's `⋯` opens.
 |---|---|
 | **The canvas is not Figma's** | it edits a specification, not pixels, and it supports what Superset's own dashboard model can store — rows and twelfths, not free coordinates ([ADR 0007](adr/0007-the-layout-belongs-to-the-specification.md)). There are no alignment guides because there is nothing to align: a twelfth is a twelfth, and every drop snaps by construction. Zoom and the template's own viewport widths are there, because *how wide it will be read* is a real question |
 | **The library is not a component palette** | it offers the **kinds of chart the registry approves**, each saying which of this template's slots accept it and whether it is installed in this BI engine — not buttons, inputs and containers. Dragging one onto a row does not place a component: it opens the gallery on the free slot of that row's section, because a chart without a governed metric is not a chart |
-| **The pipeline is a picture, not a wizard** | DEV → UAT → PROD on the release screen says where each version stands; it has no button, because promoting needs a second person on the command line ([ADR 0010](adr/0010-a-commit-goes-through-the-pipeline.md)). For the same reason a model's page has « Open dbt docs » where a modelling tool would have Run / Test / Build, and a table of **columns** where it would have a preview of rows ([ADR 0013](adr/0013-no-data-preview-in-the-studio.md)) |
+| **The pipeline is a picture, not a wizard** | DEV → UAT → PROD on the release screen says where each version stands; it has no button, because promoting needs a second person on the command line ([ADR 0010](adr/0010-a-commit-goes-through-the-pipeline.md)). For the same reason a model's page has a table of **columns** where it would have a preview of rows ([ADR 0013](adr/0013-no-data-preview-in-the-studio.md)); its link in place of Run / Test / Build was removed with dbt on 2026-10-24, because dbt transformed only demo rows ([ADR 0027](adr/0027-copilot-first-v1.md)) |
 | **The rail is a short cut, not a router** | the owner chose to have one ([ADR 0023](adr/0023-a-rail-of-short-cuts-inside-the-studio.md)); its SharpSight half is built server-side from the same rule the menu obeys, and nothing in it is a page only the rail can reach |
 | **The inspector's controls propose** | dataset, kind, metric and dimension are dropdowns, as the reference has them — and changing one asks for a proposal with its validation rather than editing the draft, because those four are the registry's to allow ([ADR 0012](adr/0012-the-copilot-is-deterministic-and-proposes.md)) |
 | **The inspector has little style** | a colour, a legend, an axis has no place in a specification, so the Style tab a design tool would have is a sentence explaining that Explore owns them and a commit sets them back |
 | **The drawer shows no data** | the brief asks for a permission-checked sample; a developer's Superset account is given no database in SQL Lab, and this page is not a way round that decision ([ADR 0013](adr/0013-no-data-preview-in-the-studio.md)) — **the owner can overrule this in one tab and one route** |
 | **The AI proposes, never applies** | Retool and Figma edit live; here every AI change is a proposal with a diff and an explicit Apply ([ADR 0012](adr/0012-the-copilot-is-deterministic-and-proposes.md)) |
-| **Live charts come from Superset, not from us** | the canvas has two modes ([ADR 0022](adr/0022-two-canvases-compose-and-live.md)): *Compose* edits the draft as tiles that can be moved — each a photograph, because the draft is not in Superset yet — and *Live* frames Superset's own standalone dashboard with the Studio's chrome drawn over it, a box per chart read from that page's own DOM. Real charts, real data, no second renderer |
+| **Live charts come from Superset, not from us** | the canvas has two modes ([ADR 0022](adr/0022-two-canvases-compose-and-live.md)): *Compose* edits the draft as tiles that can be moved — each a photograph, because the draft is not in Superset yet — and *Live* frames Superset's own standalone dashboard with the Studio's chrome drawn over it, a box per chart read from that page's own DOM. Real charts, real data, no second renderer. Since [ADR 0027](adr/0027-copilot-first-v1.md), *Compose* is parked behind a flag and *Live* is the v1 workspace: a photograph took 22 to 74 s, so the tiles were never what Superset was showing |
 | **No document tabs** | the reference opens several things at once; a Studio page is one project's dashboard, reached from the projects page, and the browser's own tabs do the rest |
 | **No component library is published** | these classes serve one workspace. If a second SharpSight surface needs them, that is when they become a package — not before |

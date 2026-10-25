@@ -18,6 +18,9 @@ export function draw(el, client, commands) {
   const had = document.activeElement;
   const hadId = had && had.id && el.contains(had) ? had.id : null;
   const caret = hadId && typeof had.selectionStart === 'number' ? had.selectionStart : null;
+  // a project the engine refused has no payload: the refusal start() wrote stays on the page, and a
+  // shortcut pressed afterwards has nothing to draw
+  if (!state.loading && !state.payload) return;
   el.textContent = '';
   if (state.loading) {
     el.appendChild(skeleton());
@@ -47,7 +50,7 @@ export function draw(el, client, commands) {
 /* ── the four screens ─────────────────────────────────────────────────────────────────────────────────────
  * One page, four screens, switched from the rail: the BUILDER (a dashboard being composed), the ASSISTANT
  * (the same proposal, with room to read it beside what it would make), the GOVERNED DATA (datasets, metrics,
- * the dbt behind them) and the RELEASES (versions, validation, environments, what was deployed where).
+ * their columns) and the RELEASES (versions, validation, and where a version went when deployment is on).
  *
  * They are screens and not pages because they are one project: the draft being edited, the proposal just
  * made and the version about to be released are the same thing seen from four sides, and a page load
@@ -73,8 +76,7 @@ const SUPERSET_PAGES = [
   ['dashboards', 'Dashboards', '/dashboard/list/'],
   ['sql', 'SQL Lab', '/sqllab/'],
 ];
-const SHARPSIGHT_ICONS = { Projects: 'projects', 'BI Factory': 'ai', 'Data Quality': 'quality',
-  'Impact Analysis': 'impact', Releases: 'releases', 'Audit trail': 'audit', 'Data models (dbt)': 'dbt' };
+const SHARPSIGHT_ICONS = { Projects: 'projects', 'Audit trail': 'audit' };
 
 // what the rail holds, in the owner's own order. `screen` is a screen of this page; `page` is one of
 // Superset's; `link` is a SharpSight page, shown only if this person was given it.
@@ -88,7 +90,10 @@ const RAIL = [
   ['sql', 'SQL Lab', { page: '/sqllab/' }],
   ['modeling', 'Data Modeling', { screen: 'model' }],
   ['ai', 'AI Assistant', { screen: 'ai' }],
-  ['deployments', 'Deployments', { screen: 'release' }],
+  // the versions, their validation and their approval: reached from here whether deployment is on or not
+  ['releases', 'Releases', { screen: 'release' }],
+  // deployment to other Supersets is parked in v1 (ADR 0027): its entry is shown only when the engine says so
+  ['deployments', 'Deployments', { screen: 'release', tab: 'environments', deploy: true }],
   ['settings', 'Settings', { settings: true }],
 ];
 
@@ -104,8 +109,10 @@ function rail(commands) {
     'aria-current': current ? 'page' : false, title: label },
   icon(kind, { class: 'ss-rail-icon' }), node('span', { class: 'ss-rail-label', text: label }));
   // « Metrics » and « Data Modeling » are the same screen on two tabs, so only one of them is where you are
+  // and « Releases » and « Deployments » are the release screen, the second on its Environments tab
   const at = where => state.screen === where.screen
-    && (where.tab ? state.modelTab === where.tab : !(where.screen === 'model' && state.modelTab === 'metrics'));
+    && (where.screen === 'release' ? (state.releaseTab === 'environments') === (where.tab === 'environments')
+      : where.tab ? state.modelTab === where.tab : !(where.screen === 'model' && state.modelTab === 'metrics'));
   const go = (kind, label, where) => node('button', { class: 'ss-rail-link', type: 'button',
     'aria-current': at(where) ? 'page' : false, title: label,
     on: { click: () => commands.screen(where.screen, where.tab) } },
@@ -113,6 +120,7 @@ function rail(commands) {
 
   const main = node('div', { class: 'ss-rail-group' });
   RAIL.forEach(([kind, label, what]) => {
+    if (what.deploy && !act.deployEnabled()) return;
     if (what.screen) main.appendChild(go(kind, label, what));
     else if (what.page) main.appendChild(link(kind, label, what.page, false));
     else if (what.settings) {
@@ -124,7 +132,7 @@ function rail(commands) {
       if (found) main.appendChild(link(kind, label, found.href, here.startsWith(found.href)));
     }
   });
-  // everything else this person may open in SharpSight: the record dashboards, dbt's documentation
+  // everything else this person may open in SharpSight: the dashboards over the engine's own records
   const rest = links.filter(one => one.name !== 'Projects');
   return node('nav', { class: 'ss-rail', 'aria-label': 'SharpSight' },
     node('div', { class: 'ss-logo' }, icon('studio', { class: 'ss-logo-mark' }),
@@ -144,16 +152,17 @@ function rail(commands) {
  * the builder's tabs are areas of a dashboard, the releases' are stages of a release. */
 const AREAS = [['design', 'Design'], ['data', 'Data'], ['filters', 'Filters'],
   ['interactions', 'Interactions'], ['parameters', 'Parameters']];
-const MODEL_TABS = [['overview', 'Overview'], ['datasets', 'Datasets'], ['metrics', 'Metrics'],
-  ['models', 'dbt Models'], ['lineage', 'Lineage'], ['tests', 'Tests']];
-const RELEASE_TABS = [['versions', 'Version History'], ['validation', 'Validation'],
-  ['environments', 'Environments'], ['releases', 'Releases']];
+const MODEL_TABS = [['overview', 'Overview'], ['datasets', 'Datasets'], ['metrics', 'Metrics']];
+// « Environments » is where a version is deployed to another Superset: parked in v1 (ADR 0027), so the tab
+// is there only when the engine's payload says deployment is on
+const RELEASE_TABS = () => [['versions', 'Version History'], ['validation', 'Validation'],
+  ...(act.deployEnabled() ? [['environments', 'Environments']] : []), ['releases', 'Releases']];
 
 function tabRow(commands) {
   const of = {
     design: [AREAS, state.area || 'design', key => { state.area = key; }],
     model: [MODEL_TABS, state.modelTab, key => { state.modelTab = key; }],
-    release: [RELEASE_TABS, state.releaseTab, key => { state.releaseTab = key; }],
+    release: [RELEASE_TABS(), state.releaseTab, key => { state.releaseTab = key; }],
     ai: [[], null, () => {}],
   }[state.screen] || [AREAS, state.area || 'design', key => { state.area = key; }];
   const [tabs, now, pick] = of;
@@ -185,7 +194,7 @@ function actions(commands) {
       button('Export (.ssbi)', commands.export_, {
         disabled: !(state.payload.versions || []).some(version => version.package),
         title: (state.payload.versions || []).some(version => version.package)
-          ? 'The immutable package of the latest version — what a deployment carries'
+          ? 'The immutable package of the latest version — what was validated, as one file'
           : 'No version of this project has a package yet' }),
       button('+ New Release', commands.commit, { 'data-weight': 'primary',
         disabled: !act.editable() || !state.savedAt || state.dirty,
@@ -193,20 +202,15 @@ function actions(commands) {
           : state.dirty ? 'Save the draft first' : !state.savedAt ? 'There is no draft to release'
             : 'Make this draft a version, through the engine’s ten gates' }));
   }
-  if (state.screen === 'model') {
-    const docs = (railLinks().find(one => one.name === 'Data models (dbt)') || {}).href;
-    return node('div', { class: 'ss-group' },
-      button('Open dbt docs', () => window.open(docs, '_blank', 'noopener'),
-        { disabled: !docs, title: docs ? 'dbt’s own documentation and lineage, as it was built'
-          : 'dbt’s documentation is not one of the pages you were given' }));
-  }
+  // the governed data is read-only here: it has nothing to act on
+  if (state.screen === 'model') return node('div', { class: 'ss-group' });
   return node('div', {}, node('div', { class: 'ss-group' },
     button('↶', () => act.undo('undo'), { 'data-weight': 'quiet', title: 'Undo (⌘Z)',
       'aria-label': 'Undo', disabled: !state.past.length }),
     button('↷', () => act.undo('redo'), { 'data-weight': 'quiet', title: 'Redo (⇧⌘Z)',
       'aria-label': 'Redo', disabled: !state.future.length }),
     button('⋯', commands.palette, { 'data-weight': 'quiet', 'aria-label': 'Everything else',
-      title: 'Validate, add a chart, photograph the tiles, deploy… — every command, by name (⌘K)' })),
+      title: 'Validate, add a chart, save, export… — every command, by name (⌘K)' })),
   node('div', { class: 'ss-group' },
     button('Preview', () => window.open(project.dashboard, '_blank', 'noopener'),
       { disabled: !project.dashboard,
@@ -229,7 +233,7 @@ function dataArea(commands) {
   const body = node('div', { class: 'ss-body' });
   body.appendChild(node('p', { class: 'ss-note', text:
     'What this dashboard reads, and where it comes from. A dataset is governed: it has an owner, a grain and '
-    + 'a dbt model behind it, and who may read it decides who may open the dashboard.' }));
+    + 'a definition in the registry, and who may read it decides who may open the dashboard.' }));
   used.forEach(id => {
     const dataset = (state.datasets || []).find(one => one.id === id) || { id };
     const lineage = state.lineage[id];
@@ -241,8 +245,9 @@ function dataArea(commands) {
         pair('Grain', (dataset.grain || []).join(', ')),
         pair('Used by', (state.spec.components || []).filter(c => c.dataset === id).length + ' charts')),
       lineage === undefined
-        ? button('Read its lineage', () => commands.lineage(id), { style: 'margin-top: 8px' })
-        : node('div', { class: 'ss-code', text: JSON.stringify(lineage, null, 2).slice(0, 1200) })));
+        ? button('Which metrics are valid on it', () => commands.lineage(id), { style: 'margin-top: 8px' })
+        : node('p', { class: 'ss-note', style: 'margin-top: 8px', text: lineage && (lineage.metrics || []).length
+          ? `Valid on it: ${lineage.metrics.join(', ')}` : 'the engine named no metric valid on it' })));
   });
   body.appendChild(node('h4', { style: 'margin-top: 14px', text: 'Metrics' }));
   metrics.forEach(id => {
@@ -344,7 +349,7 @@ function parametersArea() {
           pair('Owner', header.owner),
           pair('Refresh', 'a tag on the dashboard in Superset (refresh:06:30, refresh:30m, refresh:off)'))),
       node('div', { class: 'ss-callout', 'data-kind': 'info', text:
-        'There are no Jinja parameters here. A governed query is a dbt model and a registered metric, built '
+        'There are no Jinja parameters here. A governed query is a governed dataset and a registered metric, built '
         + 'before a dashboard asks for it — nothing on this page templates SQL, which is why nothing on this '
         + 'page can be made to read what you are not cleared for.' })));
 }
@@ -1012,12 +1017,12 @@ function inspector(client, commands) {
     own.description || '')));
     // the kinds this slot accepts, as a row: switching is one click, and it is a proposal like any other
     body.appendChild(node('div', { class: 'ss-kindrow', role: 'group', 'aria-label': 'How it is drawn' },
-      (said.accepts || []).map(kind => node('button', { class: 'ss-kindbtn', type: 'button',
+      (said.accepts || []).map(kind => node('button', { class: 'ss-kind-button', type: 'button',
         'data-kind': kind, 'aria-pressed': own.type === kind, title: own.type === kind
           ? `${kind} — how it is drawn now` : `Propose drawing it as a ${kind}`,
         disabled: !act.editable() || own.type === kind,
         on: { click: () => commands.alter({ slot, type: kind }) } },
-      icon(kind, { class: 'ss-kindbtn-icon' }), node('span', { text: kind })))));
+      icon(kind, { class: 'ss-kind-button-icon' }), node('span', { text: kind })))));
     body.appendChild(node('div', { class: 'ss-two' },
       field('Top N', node('input', { type: 'number', min: 1, max: 1000, value: (own.options || {}).row_limit || '',
         disabled: !act.editable() || !['bar', 'table', 'pie'].includes(own.type),
@@ -1079,7 +1084,7 @@ function inspector(client, commands) {
       pair('Section', said.section)));
     body.appendChild(node('div', { style: 'margin-top: 10px' },
       button('Where it comes from', () => commands.openAsset(own.dataset), { disabled: !own.dataset,
-        title: 'The dbt model behind this dataset, its columns and its tests — on the Data Modeling screen' })));
+        title: 'This dataset’s columns and documentation — on the Data Modeling screen' })));
     body.appendChild(node('p', { class: 'ss-note', style: 'margin-top: 10px', text:
       'Who may open the dashboard this becomes is decided from these: the roles granted every dataset it '
       + 'uses, and the row-level rules that follow them. No sample of the data is shown anywhere in this '
@@ -1338,7 +1343,7 @@ function proposed(client, commands) {
 }
 
 /* ── the governed data (the owner's layout 3) ─────────────────────────────────────────────────────────────
- * Datasets, metrics and the dbt behind them — read-only, because every one of them is the registry's. What
+ * Datasets, metrics and their columns — read-only, because every one of them is the registry's. What
  * is NOT here is a row of data: the engine can sample a dataset for a tool call, and this page is given no
  * way to ask (ADR 0013). What a column IS — its name, type, role, classification — is metadata, and is here.
  */
@@ -1385,8 +1390,6 @@ function modelTree(chosen, commands) {
 function modelMiddle(chosen, commands) {
   const dataset = (state.datasets || []).find(one => one.id === chosen) || { id: chosen };
   const schema = state.schema[chosen];
-  const lineage = state.lineage[chosen];
-  const model = lineage && (lineage.nodes || []).find(one => one.name === lineage.model);
   const tab = state.modelTab;
   const body = node('div', { class: 'ss-body' });
 
@@ -1421,10 +1424,8 @@ function modelMiddle(chosen, commands) {
         node('span', { class: 'ss-faint', text: `${state.datasets.length} you may read` })), body);
   }
 
-  const tabs = [['columns', 'Columns'], ['lineage', 'Lineage'], ['tests', 'Tests'],
-    ['documentation', 'Documentation']];
-  const inner = tab === 'lineage' ? 'lineage' : tab === 'tests' ? 'tests'
-    : state.modelInner || 'columns';
+  const tabs = [['columns', 'Columns'], ['documentation', 'Documentation']];
+  const inner = tabs.some(([key]) => key === state.modelInner) ? state.modelInner : 'columns';
   if (inner === 'columns') {
     if (!schema) {
       body.appendChild(node('p', { class: 'ss-note', text: 'reading its columns…' }));
@@ -1446,53 +1447,19 @@ function modelMiddle(chosen, commands) {
           + 'that. A column you may not read is marked, and a chart that asked for it would be refused.' }));
     }
   }
-  if (inner === 'lineage') {
-    if (lineage === undefined) {
-      body.appendChild(node('p', { class: 'ss-note', text: 'reading its lineage…' }));
-    } else if (!lineage) {
-      body.appendChild(node('p', { class: 'ss-note', text: 'the engine has no lineage for this dataset' }));
-    } else {
-      body.appendChild(node('p', { class: 'ss-note', text:
-        `${dataset.id} is built by the dbt model ${lineage.model}, which is built from what is under it. `
-        + 'This is dbt’s own graph, as it was built — not a guess from the SQL.' }));
-      body.appendChild(node('ul', { class: 'ss-lineage' }, (lineage.nodes || []).map(one =>
-        node('li', { 'data-kind': one.resource_type },
-          node('span', { class: 'ss-name', text: one.name }),
-          node('span', { class: 'ss-faint',
-            text: `${one.resource_type} · ${one.materialized || '—'} · ${one.relation || ''}` }),
-          (one.depends_on || []).length
-            ? node('div', { class: 'ss-faint', text: `from ${(one.depends_on || [])
-              .map(parent => parent.name).join(', ')}` }) : null))));
-    }
-  }
-  if (inner === 'tests') {
-    const tests = lineage ? (lineage.nodes || []).flatMap(one =>
-      (one.tests || []).map(test => ({ model: one.name, test }))) : [];
-    body.appendChild(node('p', { class: 'ss-note', text:
-      'The tests dbt runs on these models when the governed project is built. A model whose tests do not '
-      + 'pass does not become a governed dataset.' }));
-    body.appendChild(tests.length
-      ? node('ul', { class: 'ss-checks' }, tests.map(({ model: on, test }) =>
-        node('li', { 'data-status': 'pass' }, node('b', { text: 'test' }),
-          node('span', {}, node('span', { text: typeof test === 'string' ? test : (test.name || '') }),
-            node('div', { class: 'ss-faint', text: on })))))
-      : node('p', { class: 'ss-note', text: lineage ? 'this model declares no test' : 'reading…' }));
-  }
   if (inner === 'documentation') {
     body.appendChild(node('ul', { class: 'ss-gov' },
       pair('What it is', dataset.description), pair('Owner', dataset.owner),
       pair('Domain', dataset.domain), pair('Grain', (dataset.grain || []).join(', ')),
-      pair('Kind', dataset.kind), pair('dbt model', lineage ? lineage.model : '—'),
-      pair('Where its source is', model ? model.path : '—')));
+      pair('Kind', dataset.kind)));
     body.appendChild(node('div', { class: 'ss-callout', 'data-kind': 'info', text:
-      'The model’s SQL is in the governed dbt project (governance/dbt/), not here: it is read-only to this workspace '
-      + 'and to the engine’s own account, and it is built before any dashboard asks for it. « Open dbt docs »'
-      + ' above opens dbt’s own documentation, with the compiled SQL and the graph.' }));
+      'The dataset is defined in the governed registry (governance/registry/), not here: it is read-only to '
+      + 'this workspace and to the engine’s own account, and it is built before any dashboard asks for it.' }));
   }
 
   return node('section', { class: 'ss-card' },
     node('header', {}, node('span', { text: dataset.id }),
-      node('span', { class: 'ss-tag', text: lineage ? lineage.model : 'dataset' }),
+      node('span', { class: 'ss-tag', text: 'dataset' }),
       node('span', { class: 'ss-spacer' }),
       node('span', { class: 'ss-cert', 'data-certified': Boolean(dataset.certified),
         text: dataset.certified ? '✓ certified' : '○ not certified' })),
@@ -1501,8 +1468,6 @@ function modelMiddle(chosen, commands) {
         'aria-selected': inner === key,
         on: { click: () => {
           state.modelInner = key;
-          if (key === 'lineage' || key === 'tests') state.modelTab = key;
-          else if (state.modelTab === 'lineage' || state.modelTab === 'tests') state.modelTab = 'overview';
           commands.openAsset(chosen);
         } } })))),
     body);
@@ -1511,15 +1476,12 @@ function modelMiddle(chosen, commands) {
 function modelDetails(chosen, commands) {
   const dataset = (state.datasets || []).find(one => one.id === chosen) || { id: chosen };
   const lineage = state.lineage[chosen];
-  const model = lineage && (lineage.nodes || []).find(one => one.name === lineage.model);
   const used = (state.spec.components || []).filter(one => one.dataset === chosen);
   return node('div', { class: 'ss-pane ss-stack' },
     node('section', { class: 'ss-card' }, node('header', {}, 'Model Details'),
       node('div', { class: 'ss-body' },
         node('ul', { class: 'ss-gov' },
-          pair('Type', model ? model.resource_type : dataset.kind),
-          pair('Materialization', model ? model.materialized : '—'),
-          pair('Relation', model ? model.relation : '—'),
+          pair('Type', dataset.kind),
           pair('Owner', dataset.owner),
           pair('Domain', dataset.domain),
           pair('Grain', (dataset.grain || []).join(', '))),
@@ -1538,7 +1500,8 @@ function modelDetails(chosen, commands) {
         (lineage && (lineage.metrics || []).length)
           ? node('ul', { class: 'ss-gov' }, lineage.metrics.map(id => pair(id,
             ((state.metrics || []).find(one => one.id === id) || {}).certified ? 'certified' : '')))
-          : node('p', { class: 'ss-note', text: 'read its lineage to see which metrics are valid on it' }))));
+          : node('p', { class: 'ss-note', text: lineage === undefined ? 'reading which metrics are valid on it…'
+            : 'the engine named no metric valid on it' }))));
 }
 
 /* ── the releases (the owner's layout 4) ───────────────────────────────────────────────────────────────────
@@ -1548,13 +1511,14 @@ function modelDetails(chosen, commands) {
  */
 function releaseScreen(client, commands) {
   const body = node('div', { class: 'ss-body' });
+  const tab = state.releaseTab === 'environments' && !act.deployEnabled() ? 'versions' : state.releaseTab;
   ({ versions: versionsPanel, validation: validationPanel, environments: deploymentsTab,
-    releases: releasesPanel }[state.releaseTab] || versionsPanel)(body, commands);
+    releases: releasesPanel }[tab] || versionsPanel)(body, commands);
   const titles = { versions: 'Versions', validation: 'Validation', environments: 'Environments',
     releases: 'Releases' };
   return node('div', { class: 'ss-panes', 'data-explorer': 'closed', 'data-copilot': 'open' },
     node('section', { class: 'ss-card' },
-      node('header', {}, node('span', { text: titles[state.releaseTab] || 'Versions' })), body),
+      node('header', {}, node('span', { text: titles[tab] || 'Versions' })), body),
     node('div', { class: 'ss-pane ss-stack' }, pipeline(commands), validationResults(commands)));
 }
 
@@ -1613,14 +1577,13 @@ function pipeline(commands) {
         stage('UAT', uat, uat ? 'Approved' : 'Pending', uat ? 'done' : 'waiting'),
         node('span', { class: 'ss-arrow', text: '→' }),
         stage('PROD', prod, prod ? 'Approved' : 'Not deployed', prod ? 'done' : 'none')),
-      deployed.length
+      !act.deployEnabled() ? null : deployed.length
         ? node('ul', { class: 'ss-gov', style: 'margin-top: 10px' }, deployed.slice(-3).map(one =>
           pair(one.target, `v${one.version} — ${new Date(one.started_at).toLocaleDateString()}`)))
         : node('p', { class: 'ss-note', style: 'margin-top: 10px', text:
           'Nothing has been deployed anywhere else yet. Environments says where it may go.' }),
       node('p', { class: 'ss-note', text:
-        'A gate is a decision about a version, not a place: this kit has one BI engine. A deployment '
-        + 'CARRIES a decision somebody else made — it never makes one.' })));
+        'A gate is a decision about a version, not a place: this kit has one BI engine and one Superset.' })));
 }
 
 function validationResults(commands) {

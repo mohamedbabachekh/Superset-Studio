@@ -58,6 +58,9 @@ export const component = slot => (state.spec.components || []).find(c => c.slot 
 export const described = slot => (state.payload.components || []).find(c => c.slot === slot) || {};
 export const slotOf = slot => (state.payload.template.slots || {})[slot] || {};
 export const editable = () => Boolean(state.payload.project.may_edit && !state.payload.project.held);
+// Deployment to other Supersets is parked in v1 (ADR 0027). The Studio shows its tab and its button only
+// when the engine's payload says it is on — `deploy_enabled: true` — and the payload does not say so yet.
+export const deployEnabled = () => Boolean(state.payload && state.payload.deploy_enabled === true);
 export const title = slot => (component(slot) || {}).title || described(slot).title || slot;
 
 export function minWidth(slot) {

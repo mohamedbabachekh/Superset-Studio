@@ -30,6 +30,13 @@ same machine: its own compose project, its own network, its own image name.
 Volumes: `devkit-db` (everything you keep), `devkit-home` (Superset's home), `devkit-cem` (the CEM's settings).
 `install.sh --erase` deletes only these three.
 
+**The AI BI engine is an overlay** (`docker-compose.ai-bi.yaml`, [docs/ai-bi.md](ai-bi.md)), started with
+`bash ai-bi.sh start` — `bash ai-bi.sh` alone prints its commands and starts nothing. It adds two one-shots,
+`aibi-db-init` (the warehouse roles and schemas, and the governed QoE mart built once in SQL) and
+`aibi-superset-init`, the service `sharpsight-ai-bi`, and its state volume `aibi-state`. Since wave 1 of
+[ADR 0027](adr/0027-copilot-first-v1.md) it has no transformation container and no volume of artifacts beside
+that one; the engine is a pilot on the synthetic CEM rows its bootstrap generates.
+
 ## What happens on a start
 
 1. `devkit-db` comes up; on its very first start `kit/initdb/10-devmart.sql` creates the `superset` database and

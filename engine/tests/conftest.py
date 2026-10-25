@@ -1,4 +1,4 @@
-"""These tests need no database, no dbt and no BI engine: they hold the engine's RULES to account — what it
+"""These tests need no database and no BI engine: they hold the engine's RULES to account — what it
 understands, what it refuses, what it derives. The end-to-end run is `bash ai-bi.sh demo`, against the real things.
 """
 from __future__ import annotations
@@ -10,8 +10,7 @@ from pathlib import Path
 import pytest
 
 from aibi.dashboard_agent import DashboardAgent
-from aibi.dbt_agent import DbtAgent
-from aibi.models import JoinPlan, ModelPlan
+from aibi.models import DatasetDef
 from aibi.planner import DeterministicParser
 from aibi.policy_engine import PolicyEngine
 from aibi.registry import Registry
@@ -67,18 +66,16 @@ def requirement(registry: Registry):
     return DeterministicParser(registry).parse(DEMO)
 
 
-@pytest.fixture()
-def geo_plan() -> ModelPlan:
-    return ModelPlan(
-        name="aigen_cem_qoe__qoe_daily_region_iso", dataset_id="cem.cem_qoe__qoe_daily_region_iso",
-        description="CEM QoE Daily with region_iso", base_dataset="cem.qoe_daily", base_model="mart_cem_qoe_daily",
-        columns=["date", "region", "rat", "qoe_score", "active_users", "degraded_users", "loaded_at"],
-        joins=[JoinPlan(dataset="cem.region", model="dim_region", on=["region"], add_columns=["region_iso"])],
-        grain=["date", "region", "rat"], reason="no dataset the metric is valid on has a column with the role geo_region")
+DERIVED = "cem.qoe_daily_derived"
 
 
 @pytest.fixture()
-def with_generated(registry: Registry, geo_plan: ModelPlan) -> Registry:
-    """The registry as it stands after the engine built and registered the geographic model."""
-    registry.register_generated(DbtAgent(registry).dataset_for(geo_plan, "cem-qoe", "bi_dev"))
+def with_derived(registry: Registry) -> Registry:
+    """The registry with one dataset DERIVED from the QoE mart at its grain, as a dataset built over the mart
+    would be declared: what holds for the mart (its metrics, its row-level policy) must follow it there."""
+    mart = registry.dataset("cem.qoe_daily")
+    derived = mart.model_copy(update={"id": DERIVED, "name": "CEM QoE Daily, derived", "certified": False,
+                                      "source_model": "qoe_daily_derived", "derived_from": [mart.id],
+                                      "tags": []})
+    registry.datasets[derived.id] = DatasetDef(**derived.model_dump())
     return registry

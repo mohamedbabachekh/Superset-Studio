@@ -55,7 +55,6 @@ const PATHS = {
   releases: 'M4 6h16v4H4zM4 14h16v4H4zM8 8h.01M8 16h.01',
   impact: 'M6 6h4v4H6zM14 14h4v4h-4zM10 8h4a2 2 0 012 2v4',
   audit: 'M6 3h9l4 4v14H6zM15 3v4h4M9 12h6M9 16h6',
-  dbt: 'M12 3a9 9 0 019 9 9 9 0 01-9 9 9 9 0 01-9-9 9 9 0 019-9zM12 8v8M8 12h8',
   studio: 'M4 5h16v11H4zM9 20h6M12 16v4M7 8h4M7 11h7',
   desktop: 'M3 5h18v11H3zM8 20h8M12 16v4',
   tablet: 'M6 3h12v18H6zM11 18h2',

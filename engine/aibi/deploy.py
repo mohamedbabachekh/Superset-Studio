@@ -1,7 +1,10 @@
 """Taking a version to another Superset — the « run » environment — and proving it arrived.
 
+PARKED in v1 (ADR 0027): there is one Superset, so the routes that reach this answer 404 unless
+AIBI_DEPLOY_ENABLED is on (main.py). The code and its tests are kept for the day there is a second one.
+
 A `.ssbi` package already carries everything this needs: the specification, the governed datasets and
-metrics it refers to, the dbt it was built with, the validation that passed, and — the part that matters
+metrics it refers to, the validation that passed, and — the part that matters
 here — `superset/dashboard_export.zip`, Superset's OWN export of the dashboard, its charts, its datasets and
 its connection, taken at the moment the version was committed (lifecycle.store_version).
 

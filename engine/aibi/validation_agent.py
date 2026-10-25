@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
+from . import data_checks
 from .data_gateway import QueryLog, QueryResult
 from .models import DashboardSpec, DatasetDef, MetricDef, TemplateDef, ValidationReport
 from .policy_engine import Identity, PolicyEngine
@@ -138,6 +139,11 @@ class ValidationAgent:
                     ok, why = not bad, (f"{len(bad)} of {len(series)} {breakdown} values out of range" if bad
                                         else f"{why}; valid on each of {len(series)} {breakdown} values")
                 report.add("data", "metric validity", "pass" if ok else "fail", f"{metric.id} on {ds}", why)
+
+        # The governed layer's own data checks, under the names its tests have always had: for the datasets
+        # the dashboard reads and every relation they are built from.
+        report.extend(data_checks.run_checks(run_sql, data_checks.relations_from(self.registry),
+                                             [d.id for d in datasets], readable))
         return report
 
     # ── SQL ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -177,16 +183,21 @@ class ValidationAgent:
     def dependencies(self, spec: DashboardSpec, engine_datasets: dict[str, dict[str, Any]],
                      found: dict[str, Any]) -> ValidationReport:
         """Dependencies exist: each component, followed down — its chart on the dashboard, the chart's dataset
-        in the BI engine on the read-only connection, the dbt model behind the dataset — and each filter's
-        target. `found` is what the BI engine was asked: the charts on the dashboard, the project's charts
-        by slot, the connection's name, the filters as configured."""
+        in the BI engine on the read-only connection, the governed relation behind it — and each filter's
+        target. The BI dataset must read exactly the relation the registry names, in a governed schema: a
+        copy elsewhere draws a dashboard that looks right and goes stale without a word (chart 906 read a
+        20-day-old draft table on a published dashboard, 2026-10-24). `found` is what the BI engine was asked:
+        the charts on the dashboard, the project's charts by slot, the connection's name, the filters as
+        configured."""
         report = ValidationReport()
+        governed = set(self.registry.policies.get("sql", {}).get("allowed_schemas", ["bi"]))
         on_dashboard = set(found["on_dashboard"])
         for component in spec.components:
             chart = found["charts"].get(component.slot) or {}
             dataset = self.registry.dataset(component.dataset)
             engine = engine_datasets.get(dataset.id) or {}
-            model = self.store.lineage_for(dataset.source_model)
+            relation = dataset.relation
+            reads = ".".join(p for p in (engine.get("schema"), engine.get("table_name")) if p) if engine else ""
             visualization = self.registry.visualizations.get(component.type)
             missing = []
             if chart.get("id") is None:
@@ -197,15 +208,18 @@ class ValidationAgent:
                 missing.append(f"dataset {dataset.id} is not in the BI engine")
             elif (engine.get("database") or {}).get("database_name") != found["connection"]:
                 missing.append(f"dataset {dataset.id} is not on « {found['connection']} »")
-            if model is None:
-                missing.append(f"dbt model {dataset.source_model} is not one SharpSight knows")
+            elif reads and reads != relation:
+                missing.append(f"dataset {dataset.id} reads {reads}, not the governed {relation}")
+            if relation.split(".")[0] not in governed:
+                missing.append(f"dataset {dataset.id} is {relation}, outside the governed schema "
+                               f"({', '.join(sorted(governed))})")
             if visualization is None or visualization.status != "available":
                 missing.append(f"the {component.type} visualization is not installed")
             report.add("bi", "dependencies exist", "fail" if missing else "pass",
                        f"{component.slot} ({component.type})",
                        "; ".join(missing) or
                        f"chart {chart['id']} → BI dataset {engine['id']} on « {found['connection']} » → "
-                       f"dbt model {dataset.source_model} ({model['relation']})", slot=component.slot)
+                       f"governed relation {relation}", slot=component.slot)
         ours = {c["id"] for c in found["charts"].values() if c.get("id") is not None}
         strangers = sorted(on_dashboard - ours)
         report.add("bi", "dependencies exist", "fail" if strangers else "pass", "the dashboard",

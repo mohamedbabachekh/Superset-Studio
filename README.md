@@ -11,7 +11,7 @@
 > | [docs/connecting-sharpsight.md](docs/connecting-sharpsight.md) | the Roaming Hub and Bassin de vie, the CEM, what must match |
 > | [docs/cem.md](docs/cem.md) | the cluster: the five settings, the two routes, what each refusal means |
 > | [docs/building-a-bundle.md](docs/building-a-bundle.md) | building, verifying and shipping a deployable bundle |
-> | [docs/ai-bi.md](docs/ai-bi.md) | the AI BI engine on top of the kit (optional): a request becomes a governed, validated, versioned dashboard |
+> | [docs/ai-bi.md](docs/ai-bi.md) | the AI BI engine on top of the kit (optional): a request becomes a governed, validated, versioned dashboard — a pilot on demo data, started with `bash ai-bi.sh start` ([ADR 0027](docs/adr/0027-copilot-first-v1.md)) |
 > | [docs/lessons.md](docs/lessons.md) | every trap this kit has already paid for, with how it was measured |
 > | [CHANGELOG.md](CHANGELOG.md) | what each bundle changed |
 
@@ -403,14 +403,14 @@ is baked into the image or the bundle.
 ## 7 · Files
 
 The checkout is grouped by role: the root holds what a person runs; `kit/` is Superset itself (its modules and templates, the proxy, the database's first script, the driver and Kerberos folders); `tools/` the scripts that ship and prove it; `docs/` the documentation and the brand.
-The engine's overlay adds three more, and none of them travels in a bundle: `engine/` the service, `studio/` everything it shows inside Superset, `governance/` the registries and the dbt project.
+The engine's overlay adds three more, and none of them travels in a bundle: `engine/` the service, `studio/` everything it shows inside Superset, `governance/` the registries.
 
 | | |
 |---|---|
 | [Dockerfile](Dockerfile) | the image: Superset + the drivers + Java for the JDBC bridge + the brand |
 | [superset_config.py](kit/superset/superset_config.py) | login, caches, SQL Lab limits, feature flags, the SharpSight theme |
 | [devkit_drivers.py](kit/superset/devkit_drivers.py) | Oracle in thin mode on SQLAlchemy 1.4 |
-| [cem_to_mart.py](governance/dbt/cem_to_mart.py) | a CEM query landed in the kit's own database |
+| [cem_to_mart.py](kit/superset/cem_to_mart.py) | a CEM query landed in the kit's own database |
 | [docker-compose.yaml](docker-compose.yaml) | the four containers, isolated from everything else |
 | [install.sh](install.sh) | first run, start, stop, erase |
 | [build-devkit-bundle.sh](tools/bundle/build-devkit-bundle.sh) | one tar for a machine with no internet ([how](docs/building-a-bundle.md)) |
@@ -424,9 +424,9 @@ The engine's overlay adds three more, and none of them travels in a bundle: `eng
 | `kit/superset/templates/head_custom_extra.html` | the sign-in page's look, through Superset's own extension point |
 | `docs/brand/` | its own copy of the logos, so this folder builds alone |
 | `kit/driver-jars/` | where the customer's JDBC jar goes — never committed, never shipped |
-| [ai-bi.sh](ai-bi.sh) · [docker-compose.ai-bi.yaml](docker-compose.ai-bi.yaml) | the AI BI engine: start, demo, request, approve, audit, discard, check-adapter, people, compatibility, where — an overlay, the kit runs without it. It has no page of its own: what it makes and knows is shown in Superset ([what it is](docs/ai-bi.md)) |
-| [studio/addon/](studio/addon/) | what the engine's overlay adds to Superset itself: a SharpSight menu in the top bar and dbt's documentation behind the sign-in — a configuration layer over the kit's, mounted, not built into the image |
+| [ai-bi.sh](ai-bi.sh) · [docker-compose.ai-bi.yaml](docker-compose.ai-bi.yaml) | the AI BI engine: `start`, demo, request, approve, audit, discard, check-adapter, people, compatibility, where, test, e2e — an overlay, the kit runs without it. With no argument it prints its commands and starts nothing. Deployment to another Superset is parked behind `AIBI_DEPLOY_ENABLED`. Its pages — Projects and the Studio — are pages of Superset's own, under its top bar ([what it is](docs/ai-bi.md)) |
+| [studio/addon/](studio/addon/) | what the engine's overlay adds to Superset itself: a SharpSight menu in the top bar, the Projects page and the Studio — a configuration layer over the kit's, mounted, not built into the image |
 | [studio/extension/](studio/extension/) | `sharpsight-bi.supx`, a Superset extension: the SharpSight panel of SQL Lab (project, gate, Validate, Commit) and the backend API it calls. Sources, the build script, and the recorded bundle with its checksum |
 | `engine/` | the engine's service: API, tool layer, policy, validation, versions |
 | `governance/registry/` | the governed datasets, metrics, dashboard templates, design tokens, RBAC and policies the engine reads |
-| `governance/dbt/` | the dbt project behind the engine's datasets |
+| — | dbt was removed on 2026-10-24 because it transformed only demo rows and slowed generations ([ADR 0027](docs/adr/0027-copilot-first-v1.md)); the governed mart is one SQL build, `engine/sql/mart_cem_qoe_daily.sql`, run by `engine/sql/bootstrap.sql` at each start |

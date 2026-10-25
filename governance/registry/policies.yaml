@@ -4,7 +4,7 @@ sql:
   timeout_ms: 30000
   max_rows: 10000
   # schemas a query may read. A table anywhere else is refused before it reaches the database.
-  allowed_schemas: [bi, bi_dev]
+  allowed_schemas: [bi]
   forbidden_functions:
     - pg_sleep
     - pg_read_file
@@ -23,22 +23,6 @@ sql:
     - pg_reload_conf
     - query_to_xml
     - txid_current
-
-dbt:
-  # what a generated model may never contain: each one runs SQL outside the model's own select
-  forbidden_patterns:
-    - pre_hook
-    - post_hook
-    - "pre-hook"
-    - "post-hook"
-    - run_query
-    - "{% call statement"
-    - "{% do "
-    - adapter.
-    - "{{ target."
-    - env_var
-  generated_models_path: models/marts/ai_generated
-  generated_materializations: [table]
 
 performance:
   chart_query_ms: 5000
@@ -74,7 +58,6 @@ visual:
   min_px_per_category: 18
   # text drawn smaller than this is not read by anyone
   min_font_px: 9
-  max_fix_iterations: 3
   # Excessive whitespace. Measured on 2026-10-03 on the executive template: cards cover 95 % of the grid and
   # rows are 16 px apart. Under this cover, or over this gap, there is a hole in the page.
   min_grid_coverage: 0.85
@@ -86,3 +69,9 @@ visual:
 deployment:
   # the person who approves production must not be the person who asked for the dashboard
   four_eyes_for_prod: true
+
+review:
+  # Who reviews every draft, by SharpSight user name (security/rbac.yaml), or nobody in particular. Named, they
+  # are made an owner of each draft dashboard with its requester, so they open it before it is published;
+  # unnamed, the requester and the service account own it and nobody else.
+  assigned_reviewer: null

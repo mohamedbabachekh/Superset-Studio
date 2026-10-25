@@ -3,6 +3,36 @@
 Versions are the date a bundle was built (`sharpsight-superset-devkit-<version>.tar.gz`). Everything below was
 built and verified on a running kit before it was written down.
 
+## Not in a bundle yet — wave 1 of ADR 0027, the foundations of v1 (2026-10-24)
+
+The owner's decision of 2026-10-24 ([ADR 0027](docs/adr/0027-copilot-first-v1.md)) makes the engine's v1 one
+loop — ask, see it live in Superset, change it in words, submit, approve — as **a pilot on demo data**. Wave 1
+is what that loop stands on. This entry was written with the changes, before the wave's own run on the kit;
+the run's result is what says it holds.
+
+- **dbt is removed entirely.** The governed CEM layer is one SQL build, `engine/sql/mart_cem_qoe_daily.sql`,
+  run by `engine/sql/bootstrap.sql` at each start, with `region_iso` a column of `bi.mart_cem_qoe_daily`, so a
+  map needs no transformation. The 31 tests of the dbt project are engine data checks
+  (`engine/aibi/data_checks.py`). Gone with it: the generation steps that built a model per project, the
+  transformation tools, the `dbt-runner` container and its two volumes, the documentation page and its menu
+  entry, the Studio's model tabs, and the dbt tables of the record copy. `cem_to_mart.py` moved to
+  `kit/superset/`; in the image it is still `/app/pythonpath/cem_to_mart.py`.
+- **`bash ai-bi.sh` with no argument prints help** and starts nothing; starting is `bash ai-bi.sh start`.
+- **Deployment to another Superset is parked** behind `AIBI_DEPLOY_ENABLED=true` (`false` in `.env.example`):
+  `deploy`, `targets`, `deployments` and `run-target` refuse without it. The code and its tests are kept.
+- **Four record dashboards are gone** — BI Factory, Data Quality, Impact Analysis, Releases. The Audit trail
+  stays.
+- **The requester owns their draft**: a generation sets the dashboard's owners and reads them back, and who
+  last changed each chart (`changed_by`) is read.
+- **One lock per project** instead of one for the whole engine, and **tolerant store reads**: an unknown field
+  is ignored with a warning, each project is read on its own, every record carries a `schema_version`.
+- **e2e runs under its own prefix and deletes what it creates**, and fails on a `/health` error or a 500 from
+  `GET /projects`. The Studio's stand-in preview (`studio/web/preview.py`) was removed with the rest of the
+  test debris.
+- **The documents** say all of this, and stop claiming what the re-audit found untrue: Export and Deploy as
+  built, the dbt tests as passed, the canvas as the workspace, 12 of 14 POC items, an `ai-bi.sh restore` that
+  does not exist, and an engine with no page of its own.
+
 ## Not in a bundle yet — the repository grouped by role (2026-10-24)
 
 The layout below (`superset/`, `scripts/bundle/`…) was rejected: a folder per kind of file still left eleven

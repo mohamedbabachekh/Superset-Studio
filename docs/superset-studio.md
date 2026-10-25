@@ -1,5 +1,12 @@
 # Superset Studio — the next expansion
 
+> **Read [ADR 0027](adr/0027-copilot-first-v1.md) first.** On 2026-10-24 the owner narrowed v1 to one loop —
+> ask, see it live in Superset, change it in words, submit, approve — as a pilot on demo data. Wave 1 of that
+> decision removed or parked several things this document records as built: the transformation tool and the
+> Studio's screens over it, deployment to another Superset (behind `AIBI_DEPLOY_ENABLED`), and four record
+> dashboards; the Compose canvas goes behind a flag. This file stays as the reading the Studio was built from,
+> and §11 as the record of what was built then; where a line names something since removed, it says so.
+
 **A reading of `SharpSight_BI_Studio_AI_Visual_Builder_Spec_V3.md` against the kit as it stands.** Written
 2026-10-19 against commit `9473f76`. Nothing here was run: it is read from the brief, from this repository and
 from what [`docs/ai-bi.md`](ai-bi.md) and [`docs/lessons.md`](lessons.md) already measured. Every claim that
@@ -150,7 +157,7 @@ V3 §51.2 lists sixteen tool contracts. Most are `aibi/tools.py` under another n
 |---|---|
 | `search_project_assets`, `get_dataset_schema`, `get_certified_metric`, `get_template` | `list_datasets`, `get_dataset`, `get_dataset_schema`, `get_metric`, `list_metrics`, `get_dimension`, `list_dashboard_templates`, `get_dashboard_template` |
 | `preview_readonly_query`, `validate_sql` | `execute_readonly_sql` (through the read-only gateway, `bi_reader`), `validate_sql` (sqlglot reads every statement) |
-| `create_draft_dbt_change`, `run_dbt_compile`, `run_dbt_test` | `generate_dbt_model` and the runner, in the project's own workspace and branch |
+| `create_draft_dbt_change`, `run_dbt_compile`, `run_dbt_test` | none any more — dbt was removed on 2026-10-24 because it transformed only demo rows and slowed generations ([ADR 0027](adr/0027-copilot-first-v1.md)) |
 | `create_or_update_superset_chart/_dashboard`, `render_dashboard_preview`, `run_dashboard_validation` | `apply_specification`, the adapter, `validation_agent`, `visual_qa_agent` |
 | `get_asset_diff`, `commit_project_version`, `build_ssbi_package`, `deploy_release_to_uat` | `/projects/{id}/changes`, `commit`, the `.ssbi` package, `lifecycle.py`'s gates |
 
@@ -158,7 +165,7 @@ So the copilot is **a surface over a toolbox that exists**, with one audited ent
 front of it. Three things are genuinely new:
 
 1. **A proposal.** The AI must answer with a diff against the draft and never mutate it: summary, assets
-   affected, datasets and metrics referenced, SQL/dbt if any, risks, then Preview / Apply / Reject (V3 §47.6).
+   affected, datasets and metrics referenced, SQL if any, risks, then Preview / Apply / Reject (V3 §47.6).
    Today the unit of work is a *run* that produces a version. A proposal is smaller and reversible.
 2. **A draft to propose against** — §7 below.
 3. **A model.** `aibi/llm.py` is the seam and it is still empty, on purpose. The deterministic planner produces
@@ -319,6 +326,9 @@ promises**, no console error.
 
 ### The third sitting, 2026-10-20 — deploying it, and trying the whole thing
 
+*Parked since 2026-10-24*: the deployment below is behind `AIBI_DEPLOY_ENABLED` in v1, which has one
+Superset ([ADR 0027](adr/0027-copilot-first-v1.md)). Its code and tests are kept.
+
 The owner asked the two questions that follow a workspace: *can a dashboard built here be deployed to the run
 platform, with everything it needs?* and *can all of it be tested?*
 
@@ -344,16 +354,17 @@ The owner drew four screens and asked for them as they are. They are now the wor
 |---|---|
 | ① Dashboard Builder | the left pane in three tabs — **Components** (charts, KPIs, the governed columns that may become filters, the template's rows, and what a specification does not carry, said rather than hidden), **Templates**, **Outline** — the canvas, and **Chart Properties** (Data · Style · Interactions · Governance) |
 | ② AI Copilot | the conversation with room to be read, the plan it answers with, and beside it the dashboard that plan would make, what is new marked. *Apply* is the tab row's button, and is still an ordinary draft save through the same checks |
-| ③ Data Modeling & Assets | the governed models by domain; the **columns** of the one being read, with type, role, classification and whether this person may read it; dbt's own lineage as it was built; the tests it declares; the metrics valid on it; its documentation |
+| ③ Data Modeling & Assets | the governed models by domain; the **columns** of the one being read, with type, role, classification and whether this person may read it; the lineage, tests and documentation of each model — those tabs were removed with dbt on 2026-10-24, because dbt transformed only demo rows and they drew every test as passed ([ADR 0027](adr/0027-copilot-first-v1.md)); the metrics valid on it |
 | ④ Release & Deployment | Version History · Validation · Environments · Releases, beside a **release pipeline** — DEV → UAT → PROD, where each version stands |
 | the bar | split in two: identity, search and the quiet icons on top; the screen's tabs and its own actions below. **« + New Release » is the commit**, **« Run Validation » is the validation**, and the drawer is gone — its six tabs are the release screen's four |
 | the engine | one route added to the gateway's allowlist: `GET /datasets/{id}`, which carries a dataset's columns. The extension is 0.7.0 |
 
 **Three things in the layouts are not drawn as drawn**, each for a reason already written down: the preview
 of rows under a model is a table of **columns** (ADR 0013 — the engine can sample a dataset; the Studio is
-given no way to ask); Run / Test / Build on a dbt model is **Open dbt docs** (a governed model is built
-before a dashboard asks for it); and the release pipeline is a **picture**, because promoting needs a second
-person on the command line (ADR 0010, ADR 0017). Each says so on the page itself.
+given no way to ask); Run / Test / Build on a model became a link to its documentation (a governed model is
+built before a dashboard asks for it) — a link that was removed with dbt on 2026-10-24, because dbt transformed only demo rows ([ADR 0027](adr/0027-copilot-first-v1.md));
+and the release pipeline is a **picture**, because promoting needs a second person on the command line
+(ADR 0010, ADR 0017). Each says so on the page itself.
 
 Proof after the fourth sitting: **231 engine tests**, and `python studio/web/preview.py --check` —
 **eighty-two promises**, no console error, including that no row of data appears on any of the four screens.
@@ -362,7 +373,9 @@ Proof after the fourth sitting: **231 engine tests**, and `python studio/web/pre
 
 - **Run it — and now there is one command for it.** `bash ai-bi.sh e2e` walks everything below that a
   machine with Docker can answer: the generation, the Studio's draft and proposals, a commit, an approval,
-  the package, the deployment to a second Superset and the read-back there. What it cannot answer is the
+  the package — and, only with deployment switched on, the deployment to a second Superset and the read-back
+  there. It runs under its own prefix, deletes what it created, and fails on a `/health` error or a 500 from
+  `GET /projects`. What it cannot answer is the
   three spikes of §3, which need eyes on the page.
 - **The three spikes of §3** against a real Superset: the page under the bar with a workspace on it,
   the bar's own navigation with unsaved work, and `csrf_token()` in that template. Then one picture of one

@@ -30,10 +30,8 @@ from .audit import AuditLog
 from .chart_agent import ChartAgent
 from .dashboard_agent import DashboardAgent
 from .data_gateway import DataGateway, QueryLog, QueryResult
-from .dbt_agent import DbtAgent
-from .dbt_runner import DbtResult, DbtRunner, lineage_from_artifacts
 from .git_adapter import GitAdapter
-from .models import DashboardSpec, ModelPlan, ValidationReport, utcnow
+from .models import DashboardSpec, ValidationReport, utcnow
 from .policy_engine import Identity, PolicyEngine, PolicyError
 from .registry import Registry
 from .semantic_agent import SemanticAgent
@@ -233,15 +231,6 @@ class ValidateSqlArgs(BaseModel):
     sql: str
 
 
-class PlanArgs(BaseModel):
-    plan: ModelPlan
-
-
-class DbtSelectArgs(BaseModel):
-    select: str
-    exclude: Optional[str] = None
-
-
 class SlotArgs(BaseModel):
     slot: str
 
@@ -263,8 +252,8 @@ def tool(name: str, description: str, arguments: type[BaseModel] = NoArgs,
     """Register a tool. Whatever happens inside — success, refusal, crash — one audit record is written.
 
     `capability` is what the caller must hold. Looking something up in the registries needs only `bi.read` —
-    a reviewer must be able to see what a dashboard is made of. Anything that runs a query, builds a model
-    or touches the BI engine needs `tools.use`. Which datasets either may see is a separate question, asked
+    a reviewer must be able to see what a dashboard is made of. Anything that runs a query or touches the
+    BI engine needs `tools.use`. Which datasets either may see is a separate question, asked
     inside each tool."""
 
     def wrap(fn: Callable) -> Callable:
@@ -287,7 +276,7 @@ def tool(name: str, description: str, arguments: type[BaseModel] = NoArgs,
             self.audit.record(
                 action=f"tool:{name}", user=ctx.identity.user, request_id=ctx.request_id, actor=ctx.actor,
                 ai_model=ctx.ai_model, project_id=ctx.project_id, datasets=note.get("datasets"),
-                sql=note.get("sql"), dbt_files=note.get("dbt_files"), superset_assets=note.get("superset_assets"),
+                sql=note.get("sql"), superset_assets=note.get("superset_assets"),
                 validation=note.get("validation"), detail=note.get("detail"), metrics=note.get("metrics"),
                 visual_qa=note.get("visual_qa"), git_commit=note.get("git_commit"),
                 deployment=note.get("deployment"), duration_ms=int((time.monotonic() - started) * 1000))
@@ -300,14 +289,12 @@ def tool(name: str, description: str, arguments: type[BaseModel] = NoArgs,
 
 
 class Toolbox:
-    def __init__(self, *, registry: Registry, policy: PolicyEngine, gateway: DataGateway, dbt: DbtRunner,
-                 git: GitAdapter, superset: SupersetAdapter, store: Store, audit: AuditLog, visual: VisualQaAgent,
-                 state_dir: Path, bi_database_name: str, bi_database_uri: str, superset_public_url: str,
-                 dbt_dev_schema: str):
+    def __init__(self, *, registry: Registry, policy: PolicyEngine, gateway: DataGateway, git: GitAdapter,
+                 superset: SupersetAdapter, store: Store, audit: AuditLog, visual: VisualQaAgent, state_dir: Path,
+                 bi_database_name: str, bi_database_uri: str, superset_public_url: str):
         self.registry = registry
         self.policy = policy
         self.gateway = gateway
-        self.dbt = dbt
         self.git = git
         self.superset = superset
         self.store = store
@@ -315,14 +302,12 @@ class Toolbox:
         self.visual = visual
         self.state_dir = state_dir
         self.superset_public_url = superset_public_url
-        self.dbt_dev_schema = dbt_dev_schema
         self._bi_database = (bi_database_name, bi_database_uri)
         self._bi_database_id: Optional[int] = None
         self.semantic = SemanticAgent(registry)
         self.sql = SqlAgent()
         self.charts = ChartAgent(registry)
         self.dashboards = DashboardAgent(registry, policy, self.semantic)
-        self.dbt_agent = DbtAgent(registry)
         self.validation = ValidationAgent(registry, policy, self.sql, store)
         # what the last retrieval and render of each project found — evidence for validate_dashboard
         self.evidence: dict[str, dict[str, Any]] = {}
@@ -427,12 +412,9 @@ class Toolbox:
     def get_dataset_schema(self, ctx: ToolContext, note: dict, dataset_id: str) -> dict[str, Any]:
         dataset = self.policy.require_dataset(ctx.identity, dataset_id)
         note["datasets"] = [dataset.id]
-        lineage = self.store.lineage_for(dataset.source_model) or {}
         readable = set(self.policy.readable_columns(ctx.identity, dataset))
         return {"dataset": dataset.id, "columns": {
-            name: {**column.model_dump(exclude_none=True),
-                   "physical_type": lineage.get("columns", {}).get(name, {}).get("type"),
-                   "readable": name in readable}
+            name: {**column.model_dump(exclude_none=True), "readable": name in readable}
             for name, column in dataset.columns.items()}}
 
     @tool("get_dataset_sample", "A few rows of a dataset. Columns classified above the user's clearance are "
@@ -527,81 +509,6 @@ class Toolbox:
                             "columns": result.columns})
         return result
 
-    # ── dbt ─────────────────────────────────────────────────────────────────────────────────────────────────
-    def _workspace(self, ctx: ToolContext) -> Path:
-        return self.git.workspace(self.project(ctx)["project_id"])
-
-    @tool("generate_dbt_model", "Write a dbt model and its tests from a transformation plan, on the project's "
-          "own branch. The rendered SQL must pass the policy engine before a file is written.", PlanArgs)
-    def generate_dbt_model(self, ctx: ToolContext, note: dict, plan: ModelPlan) -> dict[str, Any]:
-        body = self.project(ctx)
-        for dataset_id in [plan.base_dataset, *[j.dataset for j in plan.joins]]:
-            self.policy.require_dataset(ctx.identity, dataset_id)
-        text = self.dbt_agent.render_sql(plan, body["project_id"], ctx.request_id)
-        verdict = self.policy.validate_dbt_model(text, ctx.identity)
-        note.update(sql=text, datasets=verdict.datasets)
-        if not verdict.ok:
-            raise PolicyError("the generated model was refused: " + "; ".join(verdict.problems), "dbt_refused")
-        workspace = self._workspace(ctx)
-        files = self.dbt_agent.write(plan, workspace, body["project_id"], ctx.request_id)
-        commit = self.git.commit_workspace(body["project_id"],
-                                           f"{body['project_id']}: generate {plan.name}\n\nRequest {ctx.request_id}\n{plan.reason}")
-        body["model_plan"] = plan.model_dump()
-        body["dbt"] = {"model": plan.name, "files": files, "commit": commit, "branch": f"ai/{body['project_id']}"}
-        self.save_project(body)
-        note.update(dbt_files=files, git_commit=commit,
-                    detail={"model": plan.name, "branch": body["dbt"]["branch"], "commit": commit,
-                            "repository": "dbt"})
-        return {"model": plan.name, "files": files, "commit": commit, "verdict": verdict}
-
-    def _dbt_note(self, note: dict, result: DbtResult) -> dict[str, Any]:
-        note["detail"] = {**result.summary(), "failures": [f["unique_id"] for f in result.failures()]}
-        if not result.ok:
-            note["detail"]["output"] = result.output_tail
-        return {"ok": result.ok, **result.summary(), "results": result.results, "failures": result.failures(),
-                "output": result.output_tail}
-
-    @tool("compile_dbt", "Compile the selected models in the project's workspace (target dev).", DbtSelectArgs)
-    def compile_dbt(self, ctx: ToolContext, note: dict, select: str, exclude: Optional[str]) -> dict[str, Any]:
-        return self._dbt_note(note, self.dbt.compile(self._workspace(ctx), select))
-
-    @tool("run_dbt_model", "Build the selected models into the development schema, deferring everything else "
-          "to the governed production build.", DbtSelectArgs)
-    def run_dbt_model(self, ctx: ToolContext, note: dict, select: str, exclude: Optional[str]) -> dict[str, Any]:
-        workspace = self._workspace(ctx)
-        outcome = self._dbt_note(note, self.dbt.run(workspace, select))
-        if outcome["ok"]:
-            built = {r["unique_id"]: r["status"] for r in outcome["results"]}
-            self.dbt.docs(workspace, select)
-            self._record_generated(workspace, built)
-        return outcome
-
-    def _record_generated(self, workspace: Path, outcomes: dict[str, str]) -> None:
-        """Keep what dbt knows about the GENERATED models. Only those: the workspace's manifest also lists
-        the governed models — as the dev target would name them, in a schema they were never built in — and
-        those are known, correctly, from the production build.
-
-        dbt rewrites run_results.json on every command, so each call sees one command's outcomes. They are
-        therefore passed in and MERGED: a model's build status and its columns survive the test run that
-        follows, and a test already seen passing is not turned back into « not run » by a later compile."""
-        for node in lineage_from_artifacts(workspace / "target", "dev"):
-            if "ai_generated" not in node["tags"]:
-                continue
-            previous = self.store.lineage_by_id(node["unique_id"]) or {}
-            known = {t["name"]: t["status"] for t in previous.get("tests", [])}
-            node["status"] = outcomes.get(node["unique_id"]) or previous.get("status")
-            node["columns"] = node["columns"] or previous.get("columns", {})
-            for test in node["tests"]:
-                test["status"] = outcomes.get(test["unique_id"]) or known.get(test["name"], "not run")
-            self.store.save_lineage([node])
-
-    @tool("run_dbt_test", "Run the dbt tests of the selected models.", DbtSelectArgs)
-    def run_dbt_test(self, ctx: ToolContext, note: dict, select: str, exclude: Optional[str]) -> dict[str, Any]:
-        workspace = self._workspace(ctx)
-        outcome = self._dbt_note(note, self.dbt.test(workspace, select, exclude))
-        self._record_generated(workspace, {r["unique_id"]: r["status"] for r in outcome["results"]})
-        return outcome
-
     # ── the specification ───────────────────────────────────────────────────────────────────────────────────
     @tool("save_dashboard_spec", "Validate a dashboard specification and save it as the project's own. The BI "
           "engine tools work from the saved specification, and only when it is valid.", SpecArgs)
@@ -694,6 +601,51 @@ class Toolbox:
         self.save_project(body)
         note["superset_assets"] = [{"type": "dashboard", "id": dashboard["id"], "slug": slug, "action": action}]
         return dashboard
+
+    @tool("set_superset_owners", "Make the requester the owner of the project's draft dashboard in the BI "
+          "engine, with the engine's service account and the reviewer policies.yaml assigns, if any, and read "
+          "the owners back. Nobody else is made an owner, and nothing here is chosen by the caller.")
+    def set_superset_owners(self, ctx: ToolContext, note: dict) -> dict[str, Any]:
+        """Superset 6.1 checks a dashboard's owners before its roles and before its publish flag, so a draft
+        owned by the service account alone answers 404 to the very person who asked for it (dashboard 152 in
+        the re-audit of ADR 0027). The requester is therefore made an owner on every generation, and what
+        Superset then holds is read back: a write that did not take is a failure here, with a sentence, not
+        a 404 found later by the person."""
+        body = self.project(ctx)
+        dashboard = (body.get("engine") or {}).get("dashboard") or {}
+        if not dashboard.get("id"):
+            raise ToolError("the dashboard must exist in the BI engine first")
+        title = ((body.get("spec") or {}).get("dashboard") or {}).get("title") or body.get("title") or dashboard.get("slug")
+        named = f"dashboard « {title} » (#{dashboard['id']})"
+        requester, service = ctx.identity.user, self.superset.username
+        reviewer = (self.registry.policies.get("review") or {}).get("assigned_reviewer")
+        wanted: dict[str, str] = {}
+        # an engine identity asking is not a person: there is nobody to give the draft to but the engine
+        if ctx.identity.type == "human":
+            wanted[requester] = "the requester"
+        if reviewer:
+            wanted.setdefault(str(reviewer), "the assigned reviewer")
+        wanted.setdefault(service, "the service account")
+        ids: dict[str, int] = {}
+        for name, role in wanted.items():
+            account = self.superset.account_id(name)
+            if account is None:
+                raise ToolError(f"{named} was not given its owners: {role} {name} has no account in Superset, so "
+                                f"{'they' if role != 'the service account' else 'it'} could not be made an owner")
+            ids[name] = account
+        held = self.superset.set_dashboard_owners(dashboard["id"], list(ids.values()))
+        if sorted(set(held)) != sorted(set(ids.values())):
+            by_id = {account: name for name, account in ids.items()}
+            reads = ", ".join(by_id.get(i, f"Superset user #{i}") for i in sorted(held)) or "nobody"
+            dropped = [name for name, account in ids.items() if account not in held]
+            consequence = (f"; {requester} would get a 404 on their own draft" if requester in dropped else "")
+            raise ToolError(f"{named} was given the owners {', '.join(ids)}, and Superset reads back {reads}"
+                            + consequence)
+        dashboard["owners"] = sorted(ids)
+        self.save_project(body)
+        note["superset_assets"] = [{"type": "dashboard", "id": dashboard["id"], "action": "owners set",
+                                    "owners": sorted(ids)}]
+        return {"dashboard": dashboard["id"], "owners": sorted(ids), "owner_ids": sorted(set(held))}
 
     @tool("create_superset_chart", "Create or update the chart of one slot of the saved specification.", SlotArgs)
     def create_superset_chart(self, ctx: ToolContext, note: dict, slot: str) -> dict[str, Any]:
@@ -845,6 +797,36 @@ class Toolbox:
             entry["in_step"] = not (entry["changed"] or entry["refused"] or entry["not_carried"])
             found.append(entry)
         return found
+
+    def superset_editors(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Who changed the dashboard, or one of its charts, in Superset since the engine last wrote it — by
+        account name, for Submit to show beside the version: a requester owns their draft and may edit it in
+        Superset's own Explore and dashboard editor, and an edit nobody reviewed must not reach Live unseen.
+
+        What Superset 6.1 keeps is the LAST person to change each object (`changed_by`), not a history: the
+        engine rewrites every chart and the dashboard at each apply, so whoever is named here changed it after
+        that. The engine's own service account is not a person and is left out; an account Superset no longer
+        has is named by its id, so it still counts."""
+        engine = body.get("engine") or {}
+        dashboard_id = (engine.get("dashboard") or {}).get("id")
+        if not dashboard_id:
+            return {"dashboard": None, "charts": {}, "people": []}
+        found = self.superset.editors(dashboard_id)
+        names = {a["id"]: a["username"] for a in self.superset.list_accounts()}
+        service = self.superset.username
+
+        def person(user_id: Any) -> Optional[str]:
+            if user_id is None:
+                return None
+            name = names.get(user_id, f"Superset user #{user_id}")
+            return None if name == service else name
+
+        slots = {chart["id"]: slot for slot, chart in self.live_charts(engine).items()}
+        charts = {slots.get(chart_id, f"chart #{chart_id}"): who for chart_id, who in
+                  ((c, person(u)) for c, u in found.get("charts", {}).items()) if who}
+        on_dashboard = person(found.get("dashboard"))
+        return {"dashboard": on_dashboard, "charts": dict(sorted(charts.items())),
+                "people": sorted(set(charts.values()) | ({on_dashboard} if on_dashboard else set()))}
 
     def dashboard_differences(self, body: dict[str, Any]) -> list[str]:
         """What a person changed on the dashboard ITSELF, in Superset's dashboard editor, that a specification
@@ -1195,12 +1177,8 @@ class Toolbox:
                     "direct_problems": self.direct_problems(outsider),
                     "anonymous": self.anonymous_access(body)}))
         report.extend(self.validation.performance(data, renders, evidence.get("concurrency")))
-        model_verdicts = {}
-        if body.get("model_plan"):
-            plan = ModelPlan(**body["model_plan"])
-            text = self.dbt_agent.render_sql(plan, body["project_id"], ctx.request_id)
-            model_verdicts[plan.name] = self.policy.validate_dbt_model(text, ctx.identity)
-        report.extend(self.validation.sql_checks(ctx.query_log, ctx.identity, model_verdicts,
+        # no generated model to vet: nothing is built from a request, so every statement is in the query log
+        report.extend(self.validation.sql_checks(ctx.query_log, ctx.identity, {},
                                                  self.gateway.timeout_ms, self.gateway.max_rows))
         if visual and not renders:
             report.add("visual", "screenshot generated", "fail", "", "the dashboard has not been rendered",

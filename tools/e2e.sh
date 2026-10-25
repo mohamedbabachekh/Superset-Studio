@@ -2,8 +2,8 @@
 # THE WHOLE SOLUTION, TRIED END TO END — on a machine where the kit and the engine are running.
 #
 #   bash ai-bi.sh e2e                 everything that does not need a second Superset
-#   bash ai-bi.sh run-target          start the « run » environment (docker-compose.run-target.yaml)
-#   bash ai-bi.sh e2e                 …and then the deployment is tried too, for real
+#   (deployment is parked in v1, ADR 0027: section 7 then checks the routes are gone, Superset's token included,
+#    and tries a deployment only when AIBI_DEPLOY_ENABLED is on and a target is configured)
 #   bash tools/e2e.sh --help        the options
 #
 # It asks the engine the way the command line does (its own token, a user named in a header), and Superset
@@ -11,28 +11,38 @@
 # really committed and approved, a package really cut, and — if a target is configured — really deployed and
 # then read back.
 #
-# WHAT IT LEAVES BEHIND, on purpose: the project it created, its versions, its package and its deployment.
-# This is a dev kit; those are what you look at afterwards. Its project id is printed at the end.
+# WHAT IT LEAVES BEHIND: nothing. Everything it creates is named e2e-<UTC date>-<time>, and on the way out
+# (passed, failed or interrupted) tools/cleanup-debris.sh --prefix deletes every project, version, dashboard,
+# chart, dataset and .ssbi file of that name, then checks that none is left. The runs before ADR 0027 left
+# theirs in the one Superset the owner looks at (11 of 20 projects), which is why.
+#
+# It refuses to start on an engine whose /health reports an error or whose GET /projects answers 5xx, and
+# asks both again at the end: twelve promises once held while GET /projects answered 500 to everybody else.
 #
 # A promise that cannot be kept is printed and counted, and the run goes on: one broken thing should not
 # hide the twenty behind it. The exit code is 0 only if every promise held.
 set -uo pipefail
+# The whole walk is one block, read to its closing brace before any of it runs: bash otherwise reads a script
+# as it goes, and a file edited during a run of twenty minutes has its next line read at the wrong offset.
+{
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$HERE"
 
-ONLY=""
+ONLY=""; SELF_TEST=0
 WAIT_FOR_RUN=${E2E_WAIT_FOR_RUN:-0}
 while [ $# -gt 0 ]; do
   case "$1" in
     --only) ONLY="${2:?--only needs a section number, e.g. --only 7}"; shift 2 ;;
     --wait-for-run-target) WAIT_FOR_RUN=1; shift ;;
+    --self-test) SELF_TEST=1; shift ;;
     --help|-h)
-      sed -n '2,20p' "$0"; echo
+      sed -n '2,22p' "$0"; echo
       echo "  --only <n>               one section only (0 the machine · 1 what is governed · 2 a project"
       echo "                           · 3 the Studio · 4 modify and commit · 5 governance · 6 export"
       echo "                           · 7 deploy · 8 import · 9 the gateway's limits · 10 the suites)"
       echo "  --wait-for-run-target    wait up to 5 minutes for the run environment to answer"
+      echo "  --self-test              the start gate, against stub engines that report an error; no kit needed"
       exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
@@ -54,11 +64,78 @@ if [ ${#PY[@]} -eq 0 ]; then
   exit 2
 fi
 
+# --self-test: the gate at the start is itself tried, against two stub engines that answer on a local port —
+# one whose /health reports an error, one whose GET /projects answers 500. Each run must stop with a non-zero
+# exit that names the route, and before anything is created (a stub has nothing to clean up).
+if [ "$SELF_TEST" = 1 ]; then
+  STUB_DIR="$(mktemp -d)"; trap 'kill $(cat "$STUB_DIR"/*.pid 2>/dev/null) 2>/dev/null; rm -rf "$STUB_DIR"' EXIT
+  failed=0
+  for broken in health projects; do
+    "${PY[@]}" -I - "$broken" "$STUB_DIR/$broken.port" > /dev/null 2>&1 <<'PY' &
+import http.server, json, sys
+broken = sys.argv[1]
+class Stub(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/health"):
+            body = {"status": "error", "error": "the stub says so"} if broken == "health" else {"status": "ok"}
+            code = 200
+        else:
+            code, body = (500, {"detail": "the stub fails"}) if broken == "projects" else (200, [])
+        data = json.dumps(body).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 0), Stub)
+open(sys.argv[2], "w").write(str(server.server_address[1]))
+server.serve_forever()
+PY
+    echo $! > "$STUB_DIR/$broken.pid"
+    for _ in $(seq 1 50); do [ -s "$STUB_DIR/$broken.port" ] && break; sleep 0.1; done
+    E2E_ENGINE_URL="http://127.0.0.1:$(cat "$STUB_DIR/$broken.port")" bash "$0" > "$STUB_DIR/$broken.out" 2>&1
+    rc=$?
+    if [ "$rc" != 0 ] && grep -q "GET /$broken" "$STUB_DIR/$broken.out"        && ! grep -q 'clean-up · everything' "$STUB_DIR/$broken.out"; then
+      echo "  ok   an engine whose /$broken is broken stops the run (exit $rc), naming GET /$broken"
+    else
+      echo "  FAIL an engine whose /$broken is broken: exit $rc"; sed 's/^/       /' "$STUB_DIR/$broken.out" | tail -8
+      failed=$((failed + 1))
+    fi
+  done
+  [ "$failed" = 0 ] && echo "2 of 2 gate checks hold" || echo "$((2 - failed)) of 2 gate checks hold"
+  exit "$failed"
+fi
+
 PASSED=0; FAILED=0; SKIPPED=0
 BOLD=''; DIM=''; GREEN=''; RED=''; YELLOW=''; OFF=''
 if [ -t 1 ]; then BOLD=$'\033[1m'; DIM=$'\033[2m'; GREEN=$'\033[32m'; RED=$'\033[31m'; YELLOW=$'\033[33m'; OFF=$'\033[0m'; fi
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d)"
 BODY="$TMP/body"; CODE=""
+
+# Everything this run creates carries this name, and only this run's objects do: the clean-up on the way out
+# deletes by it, so a project of somebody else's is never touched. UTC, so two machines never disagree.
+STAMP="$(date -u +%Y%m%d-%H%M%S)"
+PREFIX="e2e-$STAMP"
+CLEANUP=0                       # set once something may have been created
+on_exit() {
+  local rc=$?
+  if [ "$CLEANUP" = 1 ]; then
+    printf '\n%sclean-up · everything named %s%s\n' "$BOLD" "$PREFIX" "$OFF"
+    if bash tools/cleanup-debris.sh --apply --prefix "$PREFIX" > "$TMP/cleanup.txt" 2>&1 \
+       && bash tools/cleanup-debris.sh --check --prefix "$PREFIX" > "$TMP/cleanup-check.txt" 2>&1; then
+      printf '  %s✓%s %s deleted; nothing named %s is left in Superset, the engine or exports/\n' \
+        "$GREEN" "$OFF" "$(grep -c '^  deleted' "$TMP/cleanup.txt")" "$PREFIX"
+    else
+      printf '  %s✗%s the clean-up did not finish: what is named %s may still be there\n' "$RED" "$OFF" "$PREFIX"
+      tail -8 "$TMP/cleanup.txt" "$TMP/cleanup-check.txt" 2>/dev/null | sed 's/^/      /'
+      printf '      bash tools/cleanup-debris.sh --apply --prefix %s   tries again\n' "$PREFIX"
+      [ "$rc" = 0 ] && rc=1
+    fi
+  fi
+  rm -rf "$TMP"
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM
 
 section() {
   [ -n "$ONLY" ] && [ "$ONLY" != "$1" ] && return 1
@@ -76,6 +153,8 @@ env_of() { grep -E "^$1=" .env 2>/dev/null | head -1 | cut -d= -f2-; }
 
 ENGINE="http://127.0.0.1:$(env_of AIBI_PORT || true)"
 [ "$ENGINE" = "http://127.0.0.1:" ] && ENGINE="http://127.0.0.1:3003"
+# Another engine may be named, a stub among them: that is how the /health gate below is itself tested.
+ENGINE="${E2E_ENGINE_URL:-$ENGINE}"
 BI="http://$(env_of DEVKIT_BIND || true)"; [ "$BI" = "http://" ] && BI="http://127.0.0.1"
 BI="$BI:$(env_of DEVKIT_PORT || true)"; case "$BI" in *:) BI="${BI}3002" ;; esac
 RUN_HOST="http://$(env_of DEVKIT_BIND || true)"; [ "$RUN_HOST" = "http://" ] && RUN_HOST="http://127.0.0.1"
@@ -159,8 +238,63 @@ raise SystemExit(0 if held else 1)
 PY
 }
 
+# fit <start|end>: the engine is fit to be tried. /health must answer 200 with status ok and no error
+# anywhere in it (the part about what is shown in Superset carries its own), and GET /projects must not
+# answer 5xx. Prints what is wrong, naming the route, and returns 1.
+fit() {
+  local when="$1" code wrong
+  code="$(curl -sS -m 30 -o "$TMP/health.json" -w '%{http_code}' "$ENGINE/health" 2>"$TMP/curl.err")" || code=000
+  wrong="$("${PY[@]}" - "$TMP/health.json" "$code" <<'PY'
+import json, sys
+code = sys.argv[2]
+try:
+    body = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print(f"answered {code}, and not with JSON")
+    raise SystemExit
+found = []
+def walk(value, path):
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if key in ("error", "errors") and inner:
+                found.append(f"{path}{key}: {json.dumps(inner, ensure_ascii=False)[:200]}")
+            else:
+                walk(inner, f"{path}{key}.")
+    elif isinstance(value, list):
+        for i, inner in enumerate(value):
+            walk(inner, f"{path}{i}.")
+walk(body, "")
+if isinstance(body, dict) and body.get("status") != "ok":
+    found.insert(0, f"status is {body.get('status')!r}, not 'ok'")
+if code != "200":
+    found.insert(0, f"answered {code}")
+print("; ".join(found))
+PY
+)"
+  if [ -n "$wrong" ]; then
+    no "GET /health reports no error ($when of the run)" "$wrong"; return 1
+  fi
+  ok "GET /health reports no error ($when of the run)"
+  code="$(curl -sS -m 60 -o "$TMP/projects.json" -w '%{http_code}' "$ENGINE/projects" \
+    -H "Authorization: Bearer $TOKEN" -H "X-SharpSight-User: dev.user" 2>/dev/null)" || code=000
+  case "$code" in
+    5*|000) no "GET /projects answers without a server error ($when of the run)" \
+              "answered $code: $(head -c 300 "$TMP/projects.json" 2>/dev/null)"; return 1 ;;
+  esac
+  ok "GET /projects answers without a server error ($when of the run, $code)"
+}
+
 printf '%sSharpSight Studio — the whole walk%s\n' "$BOLD" "$OFF"
 printf '%s  the engine %s · Superset %s · the run environment %s%s\n' "$DIM" "$ENGINE" "$BI" "$RUN_HOST" "$OFF"
+printf '%s  everything this run creates is named %s, and is deleted on the way out%s\n' "$DIM" "$PREFIX" "$OFF"
+
+# Before anything else, whatever --only says: a walk over an engine that is already broken proves nothing.
+printf '\n%sthe engine is fit to be tried%s\n' "$BOLD" "$OFF"
+if ! fit start; then
+  printf '\n%sstopped: GET /health or GET /projects is not right (above), so nothing was tried or created%s\n' \
+    "$RED" "$OFF" >&2
+  exit 1
+fi
 
 PROJECT=""; VERSION=""; DRAFT_TOKEN=""
 
@@ -170,7 +304,7 @@ if section 0 "the machine: the kit, the engine, and the versions they were built
     no ".env is there (the kit is installed)" "run bash install.sh first"
   else ok ".env is there (the kit is installed)"; fi
   [ -n "$TOKEN" ] && ok "the engine's own token is in .env" \
-    || no "the engine's own token is in .env" "AIBI_API_TOKEN is empty — run bash ai-bi.sh once"
+    || no "the engine's own token is in .env" "AIBI_API_TOKEN is empty — run bash ai-bi.sh start once"
   ask GET /health
   holds "the engine answers, and says what it can reach" "$([ "$CODE" = 200 ] && echo 0 || echo 1)"
   # /health says it at the top level (« "bi_engine": true »); an older engine nested it under checks
@@ -181,6 +315,12 @@ if section 0 "the machine: the kit, the engine, and the versions they were built
   ask GET /compatibility
   where '.get("ok") is True' && ok "what is running is inside the compatibility matrix" \
     || no "what is running is inside the compatibility matrix" "$(of .untested)"
+  # the clean-up this run relies on at the end keeps its own rules: the deny list, a prefix, nothing more
+  if bash tools/cleanup-debris.sh --self-test > "$TMP/cleanup-self-test.txt" 2>&1; then
+    ok "the clean-up keeps its rules ($(tail -1 "$TMP/cleanup-self-test.txt"))"
+  else
+    no "the clean-up keeps its rules" "$(grep FAIL "$TMP/cleanup-self-test.txt" | head -3 | tr '\n' ' ')"
+  fi
 fi
 
 # ── 1 · what is governed: the products a dashboard may be built out of ─────────────────────────────────────
@@ -209,15 +349,20 @@ fi
 # ── 2 · a project, from a request in words ─────────────────────────────────────────────────────────────────
 # The request names metrics the registry knows (the QoE score, degraded users), in words its synonyms list:
 # a request that names none is refused, as designed, and everything after it would have nothing to work on.
-# The subject carries the time of the run, so each run is a project of its own: the one before was approved
-# for UAT below, and a held version is not regenerated in place.
-STAMP="$(date +%Y%m%d-%H%M%S)"
-PROMPT="Create an end-to-end check $STAMP dashboard using the executive template, for the CEM domain. \
+# The subject is the run's prefix, so the project, its dashboard (« e2e-… Overview ») and its packages are all
+# named by it, and each run is a project of its own: a version held in UAT is not regenerated in place.
+PROMPT="Create an $PREFIX dashboard using the executive template, for the CEM domain. \
 Show the daily trend of the QoE score, and a ranking of degraded users by region."
 if section 2 "a project: a request in words, the pipeline's gates, a first version"; then
   printf '      %sgenerating — the pipeline runs its twenty-two steps and ten gates; this takes a while%s\n' \
     "$DIM" "$OFF"
-  ask POST /projects/generate "$("${PY[@]}" -c 'import json,sys; print(json.dumps({"prompt": sys.argv[1], "wait": True}))' "$PROMPT")"
+  CLEANUP=1
+  # One generation at a time on this kit: a 409 is somebody else's running, so it is waited for (5 minutes).
+  for _ in $(seq 1 30); do
+    ask POST /projects/generate "$("${PY[@]}" -c 'import json,sys; print(json.dumps({"prompt": sys.argv[1], "wait": True}))' "$PROMPT")"
+    [ "$CODE" = 409 ] || break
+    sleep 10
+  done
   holds "the request is answered by a run" "$([ "$CODE" = 200 ] && echo 0 || echo 1)"
   PROJECT="$(of .project_id)"
   where '.get("status") == "succeeded"' && ok "which went all the way through" \
@@ -245,12 +390,24 @@ if section 2 "a project: a request in words, the pipeline's gates, a first versi
   fi
 fi
 
-# the sections below need a project. When one section is run alone, take the newest project there is.
+# The sections below need a project. When one section is run alone, take the newest one an earlier e2e run
+# left, and never anybody else's: section 4 commits a version of it and section 5 approves it.
 if [ -z "$PROJECT" ]; then
   ask GET /projects
-  PROJECT="$(of .0.project_id)"
-  ask GET "/projects/$PROJECT"
-  VERSION="$(of .versions.-1.version)"
+  PROJECT="$("${PY[@]}" - "$BODY" <<'PY'
+import json, sys
+try:
+    body = json.load(open(sys.argv[1]))
+except Exception:
+    body = []
+mine = [p.get("project_id") for p in (body if isinstance(body, list) else []) if str(p.get("project_id", "")).startswith("e2e-")]
+print(mine[0] if mine else "")
+PY
+)"
+  if [ -n "$PROJECT" ]; then
+    ask GET "/projects/$PROJECT"
+    VERSION="$(of .versions.-1.version)"
+  fi
 fi
 
 # ── 3 · the Studio: the payload, a draft, and proposals that change nothing ────────────────────────────────
@@ -341,19 +498,21 @@ if section 4 "modify it: a draft, committed, becomes the next version"; then
 import json, sys
 payload = json.load(open(sys.argv[1]))
 spec = payload["spec"]
-# a change a person would make: the dashboard's description, and the first chart's title
+# a change a person would make: the dashboard's description, and the first chart's. A chart's title is left
+# alone: renamed with a « (checked) » suffix, it was what earlier runs left in the chart list for everybody
+# to read. The chart's description is what the Studio's diff reports; the dashboard's is not compared.
 spec["dashboard"]["description"] = (spec["dashboard"].get("description") or "") + " — checked end to end."
 if spec.get("components"):
-    spec["components"][0]["title"] = (spec["components"][0].get("title") or "Chart") + " (checked)"
+    spec["components"][0]["description"] = (spec["components"][0].get("description") or "") + " Checked end to end."
 json.dump({"spec": spec, "token": payload.get("token") or "none"}, open(sys.argv[2], "w"))
 PY
   ask PUT "/projects/$PROJECT/draft" "$(cat "$TMP/draft2.json")"
-  holds "a title and a description changed in the inspector are kept" "$([ "$CODE" = 200 ] && echo 0 || echo 1)"
+  holds "descriptions changed in the inspector are kept" "$([ "$CODE" = 200 ] && echo 0 || echo 1)"
   ask GET "/projects/$PROJECT/studio"
   where 'len(b.get("diff") or []) > 0' && ok "and the Studio says what the draft changes about the version" \
     || no "and the Studio says what the draft changes" "$(of .diff)"
   printf '      %scommitting — the same twenty-two steps as the first version%s\n' "$DIM" "$OFF"
-  ask POST "/projects/$PROJECT/draft/commit" '{"comment": "end-to-end check: a title, a description, a layout"}'
+  ask POST "/projects/$PROJECT/draft/commit" '{"comment": "end-to-end check: two descriptions"}'
   holds "the draft is committed through the pipeline, not written straight in" \
     "$([ "$CODE" = 200 ] || [ "$CODE" = 202 ] && echo 0 || echo 1)"
   RUN_ID="$(of .run_id)"
@@ -460,9 +619,28 @@ fi
 # ── 7 · deploy: take it to the run environment, and prove it arrived ──────────────────────────────────────
 if section 7 "deploy: the run environment, and what was read back"; then
   ask GET /targets
-  holds "the engine says where a version may go" "$([ "$CODE" = 200 ] && echo 0 || echo 1)"
-  TARGET="$(of .0.name)"
-  if [ -z "$TARGET" ]; then
+  # Deployment is parked in v1 (ADR 0027: one Superset) unless AIBI_DEPLOY_ENABLED turns it back on. Parked,
+  # the routes must be gone for everyone, Superset's token included: that is what is checked then, instead.
+  PARKED=""
+  if [ "$CODE" = 404 ] && where '"ADR 0027" in str(b.get("detail", ""))'; then PARKED=1; fi
+  if [ -n "$PARKED" ]; then
+    ok "deployment is parked (ADR 0027): the engine answers 404 for where a version may go"
+    as_superset GET /targets
+    holds "and Superset's token is not let through to it either" \
+      "$([ "$CODE" = 403 ] || [ "$CODE" = 404 ] && echo 0 || echo 1)" "answered $CODE"
+    if [ -n "$PROJECT" ]; then
+      as_superset GET "/projects/$PROJECT/deployments"
+      holds "nor to what has been deployed" \
+        "$([ "$CODE" = 403 ] || [ "$CODE" = 404 ] && echo 0 || echo 1)" "answered $CODE"
+    fi
+    TARGET=""
+  else
+    holds "the engine says where a version may go" "$([ "$CODE" = 200 ] && echo 0 || echo 1)"
+    TARGET="$(of .0.name)"
+  fi
+  if [ -n "$PARKED" ]; then
+    skip "a deployment, end to end" "deployment is parked in v1 (ADR 0027) — AIBI_DEPLOY_ENABLED=true and a target turn it back on"
+  elif [ -z "$TARGET" ]; then
     skip "a deployment, end to end" "no target is configured — bash ai-bi.sh run-target starts one here, or name a real one with AIBI_TARGET_<NAME>_URL and the rest in the engine's environment"
   elif [ -z "$PROJECT" ] || [ -z "$VERSION" ]; then
     skip "a deployment, end to end" "there is no version to deploy"
@@ -588,8 +766,10 @@ if section 9 "the gateway: what Superset's token opens, and what it does not"; t
   fi
 fi
 
-# ── 10 · the suites: the engine's own, and the Studio's in a browser ─────────────────────────────────────
-if section 10 "the suites: the engine's own tests, and the Studio's in a browser"; then
+# ── 10 · the suites: the engine's own ─────────────────────────────────────────────────────────────────────
+# The Studio's browser checks are not run from here: their harness went with the photographed-tiles canvas
+# (ADR 0027), and the Studio is tried in a real browser by the release's own tests.
+if section 10 "the suites: the engine's own tests"; then
   if command -v docker >/dev/null 2>&1; then
     if docker compose -p sharpsight-superset-devkit -f docker-compose.yaml -f docker-compose.ai-bi.yaml \
          exec -T sharpsight-ai-bi sh -c 'cd /app && python -m pytest' > "$TMP/pytest.txt" 2>&1; then
@@ -600,19 +780,13 @@ if section 10 "the suites: the engine's own tests, and the Studio's in a browser
   else
     skip "the engine's own tests" "docker is not on PATH"
   fi
-  if "${PY[@]}" -c 'import playwright' >/dev/null 2>&1; then
-    if "${PY[@]}" studio/web/preview.py --check > "$TMP/studio.txt" 2>&1; then
-      ok "the Studio keeps its $(grep -c '✓' "$TMP/studio.txt") promises in a real browser"
-    else
-      no "the Studio keeps its promises in a browser" "$(grep '✗' "$TMP/studio.txt" | head -3 | tr '\n' ' ')"
-    fi
-  else
-    skip "the Studio's own browser harness" "playwright is not installed here (pip install playwright && playwright install chromium)"
-  fi
 fi
 
-# ── the tally ────────────────────────────────────────────────────────────────────────────────────────────
+# ── the end: the engine as fit as it was, and the tally ──────────────────────────────────────────────────
+printf '\n%sthe engine is still fit%s\n' "$BOLD" "$OFF"
+fit end || true                 # counted among the broken promises; the clean-up runs either way
 printf '\n%s%d kept · %d broken · %d not tried%s\n' "$BOLD" "$PASSED" "$FAILED" "$SKIPPED" "$OFF"
-[ -n "$PROJECT" ] && printf '%sthe project this left behind: %s %s — %s/sharpsight/studio/%s/%s\n' \
-  "$DIM" "$PROJECT" "${VERSION:-}" "$BI" "$PROJECT" "$OFF"
+[ -n "$PROJECT" ] && printf '%sthe project tried: %s %s%s\n' "$DIM" "$PROJECT" "${VERSION:-}" "$OFF"
 [ "$FAILED" = 0 ] || exit 1
+exit 0
+}

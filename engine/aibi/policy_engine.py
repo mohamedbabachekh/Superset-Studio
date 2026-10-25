@@ -1,18 +1,16 @@
 """What may be done, by whom, to what. Every tool passes through here before it touches anything.
 
-Three questions are answered in this file and nowhere else:
+Two questions are answered in this file and nowhere else:
   · who is asking, and what are they allowed (RBAC, tenant, classification);
   · may this SQL run (one statement, a query, over registered datasets the asker may read, nothing that
-    writes, waits, or reaches outside);
-  · may this generated dbt model be built (the same test, plus no way to run SQL outside its own select).
+    writes, waits, or reaches outside).
 
-The database enforces the same things a second time — a read-only role, a statement timeout, a schema the AI
-cannot create in. Neither layer trusts the other to be enough.
+The database enforces the same things a second time — a read-only role and a statement timeout. Neither
+layer trusts the other to be enough.
 """
 from __future__ import annotations
 
 import fnmatch
-import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -299,48 +297,6 @@ class PolicyEngine:
         has a rule the policy has withdrawn."""
         return (role_name in self.registry.rbac.roles and self.grants(role_name, dataset)
                 and self.role_row_policy(role_name, dataset) is not None)
-
-    # ── generated dbt models ────────────────────────────────────────────────────────────────────────────────
-    _REF = re.compile(r"\{\{\s*ref\(\s*['\"]([A-Za-z0-9_]+)['\"]\s*\)\s*\}\}")
-    _CONFIG = re.compile(r"\{\{\s*config\((.*?)\)\s*\}\}", re.S)
-
-    def validate_dbt_model(self, text: str, identity: Identity) -> SqlVerdict:
-        """A generated model is a config line and one select over ref()s — nothing that runs on its own."""
-        verdict = SqlVerdict(ok=False)
-        policy = self.registry.policies.get("dbt", {})
-        lowered = text.lower()
-        for pattern in policy.get("forbidden_patterns", []):
-            if pattern.lower() in lowered:
-                verdict.problems.append(f"a generated model may not contain `{pattern}`")
-        body = text
-        for config in self._CONFIG.findall(text):
-            keys = set(re.findall(r"(\w+)\s*=", config))
-            extra = keys - {"materialized", "tags"}
-            if extra:
-                verdict.problems.append("config() may only set materialized and tags, not " + ", ".join(sorted(extra)))
-            wanted = re.search(r"materialized\s*=\s*['\"](\w+)['\"]", config)
-            if wanted and wanted.group(1) not in policy.get("generated_materializations", ["table"]):
-                verdict.problems.append(f"materialized='{wanted.group(1)}' is not allowed for a generated model")
-        body = self._CONFIG.sub("", body)
-        body = "\n".join(line for line in body.splitlines() if not line.strip().startswith("--"))
-
-        refs = self._REF.findall(body)
-        for model in dict.fromkeys(refs):
-            dataset = self.registry.dataset_by_relation(None, model)
-            if dataset is None:
-                verdict.problems.append(f"ref('{model}') is not the model of a registered dataset")
-        rendered = self._REF.sub(lambda m: self._relation_for(m.group(1)), body)
-        if "{{" in rendered or "{%" in rendered:
-            verdict.problems.append("a generated model may use ref() and config() only, no other Jinja")
-        if verdict.problems:
-            return verdict
-        inner = self.validate_sql(rendered, identity)
-        inner.ok = not inner.problems
-        return inner
-
-    def _relation_for(self, model: str) -> str:
-        dataset = self.registry.dataset_by_relation(None, model)
-        return dataset.relation if dataset else model
 
     # ── approvals ───────────────────────────────────────────────────────────────────────────────────────────
     def require_approver(self, identity: Identity, target: str, created_by: str) -> None:

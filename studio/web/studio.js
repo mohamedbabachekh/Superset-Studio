@@ -48,6 +48,10 @@ const commands = {
     state.screen = name;
     if (tab && name === 'model') state.modelTab = tab;
     if (tab && name === 'release') state.releaseTab = tab;
+    // « Releases » in the rail names no tab: it leads to the versions, not to where the last deployment was
+    if (name === 'release' && state.releaseTab === 'environments' && (!tab || !act.deployEnabled())) {
+      state.releaseTab = 'versions';
+    }
     commands.redraw();
     if (name === 'model') {
       commands.openAsset(state.modelAsset
@@ -194,6 +198,7 @@ const commands = {
   /** Take a version to another Superset. The engine refuses a version nobody else has approved for that
    *  gate before anything is sent, so this is a button, not a decision. */
   async deploy(version, target, gate, comment = '') {
+    if (!act.deployEnabled()) return;
     state.deploying = true;
     commands.redraw();
     const waiting = toast(`Deploying ${version} to ${target} — importing, repointing, granting, reading back…`,
@@ -273,11 +278,13 @@ const commands = {
         commands.redraw(); }, when: true },
       { where: 'View', label: 'Keyboard shortcuts', keys: '?', run: commands.help, when: true },
       ...[['design', 'Dashboard Builder'], ['ai', 'AI Assistant'], ['model', 'Data Modeling'],
-        ['release', 'Release & Deployment']].map(([screen, label]) => ({
+        ['release', 'Releases']].map(([screen, label]) => ({
         where: 'Go to', label, run: () => commands.screen(screen), when: true })),
-      ...[['versions', 'Version History'], ['validation', 'Validation'], ['environments', 'Environments'],
-        ['releases', 'Releases']].map(([tab, label]) => ({
-        where: 'Release', label, run: () => commands.screen('release', tab), when: true })),
+      // « Environments » is where a version is deployed elsewhere: parked in v1, offered only when it is on
+      ...[['versions', 'Version History', true], ['validation', 'Validation', true],
+        ['environments', 'Environments', act.deployEnabled()], ['releases', 'Releases', true]]
+        .map(([tab, label, when]) => ({
+          where: 'Release', label, run: () => commands.screen('release', tab), when })),
       ...act.rows().flatMap(row => row.slots.map(place => ({
         where: 'Chart', label: act.title(place.id), run: () => commands.select(place.id), when: true }))),
       ...free.map(slot => ({ where: 'Free slot', label: `Add a ${slot.purpose} on ${slot.slot}`,
@@ -295,9 +302,8 @@ const commands = {
       return;
     }
     window.open(api.packageUrl(latest.version), '_blank', 'noopener');
-    toast(`Downloading ${latest.package} — the immutable package of version ${latest.version}. `
-      + 'Importing it elsewhere is the deployment service\u2019s, and PROD still needs a second person.',
-    { seconds: 9 });
+    toast(`Downloading ${latest.package} — the immutable package of version ${latest.version}.`,
+      { seconds: 9 });
   },
 
   async discard() {
@@ -313,13 +319,13 @@ const commands = {
     }
   },
 
-  /** Open a governed dataset on the Data Modeling screen: its columns, its dbt model, its tests. Neither
-   *  call reads a row of it — one is the registry's metadata, the other is dbt's own graph. */
+  /** Open a governed dataset on the Data Modeling screen: its columns and the metrics valid on it. Neither
+   *  call reads a row of it — both are the registry's metadata. */
   async openAsset(dataset) {
     if (!dataset) return;
     state.screen = 'model';
     state.modelAsset = dataset;
-    if (!['datasets', 'metrics', 'lineage', 'tests'].includes(state.modelTab)) state.modelTab = 'overview';
+    if (!['datasets', 'metrics'].includes(state.modelTab)) state.modelTab = 'overview';
     commands.redraw();
     if (state.schema[dataset] === undefined) {
       try {

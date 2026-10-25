@@ -2,7 +2,9 @@
 
 **For a session that will rebuild this kit and add to it.** It assumes nothing: what the repository is, what
 every file does, how to run it, what has already been measured and must not be re-broken, what is unfinished,
-and where the freedom is. Written 2026-10-19 against commit `c69bdd1`.
+and where the freedom is. Written 2026-10-19 against commit `c69bdd1`; brought up to date on 2026-10-24 for
+wave 1 of [ADR 0027](docs/adr/0027-copilot-first-v1.md), which narrows the engine's v1 to one loop — ask, see it
+live in Superset, change it in words, submit, approve — as **a pilot on demo data**.
 
 Everything here was built and verified on a running kit. Where a statement comes from a measurement, it says so
 — those are the expensive ones.
@@ -21,13 +23,14 @@ It has two layers.
 | Layer | What it is | In a bundle? |
 |---|---|---|
 | **The kit** | Superset + the drivers, the branding, the seeded connections, the scheduled refresh, the installer, the bundle builder | **yes** — this is what ships |
-| **The AI BI engine** (`engine`, `docker-compose.ai-bi.yaml`) | an optional overlay: a governed pipeline that turns a written request into a reviewed dashboard, with registries, dbt, policies, audit and a Superset extension | **not yet** — `build-devkit-bundle.sh` does not carry its image |
+| **The AI BI engine** (`engine`, `docker-compose.ai-bi.yaml`) | an optional overlay: a governed pipeline that turns a written request into a reviewed dashboard, with registries, policies, audit, a Superset extension and two pages inside Superset (Projects, the Studio). A pilot on synthetic CEM data | **not yet** — `build-devkit-bundle.sh` does not carry its image |
 
 The kit starts without the engine, and the engine never edits the kit's `docker-compose.yaml`.
 
 **Origin.** It lived in the SharpSight monorepo at `tools/superset-devkit` until 2026-10-03, when it was lifted
-out so it could be versioned and shipped on its own. **That monorepo copy is stale.** Git here is **local only
-— there is no remote and none is wanted.**
+out so it could be versioned and shipped on its own. **That monorepo copy is stale.** This checkout has one
+remote, `studio` (GitHub, `Superset-Studio`), whose pull requests were merged into `main`; nothing is pushed
+without the owner asking.
 
 ---
 
@@ -46,7 +49,8 @@ On first start it already holds: **Dev kit store** (its own PostgreSQL), **CEM l
 The engine, when you want it:
 
 ```bash
-bash ai-bi.sh demo              # a written request → a dashboard awaiting review, through 22 steps
+bash ai-bi.sh start             # the engine; with no argument at all, ai-bi.sh prints its commands and starts nothing
+bash ai-bi.sh demo              # a written request → a dashboard awaiting review
 bash ai-bi.sh where             # where to look in Superset for what the engine knows
 bash ai-bi.sh test              # its test suite
 ```
@@ -59,7 +63,7 @@ Full instructions: [`README.md`](README.md) for the kit, [`docs/ai-bi.md`](docs/
 
 ~130 tracked files, ~20 000 lines. Nothing is vestigial; this is what each piece is for.
 
-### The kit itself (the root, `kit/` — `kit/superset/` is what the image carries flat in `/app/pythonpath` — and `governance/dbt/cem_to_mart.py`)
+### The kit itself (the root, and `kit/` — `kit/superset/` is what the image carries flat in `/app/pythonpath`)
 
 | File | Lines | Its job |
 |---|---|---|
@@ -70,7 +74,7 @@ Full instructions: [`README.md`](README.md) for the kit, [`docs/ai-bi.md`](docs/
 | `kit/superset/devkit_drivers.py` | 78 | makes Oracle and SQL Server *exist* at all (§6) |
 | `kit/superset/devkit_forms.py` | 79 | gives both the « host, port, user, password » dialog |
 | `kit/superset/yacht_dialect.py` | 297 | a SQLAlchemy dialect over the CEM's JDBC driver, so SQL Lab queries the cluster live |
-| `governance/dbt/cem_to_mart.py` | 294 | lands a CEM query in the kit's own database (the production pattern, in miniature) |
+| `kit/superset/cem_to_mart.py` | 294 | lands a CEM query in the kit's own database (the production pattern, in miniature) |
 | `kit/superset/devkit_seed.py` | 149 | creates the two connections and three saved queries on every start, idempotently |
 | `kit/superset/devkit_refresh.py` | 583 | the scheduled refresh: replays recorded dashboard requests so an open hits cache |
 | `kit/superset/sharpsight_translations.py` | 115 | compiles the French `.mo`/`.json` the base image does not ship |
@@ -95,18 +99,19 @@ Full instructions: [`README.md`](README.md) for the kit, [`docs/ai-bi.md`](docs/
 
 | Area | Files | What it holds |
 |---|---|---|
-| entry | `main.py` (610), `cli.py` (262), `ai-bi.sh` (143) | the API and the command surface: `demo`, `request`, `validate`, `commit`, `approve`, `discard`, `person`, `people`, `where`, `check-adapter`, `compatibility`, `audit`, `test` |
-| the run | `pipeline.py` (521), `planner.py` (177), `lifecycle.py` (702) | a request → a plan → a specification → Superset; ten quality gates; the `.ssbi` package |
-| agents | `dashboard_agent.py` (569), `chart_agent.py` (331), `dataset_agent.py`, `semantic_agent.py`, `sql_agent.py`, `dbt_agent.py` | each step of the generation |
+| entry | `main.py`, `cli.py`, `ai-bi.sh` | the API and the command surface: `start`, `demo`, `where`, `test`, `e2e`, `audit`, `people`, `person`, `check-adapter`, `compatibility`, `discard` — and `request`, `validate`, `commit`, `approve` as the audited break-glass path. `ai-bi.sh` with no argument prints help. `deploy`, `targets`, `deployments`, `run-target` are parked behind `AIBI_DEPLOY_ENABLED=true` |
+| the run | `pipeline.py`, `planner.py`, `lifecycle.py` | a request → a plan → a specification → Superset; ten quality gates; the `.ssbi` package; one lock per project |
+| agents | `dashboard_agent.py`, `chart_agent.py`, `dataset_agent.py`, `semantic_agent.py`, `sql_agent.py` | each step of the generation |
+| data | `sql/bootstrap.sql`, `sql/mart_cem_qoe_daily.sql`, `data_checks.py` | the synthetic extract and the governed mart, built in SQL at each start with `region_iso`; the 31 data checks that replaced the transformation tool's tests |
 | Superset | `superset_adapter.py` (388), `superset_view.py` (616), `adapter_check.py` (147) | everything that talks to Superset's REST API, and the check that drives the roads a generation does not take |
 | governance | `policy_engine.py` (348), `registry.py` (251), `audit.py` (149), `people.py` (127) | policies, the registries, the audit record, accounts and roles |
 | validation | `validation_agent.py` (477), `visual_qa_agent.py` (527) | 220 checks, and a screenshot read back |
-| the seam | `llm.py` (43) | **where a language model plugs in.** The planner is deterministic today and produces the same `Requirement` structure a model would |
+| the seam | `llm.py` | **where a language model plugs in** — for a new request only, so far; the Studio's copilot is deterministic and ignores it. ADR 0027 makes the copilot a model returning a checked plan (*planned*) |
 | tests | `tests/` (12 files, 2 400 lines) | run with `bash ai-bi.sh test` |
 
 `governance/registry/` (19 files) is the governed vocabulary: datasets, metrics, six templates, policies, RBAC, design
-tokens, the lexicon, the compatibility matrix, the approved visualizations. `governance/dbt/` (16 files) is a real dbt
-project — staging, intermediate, marts, seeds, macros, tests — with a branch for AI-generated models.
+tokens, the lexicon, the compatibility matrix, the approved visualizations.
+dbt was removed on 2026-10-24 because it transformed only demo rows and slowed every generation that used it ([ADR 0027](docs/adr/0027-copilot-first-v1.md)); its models are plain SQL in `engine/sql/` now.
 `studio/extension/` (14 files) is `sharpsight-bi.supx`: a panel in SQL Lab, its backend API, and a build whose
 checksum is recorded and verified before Superset is allowed to load it. `studio/addon/` is the configuration
 layer the overlay mounts — and, since 2026-10-19, the two pages SharpSight serves inside Superset: the
@@ -123,10 +128,10 @@ builder of the revised brief's sections 46 to 60.
 | [`docs/building-a-bundle.md`](docs/building-a-bundle.md) | 155 | you are shipping |
 | [`docs/connecting-sharpsight.md`](docs/connecting-sharpsight.md) | 119 | you need the platform's dashboards and mart |
 | [`docs/cem.md`](docs/cem.md) | 77 | you are pointing it at the cluster |
-| [`docs/ai-bi.md`](docs/ai-bi.md) | **747** | you are touching the engine; §9 is everything not built |
+| [`docs/ai-bi.md`](docs/ai-bi.md) | ~860 | you are touching the engine; §9 is everything not built |
 | [`docs/superset-studio.md`](docs/superset-studio.md) | 337 | the AI Visual Builder of the V3 brief, read against this kit — and, §11, what of it is built |
 | [`docs/spec-v3-coverage.md`](docs/spec-v3-coverage.md) | 168 | **what of the brief is built and what is not** — all sixty sections, each with its reason |
-| [`docs/adr/`](docs/adr/) | 21 files | every decision this architecture rests on: what was true, what was decided, what follows |
+| [`docs/adr/`](docs/adr/) | 27 files | every decision this architecture rests on: what was true, what was decided, what follows — [ADR 0027](docs/adr/0027-copilot-first-v1.md) is v1 |
 | [`docs/design-system.md`](docs/design-system.md) | 121 | the Studio's tokens, components and rules — and where it departs from the references it was drawn against |
 | [`CHANGELOG.md`](CHANGELOG.md) | 270 | what each bundle changed, 20260927 → 20261016 |
 | `SharpSight_BI_Studio_Spec_Updated.md` | — | the owner's brief the engine implements (sections 18–32 are the factory) |
@@ -157,8 +162,9 @@ builder of the revised brief's sections 46 to 60.
 
 Volumes: `devkit-db`, `devkit-home`, `devkit-cem`, `devkit-certs`. `install.sh --erase` deletes only these.
 
-The overlay adds: `sharpsight-ai-bi` (the engine), `dbt-runner` (builds the governed models at each start),
-`aibi-db-init`, `aibi-superset-init`, and volumes `aibi-state`, `aibi-dbt-prod`, `aibi-dbt-docs`.
+The overlay adds: `sharpsight-ai-bi` (the engine), `aibi-db-init` (the warehouse roles and schemas, and the
+governed mart built in SQL at each start), `aibi-superset-init`, and the volume `aibi-state`. Started with
+`bash ai-bi.sh start`.
 
 ---
 
@@ -227,14 +233,19 @@ Three independent roads, all in [`docs/connecting-sharpsight.md`](docs/connectin
 ## 8 · Where it stands, and what is owed
 
 **Verified** (dates in `CHANGELOG.md`): the kit installs, upgrades and ships; both platform dashboards import
-and render (115 and 77 charts); the CEM answers on both roads; the engine's demo runs end to end with 220
-checks, a screenshot, a git commit and a review status.
+and render (115 and 77 charts); the CEM answers on both roads; the engine's demo ran end to end with 220
+checks, a screenshot, a git commit and a review status (before wave 1). The re-audit of 2026-10-24 — five real
+accounts, live — is the newest measurement, and [ADR 0027](docs/adr/0027-copilot-first-v1.md) holds its
+findings and v1's bar.
 
 **Not done** — the full list with reasons is [`docs/ai-bi.md` §9](docs/ai-bi.md); the ones that matter to a
 rebuild:
 
-- **No language model.** `aibi/llm.py` is the seam; the deterministic planner already exercises every guard one
-  will meet.
+- **v1's loop is not built yet.** No dashboard can be created without a terminal, the copilot is a
+  deterministic reader (15 of 27 on free text), and an applied edit took 120 s to appear. ADR 0027 is the plan;
+  wave 1 laid its foundations (tolerant store reads, the requester as owner, one lock per project, the
+  transformation tool removed, deployment parked, `ai-bi.sh` help, an isolated e2e).
+- **Demo data only.** The registry covers the synthetic CEM mart; a business go-live needs a real extract.
 - **The engine is not in the offline bundle.** `build-devkit-bundle.sh` does not carry its image.
 - **The image tag never moves** (`sharpsight-superset-devkit:1.0.0`) though its contents change — `install.sh`
   works around it by remembering the images archive's checksum. A rebuild should give the image a real version.
@@ -243,15 +254,15 @@ rebuild:
 - **Brand values live in three places** kept alike by hand (`kit/superset/superset_config.py`,
   `governance/registry/design/tokens.yaml`, the sign-in template `kit/superset/templates/head_custom_extra.html`). One source
   would be better.
-- **Three decisions are the owner's**, not ours: whether a hand-made layout in Superset should survive a commit;
-  how a project in UAT/PROD gets a next version in a kit with one Superset; whether a developer may query in SQL
-  Lab at all.
+- **Decisions the owner took on 2026-10-24** are ADR 0027: hand edits in Superset are kept, not set back; one
+  approver, someone other than the requester by default; one Superset, so deployment is parked. Still open:
+  whether a developer may query in SQL Lab at all.
 
 ---
 
 ## 9 · How work is done here
 
-- **Git is local. No remote, ever.** Commit messages say what changed and why, in prose.
+- **Nothing is pushed unless the owner asks.** Commit messages say what changed and why, in prose.
 - **Verify by running**, never by reading. Every claim in these documents came from a command whose output was
   read. A screenshot is looked at, not assumed.
 - **Secrets never enter the repository**: `.env`, `cem.env`, the Yacht jar and any mart dump are ignored. A

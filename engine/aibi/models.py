@@ -76,7 +76,7 @@ class DatasetDef(Strict):
     project: Optional[str] = None
     derived_from: list[str] = Field(default_factory=list)
     environment: Literal["prod", "dev"] = "prod"
-    # where it physically is — read from the dbt manifest, never typed by hand
+    # where it physically is: the schema half of the `relation` its registry file names (registry.py)
     db_schema: Optional[str] = None
 
     def label(self, column: str) -> str:
@@ -98,7 +98,6 @@ class DatasetDef(Strict):
 class MetricLineage(Strict):
     datasets: list[str]
     columns: list[str]
-    dbt_models: list[str] = Field(default_factory=list)
 
 
 class MetricDef(Strict):
@@ -422,28 +421,6 @@ class DashboardSpec(Strict):
         return seen
 
 
-# ── a transformation the AI proposes ────────────────────────────────────────────────────────────────────────
-class JoinPlan(Strict):
-    dataset: str
-    model: str
-    on: list[str]
-    add_columns: list[str]
-
-
-class ModelPlan(Strict):
-    """A generated dbt model, as a plan. The SQL is rendered from this by a fixed template; a language model
-    proposing a transformation proposes one of these, never a file."""
-    name: str
-    dataset_id: str
-    description: str
-    base_dataset: str
-    base_model: str
-    columns: list[str]
-    joins: list[JoinPlan]
-    grain: list[str]
-    reason: str
-
-
 # ── validation ──────────────────────────────────────────────────────────────────────────────────────────────
 Category = Literal["data", "sql", "bi", "security", "performance", "visual", "specification"]
 Status = Literal["pass", "warn", "fail", "skipped"]
@@ -526,6 +503,8 @@ class RunRecord(Strict):
     error: Optional[str] = None
     # the quality gate the run left its project at (section 31): READY_FOR_REVIEW, VALIDATION_FAILED, …
     quality_gate: Optional[str] = None
+    # as on ProjectVersion: 1 when the store wrote it, 0 for a record from before
+    schema_version: int = 0
 
 
 class Approval(Strict):
@@ -581,7 +560,6 @@ class ProjectVersion(Strict):
     # every gate it went through, in order: who moved it, when, and why
     history: list[StatusChange] = Field(default_factory=list)
     git_commit: Optional[str] = None
-    dbt_commit: Optional[str] = None
     superset_asset_version: Optional[str] = None
     dataset_versions: dict[str, str] = Field(default_factory=dict)
     metric_versions: dict[str, str] = Field(default_factory=dict)
@@ -596,6 +574,9 @@ class ProjectVersion(Strict):
     # the versions it was built and validated with: this service, and the BI engine it was made in
     built_with: dict[str, Any] = Field(default_factory=dict)
     approvals: list[Approval] = Field(default_factory=list)
+    # the shape this record was written in: the store stamps 1 on every record it writes (store.py), and a
+    # record written before it did reads as 0
+    schema_version: int = 0
 
     @model_validator(mode="before")
     @classmethod

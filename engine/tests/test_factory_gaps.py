@@ -159,9 +159,9 @@ def test_a_version_in_the_specification_is_a_version_number():
 
 # ── the two tools ───────────────────────────────────────────────────────────────────────────────────────────
 def _toolbox(registry, policy, tmp_path) -> Toolbox:
-    return Toolbox(registry=registry, policy=policy, gateway=None, dbt=None, git=None, superset=None, store=None,
+    return Toolbox(registry=registry, policy=policy, gateway=None, git=None, superset=None, store=None,
                    audit=AuditLog(tmp_path / "audit"), visual=None, state_dir=tmp_path, bi_database_name="BI",
-                   bi_database_uri="", superset_public_url="", dbt_dev_schema="bi_dev")
+                   bi_database_uri="", superset_public_url="")
 
 
 def _ctx(policy, user="dev.user", project_id=None) -> ToolContext:
@@ -325,7 +325,7 @@ def _dependencies(registry, policy, **changes):
     return [c.detail for c in report.failures]
 
 
-def test_every_dependency_is_followed_down_to_the_dbt_model(registry, policy):
+def test_every_dependency_is_followed_down_to_the_table(registry, policy):
     assert _dependencies(registry, policy) == []
     assert _dependencies(registry, policy, on_dashboard=[]) == ["chart 11 is not on the dashboard"]
     assert "not on « Another »" in _dependencies(registry, policy, connection="Another")[0]
@@ -366,12 +366,12 @@ def test_a_direct_address_serves_the_dashboard_to_its_audience_and_nothing_else(
     assert Toolbox.direct_problems(role) == ["dataset was served (200)"]
 
 
-def test_export_and_direct_access_are_two_checks_of_the_report(with_generated, policy):
+def test_export_and_direct_access_are_two_checks_of_the_report(registry, policy):
     from aibi.data_gateway import QueryLog
 
     spec = DashboardSpec(dashboard={"id": "t", "template": "executive", "title": "T"}, components=[
         {"slot": "kpi_1", "type": "big_number", "metric": "cem.qoe_score", "dataset": "cem.qoe_daily"}])
-    agent = ValidationAgent(with_generated, policy, SqlAgent(), store=None)
+    agent = ValidationAgent(registry, policy, SqlAgent(), store=None)
     refused = {"status": 401, "to_sign_in": False, "refused": True}
 
     def checks(**access):
@@ -474,7 +474,7 @@ def test_the_audit_record_names_metrics_visual_qa_and_the_commit(tmp_path):
 def test_the_matrix_covers_a_version_by_its_prefix(registry):
     assert compatibility.covers("6.1", "6.1.0") and compatibility.covers("16", "16.4")
     assert not compatibility.covers("6.1", "6.10.0") and not compatibility.covers("6.1", "6.2.0")
-    running = {"superset": "6.1.0", "dbt_core": "1.12.5", "dbt_postgres": "1.11.0", "python": "3.12.11",
+    running = {"superset": "6.1.0", "python": "3.12.11",
                "postgresql": "16.4", "playwright": "1.63.0", "sqlglot": "27.29.0",
                "superset_extensions": "6.1.0", "superset_studio": "6.1.0"}
     good = compatibility.report(registry.compatibility, "0.3.0", running)

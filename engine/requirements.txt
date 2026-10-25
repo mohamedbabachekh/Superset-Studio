@@ -8,12 +8,11 @@ requests==2.34.2
 prison==0.2.1
 sqlglot==27.29.0
 psycopg2-binary==2.9.13
-# dbt 1.10 announces at every run that it is no longer patched; 1.12 is the supported line.
-dbt-core==1.12.5
-dbt-postgres==1.11.0
 playwright==1.63.0
 Pillow==11.3.0
 pytest==8.4.2
+# FastAPI's TestClient, with which the engine's tests call its routes in process (it needs httpx and says so).
+httpx==0.28.1
 # A language model is OPTIONAL and off by default (AIBI_LLM_PROVIDER=none calls nobody). Install the one SDK
 # for the provider a deployment chooses — neither is needed to build, ship or run the kit offline:
 #   claude  → pip install anthropic

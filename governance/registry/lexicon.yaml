@@ -27,7 +27,7 @@ intents:
     phrases: [volume over time, volume trend, area chart, cumulative trend]
   geo:
     purpose: geo
-    phrases: [geographic view, geographical view, geographic, geography, map, territorial view]
+    phrases: [geographic view, geographical view, geographic, geography, map, territorial view, carte, vue géographique]
   detail:
     purpose: detail
     phrases: [detail table, details, detail, table of]
@@ -40,7 +40,7 @@ brands:
 # words that name a column. Checked as whole words, longest first.
 dimensions:
   date: [date, daily, day, days]
-  region: [region, regional, regions]
+  region: [region, regional, regions, région, régions, régional, régionale]
   rat: [rat, radio access technology, technology, technologies]
   site_id: [site, sites]
 

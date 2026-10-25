@@ -68,6 +68,11 @@ class SupersetAdapter:
         self.timeout = timeout
         self._session: Optional[requests.Session] = None
 
+    @property
+    def username(self) -> str:
+        """The service account's name: the engine's own, never a person's."""
+        return self._username
+
     # ── authentication ──────────────────────────────────────────────────────────────────────────────────────
     def login(self) -> None:
         session = requests.Session()
@@ -120,7 +125,8 @@ class SupersetAdapter:
     # missing that exists, and a clean-up would never see a stale one. Each of these is one the resource's API
     # accepts (`id` is refused for row-level rules), and Superset adds the primary key as the tie-breaker.
     ORDER_BY = {"rowlevelsecurity": "name", "dataset": "table_name", "database": "database_name",
-                "dashboard": "dashboard_title", "security/roles": "name", "security/users": "username"}
+                "dashboard": "dashboard_title", "security/roles": "name", "security/users": "username",
+                "chart": "slice_name"}
 
     def _list(self, resource: str, filters: list[dict[str, Any]], columns: Optional[list[str]] = None) -> list[dict]:
         """EVERY entry that matches, page after page. A first page only is a silent truncation: a read-back
@@ -246,6 +252,26 @@ class SupersetAdapter:
     def find_dashboards(self, title: str) -> list[dict[str, Any]]:
         return self._list("dashboard", [{"col": "dashboard_title", "opr": "eq", "value": title}])
 
+    def dashboard_owner_ids(self, dashboard_id: int) -> list[int]:
+        return sorted(owner["id"] for owner in (self.get_dashboard(dashboard_id) or {}).get("owners") or [])
+
+    def set_dashboard_owners(self, dashboard_id: int, user_ids: list[int]) -> list[int]:
+        """Who owns a dashboard, set and read back. An owner opens an UNPUBLISHED dashboard that is granted to
+        roles (security/manager.py:2694, Superset 6.1), which no role does until it is published: that is how
+        the person who asked for a draft, and those who review it, see it before its audience does."""
+        self.update_dashboard(dashboard_id, {"owners": sorted(set(user_ids))})
+        return self.dashboard_owner_ids(dashboard_id)
+
+    def editors(self, dashboard_id: int) -> dict[str, Any]:
+        """Who last changed the dashboard and each of its charts, by Superset user id. A chart's own GET does
+        not carry `changed_by` in 6.1 (measured 2026-10-24); its list does, so the charts are read as a list
+        filtered on the dashboard."""
+        dashboard = self.get_dashboard(dashboard_id) or {}
+        charts = self._list("chart", [{"col": "dashboards", "opr": "rel_m_m", "value": dashboard_id}],
+                            columns=["id", "slice_name", "changed_by.id"])
+        return {"dashboard": ((dashboard.get("changed_by") or {}).get("id")),
+                "charts": {c["id"]: (c.get("changed_by") or {}).get("id") for c in charts}}
+
     def dashboard_charts(self, dashboard_id: int) -> list[dict[str, Any]]:
         return self._request("GET", f"/api/v1/dashboard/{dashboard_id}/charts").get("result", [])
 
@@ -359,6 +385,13 @@ class SupersetAdapter:
 
     def list_accounts(self) -> list[dict[str, Any]]:
         return self._list("security/users", [])
+
+    def account_id(self, username: str) -> Optional[int]:
+        """The Superset user id of one account, by its exact name; None when Superset has no such account.
+        The list filter is a match, not an equality on every backend, so the name is compared again here."""
+        found = [a for a in self._list("security/users", [{"col": "username", "opr": "eq", "value": username}])
+                 if a.get("username") == username]
+        return found[0]["id"] if len(found) == 1 else None
 
     def set_account_roles(self, user_id: int, role_ids: list[int]) -> None:
         self._request("PUT", f"/api/v1/security/users/{user_id}", json={"roles": role_ids})
