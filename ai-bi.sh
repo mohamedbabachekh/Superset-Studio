@@ -208,10 +208,12 @@ rand() { openssl rand -hex 24; }
 OLDER_WRITER_SECRET="AIBI_D""BT_DEV_PASSWORD"
 added=0
 for name in AIBI_API_TOKEN AIBI_BUILDER_PASSWORD AIBI_RECORDS_WRITER_PASSWORD AIBI_READER_PASSWORD \
-            AIBI_RECORDS_READER_PASSWORD AIBI_SUPERSET_PASSWORD AIBI_SUPERSET_GATEWAY_TOKEN; do
+            AIBI_RECORDS_READER_PASSWORD AIBI_SUPERSET_PASSWORD AIBI_SUPERSET_GATEWAY_TOKEN AIBI_ASSERTION_KEY; do
   grep -qE "^${name}=.+" .env && continue
   value=""
   [ "$name" = AIBI_RECORDS_WRITER_PASSWORD ] && value="$(env_value "$OLDER_WRITER_SECRET")"
+  # the key Superset signs each person's assertion with (ADR 0027, S2): 32 random bytes, a whole HMAC-SHA256 key
+  [ "$name" = AIBI_ASSERTION_KEY ] && value="$(openssl rand -hex 32)"
   [ -n "$value" ] || value="$(rand)"
   if grep -qE "^${name}=" .env; then
     # the line is there, empty (a .env made from today's .env.example): fill it where it stands

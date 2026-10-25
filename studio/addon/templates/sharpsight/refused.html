@@ -1,0 +1,111 @@
+{#
+  A page SharpSight refuses, answered as a page: Superset's own template and application — which draw the top
+  bar — and below it, what happened and whom to ask (ADR 0027). Never Superset's raw JSON « Issue 1011 », and
+  never a page that leaves Superset: the person keeps the bar, and can go anywhere else they may from it.
+
+  Rendered by studio/addon/sharpsight_bi.py with the status of the refusal (403, or the engine's own 401 or
+  403, or 404 for a project name that cannot be one), so a script or a probe reading the status still reads
+  the truth. Whom to ask is read from rbac.yaml: the users whose role holds access.manage, and a Superset
+  administrator — never a name written here.
+
+  The colours follow Superset's theme: its tokens when the theme sets them, and its dark mode by the same rule
+  Superset's own page uses (the `superset-theme-mode` it keeps, then the system's preference).
+#}
+{% extends "superset/spa.html" %}
+
+{% block body %}
+  {% set tokens = theme_tokens | default({}) %}
+  <style id="sharpsight-page-style">
+    html, body { height: auto !important; }
+    #app, #app > div, #app > div > div { height: auto !important; min-height: 0 !important; flex: none !important; }
+    #sharpsight-refused {
+      --ss-bg: {{ tokens.colorBgContainer | default('#FFFFFF') }};
+      --ss-text: {{ tokens.colorText | default('#1F2430') }};
+      --ss-muted: {{ tokens.colorTextSecondary | default('#5B6472') }};
+      --ss-border: {{ tokens.colorBorderSecondary | default('#E3E6EC') }};
+      --ss-accent: {{ tokens.colorWarning | default('#C27A00') }};
+      --ss-link: {{ tokens.colorPrimary | default('#0972BC') }};
+      max-width: 720px; margin: 48px auto; padding: 0 16px 64px;
+      font-family: {{ tokens.fontFamily | default('Inter, sans-serif') }};
+      color: var(--ss-text);
+    }
+    #sharpsight-refused.ss-dark {
+      --ss-bg: #1F2430; --ss-text: #E8EAF0; --ss-muted: #A9B0BD; --ss-border: #343A48; --ss-link: #5AA9E6;
+    }
+    #sharpsight-refused .ss-card {
+      background: var(--ss-bg); border: 1px solid var(--ss-border); border-left: 4px solid var(--ss-accent);
+      border-radius: 10px; padding: 24px 28px;
+    }
+    #sharpsight-refused h1 { font-size: 20px; font-weight: 600; margin: 0 0 12px; }
+    #sharpsight-refused p { margin: 0 0 12px; line-height: 1.55; }
+    #sharpsight-refused .ss-muted { color: var(--ss-muted); font-size: 13px; }
+    #sharpsight-refused .ss-ask { margin: 16px 0 0; padding: 12px 14px; border-radius: 8px;
+      background: rgba(127, 127, 127, 0.08); }
+    #sharpsight-refused a { color: var(--ss-link); }
+    #sharpsight-refused code { font-size: 12px; }
+  </style>
+  <div id="app" data-bootstrap="{{ bootstrap_data }}"></div>
+  <main id="sharpsight-refused" data-status="{{ sharpsight_status }}" data-user="{{ sharpsight_user }}"
+        role="alert" aria-live="polite">
+    <div class="ss-card">
+      {% if sharpsight_french %}
+        <h1>{% if sharpsight_status == 404 %}Page introuvable{% else %}Accès non autorisé{% endif %}</h1>
+      {% else %}
+        <h1>{% if sharpsight_status == 404 %}Not found{% else %}Not allowed{% endif %}</h1>
+      {% endif %}
+      <p>{{ sharpsight_sentence }}</p>
+      {% if sharpsight_detail %}
+        <p class="ss-muted">{{ sharpsight_detail }}</p>
+      {% endif %}
+      {% if sharpsight_status != 404 %}
+        <div class="ss-ask">
+          {% if sharpsight_french %}
+            Pour obtenir l’accès, demandez à
+            {% if sharpsight_ask %}{% for name in sharpsight_ask %}<strong>{{ name }}</strong>{% if not loop.last %}, {% endif %}{% endfor %}
+            (qui gère les rôles SharpSight) ou à {% endif %}un administrateur de Superset de vous donner le rôle
+            SharpSight qui convient. Vous êtes connecté en tant que <code>{{ sharpsight_user }}</code>.
+          {% else %}
+            To get access, ask
+            {% if sharpsight_ask %}{% for name in sharpsight_ask %}<strong>{{ name }}</strong>{% if not loop.last %}, {% endif %}{% endfor %}
+            (who manages SharpSight's roles) or {% endif %}a Superset administrator for the SharpSight role you
+            need. You are signed in as <code>{{ sharpsight_user }}</code>.
+          {% endif %}
+        </div>
+      {% endif %}
+      <p class="ss-muted" style="margin: 16px 0 0;">
+        <a href="/superset/welcome/">{% if sharpsight_french %}Retour à l’accueil{% else %}Back to the home page{% endif %}</a>
+        · {% if sharpsight_french %}Pilote sur données de démonstration{% else %}Pilot on demo data{% endif %}
+        · HTTP {{ sharpsight_status }}
+      </p>
+    </div>
+  </main>
+{% endblock %}
+
+{% block tail_js %}
+  {{ super() }}
+  <script nonce="{{ macros.get_nonce() }}">
+    // Superset's dark mode, by the rule its own page applies before its application loads — only where the
+    // kit's theme has one.
+    {% if dark_theme_bg %}(function () {
+      try {
+        var mode = localStorage.getItem('superset-theme-mode');
+        var dark = mode === 'dark' || (mode !== 'default' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        if (dark) document.getElementById('sharpsight-refused').classList.add('ss-dark');
+      } catch (e) {}
+    })();{% endif %}
+    // Leaving by one of the bar's own links: Superset's application changes the address without loading a page.
+    (function () {
+      function leave() {
+        if (location.pathname.indexOf('/sharpsight/') === 0) return;
+        ['sharpsight-refused', 'sharpsight-page-style'].forEach(function (id) {
+          var el = document.getElementById(id); if (el) el.remove();
+        });
+      }
+      ['pushState', 'replaceState'].forEach(function (name) {
+        var original = history[name];
+        history[name] = function () { var done = original.apply(this, arguments); leave(); return done; };
+      });
+      window.addEventListener('popstate', leave);
+    })();
+  </script>
+{% endblock %}

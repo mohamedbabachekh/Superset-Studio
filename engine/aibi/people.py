@@ -4,8 +4,10 @@ The engine grants a dashboard to ROLES (tools.apply_superset_access). A role ope
 holds it, and who holds what is written in one place — governance/registry/security/rbac.yaml, standing in for the
 portal's RBAC. This module carries that to Superset's accounts, and only that:
 
-  · `sync`   every account whose name is a user of rbac.yaml is given exactly the SharpSight roles that user
-             has there, no more and no fewer; an account that is NOT in rbac.yaml loses any it holds. Whatever
+  · `sync`   first, every SharpSight role of rbac.yaml (`superset_roles`) is made to exist in Superset — the
+             addon grants SharpSight's pages to them, and not to Alpha or Gamma (ADR 0027). Then every
+             account whose name is a user of rbac.yaml is given exactly the SharpSight roles that user has
+             there, no more and no fewer; an account that is NOT in rbac.yaml loses any it holds. Whatever
              else an account holds in the BI engine (its base role, an admin's rights) is left alone.
   · `create` an account for a user of rbac.yaml that has none yet, with the engine's base role and its
              SharpSight roles, and a password shown ONCE to whoever asked, never stored and never logged.
@@ -72,8 +74,23 @@ class People:
     def _is_engines_own(self, username: str) -> bool:
         return username == self.service_account or username.startswith("sharpsight-probe-")
 
+    def declared_roles(self) -> list[str]:
+        """rbac.yaml's `superset_roles`, with every role a user here would be given: one list, so that a role
+        somebody holds is never missing from Superset because the list forgot it."""
+        held = {role for username in self.registry.rbac.users for role in self.engine_roles(username)}
+        return sorted(set(self.registry.rbac.superset_roles) | held)
+
+    def ensure_roles(self) -> list[str]:
+        """Every SharpSight role exists in Superset, held by somebody or not yet: Superset's addon grants
+        SharpSight's pages to these roles (ADR 0027, not to Alpha and Gamma), and a grant to a role that does
+        not exist is a grant to nobody. Returns the roles, as Superset now has them."""
+        for name in self.declared_roles():
+            self.superset.ensure_role(name)
+        return self.declared_roles()
+
     def sync(self, identity: Identity, request_id: str) -> dict[str, Any]:
         self.policy.require(identity, "access.manage")
+        roles = self.ensure_roles()
         changed, unchanged = [], []
         accounts = {a["username"]: a for a in self.superset.list_accounts()}
         for username, account in sorted(accounts.items()):
@@ -100,8 +117,9 @@ class People:
                          if body.type == "human" and u not in accounts and self.engine_roles(u))
         self.audit.record(action="people:sync", user=identity.user, request_id=request_id, actor="human",
                           superset_assets=[{"type": "account", "action": "roles set", **c} for c in changed],
-                          detail={"changed": len(changed), "unchanged": len(unchanged), "without_an_account": missing})
-        return {"changed": changed, "unchanged": unchanged, "without_an_account": missing}
+                          detail={"changed": len(changed), "unchanged": len(unchanged), "without_an_account": missing,
+                                  "roles": roles})
+        return {"changed": changed, "unchanged": unchanged, "without_an_account": missing, "roles": roles}
 
     def create(self, identity: Identity, username: str, request_id: str) -> dict[str, Any]:
         self.policy.require(identity, "access.manage")

@@ -20,6 +20,7 @@ folder, and a package is that commit, zipped, with the commit named in its manif
 from __future__ import annotations
 
 import hashlib
+import hmac
 import io
 import json
 import shutil
@@ -46,6 +47,16 @@ _GOVERNANCE_KEYS = ("certified_by", "certification_details", "published", "is_ma
 
 class LifecycleError(Exception):
     pass
+
+
+def _on_record(exc: Exception) -> Exception:
+    """Mark a refusal already written to the audit trail here, so the API's handler does not write it twice
+    (ADR 0027, S7: every refusal is on the record, once)."""
+    try:
+        exc.audited = True  # type: ignore[attr-defined]
+    except AttributeError:
+        pass
+    return exc
 
 
 def _meaningful(value: Any) -> Any:
@@ -450,13 +461,44 @@ class Lifecycle:
                     f"({(record.superset_asset_version or '')[:19]}…): it was changed after validation")
         return None
 
+    def requesters(self, project_id: str, record: ProjectVersion) -> set[str]:
+        """Everyone who asked for this dashboard: whoever created the version, whoever created the project,
+        and whoever owns its draft. None of them is the « someone else » an approval needs by default."""
+        project = self.store.get_project(project_id) or {}
+        draft = project.get("draft") or {}
+        return {name for name in (record.created_by, project.get("created_by"), draft.get("saved_by")) if name}
+
+    @staticmethod
+    def bound(project_id: str, record: ProjectVersion, version: Optional[str], sha256: Optional[str]) -> None:
+        """A decision is taken on what the person was SHOWN (ADR 0027, S4): that version, and the package with
+        that checksum. Anything else is now another decision, and is refused (409) rather than applied to
+        whatever the latest version has become."""
+        if version is not None and record.version != version:
+            raise LifecycleError(f"{project_id} changed since it was shown: version {version} was superseded by "
+                                 f"{record.version}, and only the latest version is decided on. Reload it and "
+                                 "decide again. Nothing was decided.")
+        if sha256 is not None:
+            held = str((record.package or {}).get("sha256") or "")
+            if not held:
+                raise LifecycleError(f"{project_id} {record.version} has no package, so there is no checksum to "
+                                     "decide on. Nothing was decided.")
+            if not hmac.compare_digest(sha256.strip().lower().encode(), held.lower().encode()):
+                raise LifecycleError(f"{project_id} {record.version} is not the package that was shown: its sha256 "
+                                     f"is {held[:12]}…, the decision names {sha256.strip()[:12]}…. Reload it and "
+                                     "decide again. Nothing was decided.")
+
     def promote(self, identity: Identity, project_id: str, target: str, comment: str, confirm: bool,
-                request_id: str) -> ProjectVersion:
+                request_id: str, *, version: Optional[str] = None, sha256: Optional[str] = None,
+                channel: Optional[str] = None) -> ProjectVersion:
+        """Approve the latest version for `target`. `version` and `sha256`, when given, are what the person
+        was shown, and the approval is refused unless they are still the latest version and its package."""
         record = self.store.latest_version(project_id)
         if record is None:
             raise LifecycleError(f"BI project {project_id} has no version to promote")
         try:
-            self.tools.policy.require_approver(identity, target, record.created_by)
+            self.bound(project_id, record, version, sha256)
+            self_approval = self.tools.policy.require_approver(identity, target, record.created_by,
+                                                               self.requesters(project_id, record))
             # the gate before it — or the approval itself, when a promotion was interrupted after it
             needed = {"UAT": ("READY_FOR_REVIEW", "APPROVED_FOR_UAT"), "PROD": ("UAT", "APPROVED_FOR_PROD")}[target]
             if record.status not in needed:
@@ -486,19 +528,26 @@ class Lifecycle:
                 self.package_for(record)        # a version stored before packages were cut at generation
         except (LifecycleError, PolicyError) as exc:
             self.audit.record(action=f"promotion:{target}", user=identity.user, request_id=request_id,
-                              actor="human", project_id=project_id, outcome="refused",
-                              deployment={"target": target, "version": record.version},
-                              detail={"reason": str(exc)})
-            raise
+                              actor="human", project_id=project_id, outcome="refused", channel=channel,
+                              deployment={"target": target, "version": record.version, "decided_on": version,
+                                          "sha256": sha256},
+                              detail={"reason": str(exc), "code": getattr(exc, "code", None)})
+            raise _on_record(exc)
 
-        # The approval is a fact of its own, recorded before anything is deployed on the strength of it.
+        # The approval is a fact of its own, recorded before anything is deployed on the strength of it — with
+        # what it was taken on, and whether whoever took it had asked for it too.
         dashboard_id = record.dashboard["id"]
-        record.approvals.append(Approval(target=target, decision="approved", by=identity.user, comment=comment))
-        record.move(f"APPROVED_FOR_{target}", by=identity.user, note=comment)
+        record.approvals.append(Approval(target=target, decision="approved", by=identity.user, comment=comment,
+                                         version=record.version, sha256=(record.package or {}).get("sha256"),
+                                         channel=channel, self_approval=self_approval))
+        record.move(f"APPROVED_FOR_{target}", by=identity.user,
+                    note=comment + (" (self-approval)" if self_approval else ""))
         self.store.save_version(record)
         self.audit.record(action=f"approval:{target}", user=identity.user, request_id=request_id, actor="human",
-                          project_id=project_id, git_commit=record.git_commit,
-                          deployment={"target": target, "version": record.version, "comment": comment})
+                          project_id=project_id, git_commit=record.git_commit, channel=channel,
+                          deployment={"target": target, "version": record.version, "comment": comment,
+                                      "sha256": (record.package or {}).get("sha256")},
+                          detail={"self_approval": self_approval})
         marks: dict[str, Any] = {}
         if target == "UAT":
             # What enters UAT is the package built when the version became reviewable — the same file, checked.
@@ -592,24 +641,39 @@ class Lifecycle:
             problems += [f"{role}: {p}" for p in (*tools.export_problems(probe), *tools.direct_problems(probe))]
         return {"probes": probes, "problems": problems}
 
-    def reject(self, identity: Identity, project_id: str, comment: str, request_id: str) -> ProjectVersion:
+    def reject(self, identity: Identity, project_id: str, comment: str, request_id: str, *,
+               version: Optional[str] = None, sha256: Optional[str] = None,
+               channel: Optional[str] = None) -> ProjectVersion:
+        """Request changes on the latest version — bound, like an approval, to the version and the package
+        the person was shown, when they are given."""
         record = self.store.latest_version(project_id)
         if record is None:
             raise LifecycleError(f"BI project {project_id} has no version to reject")
-        self.tools.policy.require(identity, "bi.reject")
         # Sent back from review, a version is a draft again; refused in UAT, it failed UAT. Either way the
         # next thing that happens to the project is a new version, not this one moving on.
         outcome = {"READY_FOR_REVIEW": ("UAT", "DRAFT"), "UAT": ("PROD", "UAT_FAILED")}.get(record.status)
-        if outcome is None:
-            raise LifecycleError(f"{project_id} {record.version} is {record.status}: only a version awaiting "
-                                 "review, or one in UAT, can be rejected")
+        try:
+            self.bound(project_id, record, version, sha256)
+            self.tools.policy.require(identity, "bi.reject")
+            if outcome is None:
+                raise LifecycleError(f"{project_id} {record.version} is {record.status}: only a version awaiting "
+                                     "review, or one in UAT, can be rejected")
+        except (LifecycleError, PolicyError) as exc:
+            self.audit.record(action="rejection", user=identity.user, request_id=request_id, actor="human",
+                              project_id=project_id, outcome="refused", channel=channel,
+                              deployment={"version": record.version, "decided_on": version, "sha256": sha256},
+                              detail={"reason": str(exc), "code": getattr(exc, "code", None)})
+            raise _on_record(exc)
         target, status = outcome
-        record.approvals.append(Approval(target=target, decision="rejected", by=identity.user, comment=comment))
+        record.approvals.append(Approval(target=target, decision="rejected", by=identity.user, comment=comment,
+                                         version=record.version, sha256=(record.package or {}).get("sha256"),
+                                         channel=channel))
         record.move(status, by=identity.user, note=comment)
         self.store.save_version(record)
         self.audit.record(action=f"promotion:{target}", user=identity.user, request_id=request_id, actor="human",
-                          project_id=project_id, outcome="rejected",
-                          deployment={"target": target, "version": record.version, "comment": comment})
+                          project_id=project_id, outcome="rejected", channel=channel,
+                          deployment={"target": target, "version": record.version, "comment": comment,
+                                      "sha256": (record.package or {}).get("sha256")})
         return record
 
     # ── discard ─────────────────────────────────────────────────────────────────────────────────────────────

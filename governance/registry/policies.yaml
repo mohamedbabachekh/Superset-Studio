@@ -75,3 +75,10 @@ review:
   # are made an owner of each draft dashboard with its requester, so they open it before it is published;
   # unnamed, the requester and the service account own it and nobody else.
   assigned_reviewer: null
+
+approval:
+  # Who approves a dashboard (ADR 0027): by default someone other than whoever asked for it — its version's
+  # creator, the project's, or the draft's owner. True lets the requester approve their own, for a team of
+  # one; such an approval is recorded as `self_approval: true` on the version and in the audit trail, so it
+  # is never mistaken for a second person's. Anything but true is false.
+  allow_self_approval: false

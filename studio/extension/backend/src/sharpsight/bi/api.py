@@ -1,20 +1,39 @@
 """What the SharpSight panel asks, answered inside Superset — by asking the SharpSight engine.
 
 This is a gateway and nothing else. It holds no state and decides nothing: each call goes to the engine with
-the engine's gateway token and the name of the person signed in to Superset, and the engine applies
+the engine's gateway token and a signed assertion of who is signed in to Superset, and the engine applies
 SharpSight's own rules (governance/registry/security/rbac.yaml) to that person.
 
-WHO IS ASKING is read from Superset's session, on the server — never from the request. A Superset account
-whose name is not a user of rbac.yaml is refused by the engine (403); so is an action its role does not hold.
-That makes Superset's account management part of what SharpSight trusts: someone who can create a Superset
-account named like a developer can validate and commit as them. It was accepted for these two actions, and for
-no other: nothing here approves, promotes, rejects or restores — those stay on the command line, so the rule
-that PROD needs a second person cannot be gone round from Superset.
+WHO IS ASKING is read from Superset's session, on the server — never from the request — and SIGNED (ADR 0027,
+S2). The token says only that the caller is Superset; the engine believes the person from the assertion
+alone, and no longer from a header beside the token, so something holding the token cannot act as anyone:
+
+    X-SharpSight-Assertion: v1.<payload>.<mac>
+        payload  base64url (no padding) of the JSON {"u": username, "ts": unix seconds, "m": METHOD,
+                 "p": the engine's path, without a query string} — compact, in that order
+        mac      base64url (no padding) of HMAC-SHA256(SHARPSIGHT_ASSERTION_KEY, the payload as sent)
+
+minted for each call, good for that one method and path and for a minute (the engine's aibi/identity.py
+verifies it; that file and this one are the two halves of one contract). Written here and not imported: the
+bundle runs inside Superset, where the engine's code is not.
+
+A Superset account whose name is not a user of rbac.yaml is refused by the engine (403); so is an action its
+role does not hold. That makes Superset's account management part of what SharpSight trusts: someone who can
+create a Superset account named like a developer can act as them. The review card's two decisions pass
+through here (ADR 0027), each bound to the version and the sha256 it was shown; who may take them — by default
+someone other than the requester — is the engine's rule, not this file's. Nothing here promotes to PROD,
+restores, discards or reads the audit trail. A refusal is answered as JSON {message} with the engine's status,
+for the Studio to draw as a sentence.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
 import os
 import re
+import time
 from typing import Any
 
 import requests
@@ -26,10 +45,30 @@ from superset_core.rest_api.decorators import api
 VIEW = "SharpSightBI"
 PERMISSIONS = ("can_read", "can_write")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")        # a project id, a run id: nothing that is a path
+ASSERTION_HEADER = "X-SharpSight-Assertion"
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def assertion(key: str, user: str, method: str, path: str, ts: int | None = None) -> str:
+    """The signed statement « this call, to this route, is for this person, now » that the engine believes."""
+    body = json.dumps({"u": user, "ts": int(time.time()) if ts is None else int(ts), "m": method.upper(),
+                       "p": path.split("?", 1)[0]}, separators=(",", ":"), ensure_ascii=False)
+    payload = _b64(body.encode("utf-8"))
+    mac = hmac.new(key.encode("utf-8"), payload.encode("ascii"), hashlib.sha256).digest()
+    return f"v1.{payload}.{_b64(mac)}"
+
+
+def _said(body: Any) -> str:
+    if isinstance(body, dict):
+        return str(body.get("error") or body.get("detail") or body.get("message") or body)
+    return str(body)
 
 
 @api(id="sharpsight_bi", name="SharpSight BI",
-     description="Project context, validate and commit — asked of the SharpSight engine for the person signed in")
+     description="The Studio's calls — asked of the SharpSight engine for the person signed in, signed")
 class SharpSightBiApi(RestApi):
     openapi_spec_tag = "SharpSight BI"
     class_permission_name = VIEW
@@ -39,7 +78,9 @@ class SharpSightBiApi(RestApi):
                               "templates": "read", "check_draft": "read", "picture": "read",
                               "save_draft": "write", "drop_draft": "write", "commit_draft": "write",
                               "pictures": "write", "propose": "write", "compose": "write",
-                              "report": "read", "lineage": "read", "package": "read", "alter": "write",
+                              "report": "read", "lineage": "read", "alter": "write",
+                              # the review card: a decision is a write
+                              "approve": "write", "reject": "write",
                               "dataset": "read",
                               "targets": "read", "deployments": "read", "deploy": "write"}
     allow_browser_login = True
@@ -48,41 +89,61 @@ class SharpSightBiApi(RestApi):
     # Left as it was, a POST carrying a developer's session cookie and no token started a commit — measured.
     csrf_exempt = False
 
-    def _engine(self, method: str, path: str, **sent: Any) -> Response:
+    @staticmethod
+    def _call(method: str, path: str, user: str, timeout: int, **sent: Any) -> Any:
+        """One call to the engine for `user`: the gateway's token and that person's assertion, minted for this
+        method and path. A (status, sentence) instead when it cannot be made — nothing is sent without both
+        secrets, so a kit missing the key is refused here and not by the engine's 401."""
         base = os.environ.get("SHARPSIGHT_ENGINE_URL", "").rstrip("/")
         token = os.environ.get("SHARPSIGHT_ENGINE_TOKEN", "")
+        key = os.environ.get("SHARPSIGHT_ASSERTION_KEY", "")
         if not base or not token:
-            return self.response(503, message="Superset was not told where the SharpSight engine is")
+            return 503, "Superset was not told where the SharpSight engine is"
+        if not key:
+            return 503, "Superset was not given the key that signs who is asking (SHARPSIGHT_ASSERTION_KEY)"
         try:
-            answer = requests.request(method, base + path, timeout=60, headers={
-                "Authorization": f"Bearer {token}", "X-SharpSight-User": g.user.username}, **sent)
+            return requests.request(method, base + path, timeout=timeout, headers={
+                "Authorization": f"Bearer {token}", ASSERTION_HEADER: assertion(key, user, method, path)}, **sent)
         except requests.RequestException as error:
-            return self.response(502, message=f"the SharpSight engine did not answer ({type(error).__name__})")
+            return 502, f"the SharpSight engine did not answer ({type(error).__name__})"
+
+    def ask(self, method: str, path: str, user: str | None = None, timeout: int = 60,
+            **sent: Any) -> tuple[int, Any]:
+        """The engine's status and answer for the person signed in. `user` is passed only by the addon's own
+        pages (studio/addon/sharpsight_bi.py), with the name of that same signed-in person, read from the
+        session. A refusal comes back as {"message": sentence}."""
+        answer = self._call(method, path, user or g.user.username, timeout, **sent)
+        if isinstance(answer, tuple):
+            return answer[0], {"message": answer[1]}
         try:
             body = answer.json()
         except ValueError:
             body = {"detail": answer.text[:300]}
         if answer.status_code >= 400:
-            said = body.get("error") or body.get("detail") or body if isinstance(body, dict) else body
-            return self.response(answer.status_code, message=str(said)[:800])
-        return self.response(answer.status_code, result=body)
+            return answer.status_code, {"message": _said(body)[:800]}
+        return answer.status_code, body
+
+    def _engine(self, method: str, path: str, **sent: Any) -> Response:
+        status, body = self.ask(method, path, **sent)
+        if status >= 400:
+            return self.response(status, message=body["message"])
+        return self.response(status, result=body)
 
     def _engine_file(self, method: str, path: str, kind: str, name: str = "") -> Response:
         """Bytes, not JSON — a tile of the canvas, or the package a version was cut as. Everything else about
-        the call is the same: the engine's token, the name of the person signed in to Superset, and the
-        engine's own refusals."""
-        base = os.environ.get("SHARPSIGHT_ENGINE_URL", "").rstrip("/")
-        token = os.environ.get("SHARPSIGHT_ENGINE_TOKEN", "")
-        if not base or not token:
-            return self.response(503, message="Superset was not told where the SharpSight engine is")
-        try:
-            answer = requests.request(method, base + path, timeout=120, headers={
-                "Authorization": f"Bearer {token}", "X-SharpSight-User": g.user.username})
-        except requests.RequestException as error:
-            return self.response(502, message=f"the SharpSight engine did not answer ({type(error).__name__})")
+        the call is the same: the engine's token, the person's signed assertion, and the engine's own
+        refusals, said in its own words."""
+        answer = self._call(method, path, g.user.username, 120)
+        if isinstance(answer, tuple):
+            return self.response(answer[0], message=answer[1])
         if answer.status_code != 200 or not (answer.headers.get("Content-Type") or "").startswith(kind):
-            return self.response(answer.status_code if answer.status_code >= 400 else 502,
-                                 message="the engine gave no file for that")
+            said = "the engine gave no file for that"
+            if answer.status_code >= 400:
+                try:
+                    said = _said(answer.json())[:800]
+                except ValueError:
+                    pass
+            return self.response(answer.status_code if answer.status_code >= 400 else 502, message=said)
         headers = {"Cache-Control": "no-cache"}
         if name:
             headers["Content-Disposition"] = f'attachment; filename="{name}"'
@@ -449,29 +510,63 @@ class SharpSightBiApi(RestApi):
             return self.response(400, message="that is not a dataset's name")
         return self._engine("GET", f"/datasets/{dataset_id}/lineage")
 
-    @expose("/projects/<project_id>/versions/<version>/package", methods=("GET",))
+    # ── the review card's two decisions (ADR 0027) ──────────────────────────────────────────────────────────
+    # The package a version was cut as is no longer read through Superset (S1: it showed every region to
+    # a person allowed fewer). The decisions are: each names the version and the sha256 of its package that
+    # the reviewer was shown, and the engine refuses one that is no longer what is there (S4), decides under
+    # the project's lock (S5), and applies its own rule of who may decide — by default not the requester.
+
+    def _decision(self, project_id: str) -> dict[str, str] | Response:
+        """What a decision sends: the version and the sha256 it was shown, and the comment — or the refusal
+        of one that names no project, version or checksum, which is not asked of the engine at all."""
+        if not _NAME.match(project_id):
+            return self.response(400, message="that is not a project's name")
+        body = request.get_json(silent=True) or {}
+        version, sha256 = str(body.get("version") or "")[:40], str(body.get("sha256") or "").lower()
+        if not version or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            return self.response(400, message="a decision names the version and the sha256 of the package it "
+                                              "was shown")
+        return {"version": version, "sha256": sha256, "comment": str(body.get("comment") or "")[:1000]}
+
+    @expose("/projects/<project_id>/approve", methods=("POST",))
     @protect()
     @safe
-    def package(self, project_id: str, version: str) -> Response:
-        """The immutable package a version was cut as — what a deployment service imports elsewhere. Reading
-        it is not promoting it: who may promote, and where, is the engine's and the command line's.
+    def approve(self, project_id: str) -> Response:
+        """Approve the version under review — the one the reviewer was shown, named with its package's sha256.
         ---
-        get:
+        post:
           parameters:
           - in: path
             name: project_id
             schema: {type: string}
+          responses:
+            200:
+              description: The decision, as the engine recorded it
+        """
+        decided = self._decision(project_id)
+        if not isinstance(decided, dict):
+            return decided
+        return self._engine("POST", f"/projects/{project_id}/approve", json=decided)
+
+    @expose("/projects/<project_id>/reject", methods=("POST",))
+    @protect()
+    @safe
+    def reject(self, project_id: str) -> Response:
+        """Request changes to the version under review, saying what to change.
+        ---
+        post:
+          parameters:
           - in: path
-            name: version
+            name: project_id
             schema: {type: string}
           responses:
             200:
-              description: The .ssbi package
+              description: The decision, as the engine recorded it
         """
-        if not _NAME.match(project_id) or not re.fullmatch(r"\d+(\.\d+){0,2}", version or ""):
-            return self.response(400, message="that is not a project and a version")
-        return self._engine_file("GET", f"/projects/{project_id}/versions/{version}/package",
-                                 "application/zip", f"{project_id}-{version}.ssbi")
+        decided = self._decision(project_id)
+        if not isinstance(decided, dict):
+            return decided
+        return self._engine("POST", f"/projects/{project_id}/reject", json=decided)
 
     @expose("/projects/<project_id>/alter", methods=("POST",))
     @protect()

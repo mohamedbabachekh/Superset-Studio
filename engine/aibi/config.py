@@ -40,6 +40,9 @@ class Settings:
     llm_model: str = ""
     llm_api_key: str = ""
     llm_base_url: str = ""
+    # The key Superset's extension signs each person's assertion with (aibi/identity.py, ADR 0027 S2). With
+    # Superset's token the engine believes that assertion and no header; without a key it believes nothing.
+    assertion_key: str = ""
     # Deploying a version to ANOTHER Superset is out of v1 (ADR 0027: one Superset). Off, its three routes
     # answer 404 and Superset's token is not allowed them; deploy.py keeps its code and its tests.
     deploy_enabled: bool = False
@@ -77,7 +80,7 @@ class Settings:
         """Every value that must never appear in a log, an audit record or an API answer."""
         return [s for s in (self.reader_password, self.records_reader_password, self.records_writer_password,
                             self.superset_password, self.api_token, self.superset_gateway_token,
-                            self.llm_api_key)
+                            self.assertion_key, self.llm_api_key)
                 if s]
 
 
@@ -110,6 +113,7 @@ def get_settings() -> Settings:
         superset_database_name=_env("AIBI_SUPERSET_DATABASE", "SharpSight BI (read-only)"),
         api_token=_env("AIBI_API_TOKEN", ""),
         superset_gateway_token=_env("AIBI_SUPERSET_GATEWAY_TOKEN", ""),
+        assertion_key=_env("AIBI_ASSERTION_KEY", ""),
         llm_provider=_env("AIBI_LLM_PROVIDER", "none"),
         llm_model=_env("AIBI_LLM_MODEL", ""),
         llm_api_key=_env("AIBI_LLM_API_KEY", ""),

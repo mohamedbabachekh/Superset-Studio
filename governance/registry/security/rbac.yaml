@@ -69,6 +69,25 @@ users:
     tenant: default
     roles: [bi_developer]
 
+# The roles SharpSight keeps in Superset. Each is `sharpsight_<a role above>`, and it is how a person's
+# SharpSight role reaches Superset: aibi/people.py creates every one at `people` (held by somebody or not yet)
+# and gives each account exactly the ones its user holds here; a dashboard is granted to them
+# (aibi/tools.py). SharpSight's own pages, its menu and the extension's API are granted by Superset's addon
+# (studio/addon/sharpsight_bi.py) to these roles, after the capabilities their role holds above — never to
+# Superset's Alpha or Gamma, which hold nothing of SharpSight's (ADR 0027):
+#
+#     the Projects page, the Studio, the extension's API   bi.generate, bi.approve_uat or bi.approve_prod
+#     the Audit trail                                       audit.read
+#
+# `viewer` is not here: it reads no dataset, and holds nothing in Superset a dashboard could be granted to.
+superset_roles:
+  - sharpsight_bi_developer
+  - sharpsight_bi_reviewer
+  - sharpsight_bi_release_manager
+  - sharpsight_cem_analyst
+  - sharpsight_cem_regional_analyst
+  - sharpsight_auditor
+
 # Row-level policies, per role and dataset: a SQL predicate over that dataset's columns.
 #
 # ONE declaration, enforced in two places that must agree: the data gateway rewrites every reference to the

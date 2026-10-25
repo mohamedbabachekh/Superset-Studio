@@ -299,14 +299,31 @@ class PolicyEngine:
                 and self.role_row_policy(role_name, dataset) is not None)
 
     # ── approvals ───────────────────────────────────────────────────────────────────────────────────────────
-    def require_approver(self, identity: Identity, target: str, created_by: str) -> None:
+    def allows_self_approval(self) -> bool:
+        """policies.yaml `approval.allow_self_approval`. Off unless it says true in so many words: a missing or
+        mistyped setting must not be what lets a requester approve their own dashboard."""
+        return (self.registry.policies.get("approval") or {}).get("allow_self_approval") is True
+
+    def require_approver(self, identity: Identity, target: str, created_by: str,
+                         requesters: Optional[set[str]] = None) -> bool:
+        """Refuses, with a PolicyError, anyone who may not approve this; returns whether the approval is a
+        SELF-approval — given by one of the requesters, which only the setting allows and which the record
+        must then say. `requesters` is everyone who asked for the dashboard (the version's creator, the
+        project's, the draft's owner); `created_by` alone when nobody else is known."""
         if identity.type != "human":
             raise PolicyError("only a person can approve a promotion", "not_human")
         self.require(identity, _APPROVAL_CAPABILITY[target])
+        asked = {created_by} | set(requesters or ())
         four_eyes = self.registry.policies.get("deployment", {}).get("four_eyes_for_prod", True)
-        if target == "PROD" and four_eyes and identity.user == created_by:
+        if target == "PROD" and four_eyes and identity.user in asked:
             raise PolicyError("production needs a second person: the requester cannot approve their own "
                               "dashboard", "four_eyes")
+        if identity.user not in asked:
+            return False
+        if not self.allows_self_approval():
+            raise PolicyError(f"{identity.user} asked for this dashboard and may not approve it too: someone else "
+                              "approves it (policies.yaml, approval.allow_self_approval is off)", "self_approval")
+        return True
 
     # ── theme ───────────────────────────────────────────────────────────────────────────────────────────────
     def restricted(self, dataset: DatasetDef) -> list[str]:

@@ -281,6 +281,19 @@ class Rbac(Strict):
     users: dict[str, UserDef]
     # role -> dataset id -> SQL predicate over that dataset's columns
     row_filters: dict[str, dict[str, str]] = Field(default_factory=dict)
+    # The roles SharpSight keeps in Superset, each `sharpsight_<a role above>`: people.sync creates every one,
+    # held by somebody or not yet, and Superset's addon grants SharpSight's pages to them and not to Alpha or
+    # Gamma (ADR 0027).
+    superset_roles: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _superset_roles_carry_a_role(self) -> "Rbac":
+        unknown = [name for name in self.superset_roles
+                   if not name.startswith("sharpsight_") or name[len("sharpsight_"):] not in self.roles]
+        if unknown:
+            raise ValueError("superset_roles: each is sharpsight_<a role of this file>, and these are not: "
+                             + ", ".join(unknown))
+        return self
 
 
 # ── the request, understood ─────────────────────────────────────────────────────────────────────────────────
@@ -513,6 +526,14 @@ class Approval(Strict):
     by: str
     at: str = Field(default_factory=utcnow)
     comment: str = ""
+    # What the decision was taken ON (ADR 0027, S4): the version and the sha256 of its package, as shown to
+    # the person deciding. Empty on a decision recorded before decisions were bound.
+    version: Optional[str] = None
+    sha256: Optional[str] = None
+    # The door it came through — `superset` or `cli` — and whether whoever approved had asked for it too,
+    # which only policies.yaml's approval.allow_self_approval allows.
+    channel: Optional[str] = None
+    self_approval: bool = False
 
 
 # The quality gates, in the brief's own words (section 31). An AI-generated project does not become deployable

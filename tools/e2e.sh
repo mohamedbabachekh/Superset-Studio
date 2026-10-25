@@ -161,6 +161,8 @@ RUN_HOST="http://$(env_of DEVKIT_BIND || true)"; [ "$RUN_HOST" = "http://" ] && 
 RUN_HOST="$RUN_HOST:$(env_of RUN_PORT || true)"; case "$RUN_HOST" in *:) RUN_HOST="${RUN_HOST}3004" ;; esac
 TOKEN="$(env_of AIBI_API_TOKEN)"
 GATEWAY="$(env_of AIBI_SUPERSET_GATEWAY_TOKEN)"
+# The key Superset signs who is asking with (ADR 0027, S2): Superset's token alone proves nobody any more.
+ASSERTION_KEY="$(env_of AIBI_ASSERTION_KEY)"
 
 # ask <method> <path> [json body] [as whom]   → $CODE, and the answer in $BODY
 ask() {
@@ -176,11 +178,33 @@ ask() {
   [ "$CODE" = "000" ] && cp "$TMP/curl.err" "$BODY" 2>/dev/null
   return 0                      # an answer is an answer, whatever its code: the promises read it below
 }
-# the same, with SUPERSET's token rather than the command line's — the gateway's own road
+# The signed assertion the extension sends for one call (ADR 0027, S2). It is minted by the engine's own
+# aibi/identity.py, loaded by its path, so that the contract is written once and this walk speaks it exactly
+# as the extension must; the path signed is the engine's, without its query string. It is handed over without
+# its leading slash: Git Bash rewrites an argument that starts with one into a Windows path for a Windows
+# Python (/projects becoming C:/Program Files/Git/projects), and the engine then reads another route.
+assertion() {
+  local key="$1" who="$2" method="$3" path="${4%%\?*}"
+  path="${path#/}"
+  "${PY[@]}" -I -c '
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("sharpsight_identity", sys.argv[1])
+identity = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(identity)
+key, who, method, path = sys.argv[2:6]
+print(identity.mint(key, who, method, "/" + path))' engine/aibi/identity.py "$key" "$who" "$method" "$path" 2>/dev/null
+}
+# the same, with SUPERSET's token rather than the command line's — the gateway's own road, with the person
+# signed as the extension signs them. `as_superset <method> <path> [who] [json body] [signing key]`: the key
+# is the kit's own unless another is named, and « none » sends no assertion at all.
 as_superset() {
-  local method="$1" path="$2" who="${3:-dev.user}"
-  CODE="$(curl -sS -m 120 -o "$BODY" -w '%{http_code}' -X "$method" "$ENGINE$path" \
-    -H "Authorization: Bearer $GATEWAY" -H "X-SharpSight-User: $who" 2>/dev/null)" || CODE="000"
+  local method="$1" path="$2" who="${3:-dev.user}" body="${4:-}" key="${5:-$ASSERTION_KEY}" signed=""
+  [ "$key" != none ] && signed="$(assertion "$key" "$who" "$method" "$path")"
+  local args=(-sS -m 120 -o "$BODY" -w '%{http_code}' -X "$method" "$ENGINE$path"
+              -H "Authorization: Bearer $GATEWAY" -H "X-SharpSight-User: $who")
+  [ -n "$signed" ] && args+=(-H "X-SharpSight-Assertion: $signed")
+  [ -n "$body" ] && args+=(-H 'Content-Type: application/json' --data-binary "$body")
+  CODE="$(curl "${args[@]}" 2>/dev/null)" || CODE="000"
   return 0
 }
 # read one thing out of the last answer:  of .project.version   ·   of .0.name   ·   of .checks len
@@ -342,8 +366,7 @@ if section 1 "what is governed: the datasets, the metrics, the templates"; then
   else
     skip "a dataset says what it is made of" "no dataset to ask about"
   fi
-  ask GET /tools
-  holds "the engine says which tools it offers" "$([ "$CODE" = 200 ] && echo 0 || echo 1)"
+  # GET /tools is not asked for: it was an engine route nothing called, removed from v1 (ADR 0027).
 fi
 
 # ── 2 · a project, from a request in words ─────────────────────────────────────────────────────────────────
@@ -543,16 +566,31 @@ fi
 # ── 5 · governance: who may approve, and what is written down ─────────────────────────────────────────────
 if section 5 "governance: the second person, and the trail"; then
   if [ -z "$PROJECT" ] || [ -z "$VERSION" ]; then skip "governance" "there is no version"; else
-  ask POST "/projects/$PROJECT/approve" '{"target":"UAT","comment":"end-to-end check"}' lead.reviewer
+  # A decision names what the person was shown — the version and its package's sha256 (ADR 0027, S4) — and
+  # the gate it is for is read from where the version stands, never asked for: so these bodies carry no target.
+  ask GET "/projects/$PROJECT"
+  SHOWN="$(of .versions.-1.version)"; SHOWN_SUM="$(of .versions.-1.package.sha256)"
+  ask POST "/projects/$PROJECT/approve" \
+    "{\"version\":\"$SHOWN\",\"sha256\":\"$(printf '0%.0s' $(seq 1 64))\",\"comment\":\"a package nobody was shown\"}" \
+    lead.reviewer
+  holds "an approval of a package the reviewer was not shown is refused" \
+    "$([ "$CODE" = 409 ] && echo 0 || echo 1)" "answered $CODE"
+  ask POST "/projects/$PROJECT/approve" \
+    "{\"version\":\"$SHOWN\",\"sha256\":\"$SHOWN_SUM\",\"comment\":\"end-to-end check\"}" lead.reviewer
   holds "a reviewer approves it for UAT" "$([ "$CODE" = 200 ] && echo 0 || echo 1)"
   ask GET "/projects/$PROJECT"
   where 'b["versions"][-1]["status"] in ("APPROVED_FOR_UAT", "UAT")' \
     && ok "and the version says so" || no "and the version says so" "$(of .versions.-1.status)"
-  ask POST "/projects/$PROJECT/approve" '{"target":"PROD","comment":"trying it as the same person"}' dev.user
+  # From the command line, a version in UAT is approved next for production.
+  ask POST "/projects/$PROJECT/approve" \
+    "{\"version\":\"$SHOWN\",\"sha256\":\"$SHOWN_SUM\",\"comment\":\"trying it as the same person\"}" dev.user
   holds "whoever asked for it cannot approve it for production" \
-    "$([ "$CODE" = 403 ] || [ "$CODE" = 409 ] || [ "$CODE" = 400 ] && echo 0 || echo 1)" "answered $CODE"
-  ask POST "/projects/$PROJECT/approve" '{"target":"PROD","comment":"without confirming"}' release.manager
-  holds "and production is not approved without a deliberate confirmation" \
+    "$([ "$CODE" = 403 ] && echo 0 || echo 1)" "answered $CODE"
+  # The deliberate confirmation production needs is now the comment saying what was checked in UAT: the body
+  # has no `confirm` of its own any more, so going without one is going without that comment.
+  ask POST "/projects/$PROJECT/approve" "{\"version\":\"$SHOWN\",\"sha256\":\"$SHOWN_SUM\",\"comment\":\"\"}" \
+    release.manager
+  holds "and production is not approved without a comment saying what was checked" \
     "$([ "$CODE" != 200 ] && echo 0 || echo 1)" "answered $CODE"
   ask GET /audit/verify "" lead.reviewer
   where '.get("ok") is True' && ok "the audit trail's chain is intact, record by record" \
@@ -744,10 +782,26 @@ if section 9 "the gateway: what Superset's token opens, and what it does not"; t
   as_superset GET /audit lead.reviewer
   holds "and nothing of the audit trail: that is the command line's" \
     "$([ "$CODE" = 403 ] && echo 0 || echo 1)" "answered $CODE"
+  as_superset POST /people/sync lead.reviewer
+  holds "and nothing that gives people their roles: that is the command line's too" \
+    "$([ "$CODE" = 403 ] && echo 0 || echo 1)" "answered $CODE"
+  # Approving is the review card's now (ADR 0027): Superset's token reaches it, and S4 is what holds it to
+  # what the person was shown. So what is checked is that a decision on another package is refused.
   if [ -n "$PROJECT" ]; then
-    as_superset POST "/projects/$PROJECT/approve" lead.reviewer
-    holds "and nothing that approves" "$([ "$CODE" = 403 ] || [ "$CODE" = 405 ] && echo 0 || echo 1)" "answered $CODE"
+    ask GET "/projects/$PROJECT"
+    SHOWN="$(of .versions.-1.version)"
+    as_superset POST "/projects/$PROJECT/approve" lead.reviewer \
+      "{\"version\":\"$SHOWN\",\"sha256\":\"$(printf 'f%.0s' $(seq 1 64))\",\"comment\":\"not what was shown\"}"
+    holds "and no approval of a package the person was not shown" \
+      "$([ "$CODE" = 409 ] && echo 0 || echo 1)" "answered $CODE"
   fi
+  # S2: Superset's token, without the person's signed assertion or with one signed by another key, is nobody.
+  as_superset GET /projects dev.user "" none
+  holds "Superset's token with only a user header proves nobody" \
+    "$([ "$CODE" = 401 ] && echo 0 || echo 1)" "answered $CODE"
+  as_superset GET /projects dev.user "" "not-the-kit-s-key"
+  holds "nor with an assertion signed by another key" \
+    "$([ "$CODE" = 401 ] && echo 0 || echo 1)" "answered $CODE"
   CODE="$(curl -sS -m 30 -o /dev/null -w '%{http_code}' "$BI/sharpsight/studio-assets/studio.js" 2>/dev/null)" || CODE=000
   case "$CODE" in
     200) ok "Superset serves the Studio's own files" ;;

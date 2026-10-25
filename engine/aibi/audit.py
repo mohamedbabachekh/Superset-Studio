@@ -15,6 +15,7 @@ import hashlib
 import json
 import re
 import threading
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -27,6 +28,13 @@ _SECRET_KEY = re.compile(r"pass(word|wd|phrase)|pwd|secret|token|dsn|authorizati
 _PASS_KEY = re.compile(r"^pass$", re.I)
 _ROW_KEYS = {"rows", "data", "sample", "records", "result_rows"}
 _GENESIS = "0" * 64
+
+# Which door the call that caused a record came through — `superset` (the gateway's token, with a signed
+# assertion) or `cli` (the engine's own token: the break-glass path). Set once per request by the API
+# (main.caller) and read by every record written while it runs, so a lifecycle or a tool that knows nothing of
+# HTTP still says it. A record written outside any request (the service starting, a run's own thread) has none.
+CHANNEL: ContextVar[Optional[str]] = ContextVar("aibi_channel", default=None)
+ROUTE: ContextVar[Optional[str]] = ContextVar("aibi_route", default=None)
 
 
 class AuditLog:
@@ -76,7 +84,8 @@ class AuditLog:
                validation: Optional[dict[str, Any]] = None, deployment: Optional[dict[str, Any]] = None,
                outcome: str = "ok", detail: Optional[dict[str, Any]] = None,
                duration_ms: Optional[int] = None, metrics: Optional[list[str]] = None,
-               visual_qa: Optional[dict[str, Any]] = None, git_commit: Optional[str] = None) -> dict[str, Any]:
+               visual_qa: Optional[dict[str, Any]] = None, git_commit: Optional[str] = None,
+               channel: Optional[str] = None, route: Optional[str] = None) -> dict[str, Any]:
         body = {
             "timestamp": utcnow(),
             "action": action,
@@ -97,6 +106,14 @@ class AuditLog:
             "duration_ms": duration_ms,
             "detail": detail or {},
         }
+        # Who came through which door, and asked what (ADR 0027, S7). Written only when known: a record from
+        # before carries neither, and the chain over it verifies as it always did — a record's hash covers
+        # exactly the fields it holds.
+        channel, route = channel or CHANNEL.get(), route or ROUTE.get()
+        if channel:
+            body["channel"] = channel
+        if route:
+            body["route"] = route
         body = self._scrub(body)
         with self._lock:
             self._seq += 1

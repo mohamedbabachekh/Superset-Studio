@@ -1,4 +1,4 @@
-/* The pieces every pane is drawn with: a node maker, buttons, toasts, a modal, and the keyboard.
+/* The pieces every pane is drawn with: a node maker, buttons, toasts, a notice, a modal, and the keyboard.
  *
  * No framework and no build step (studio.js says why). What a framework would give and this does not is a
  * virtual DOM; what replaces it is that a redraw is cheap — a dozen tiles — and that the two places where it
@@ -21,8 +21,14 @@ export const node = (tag, attrs = {}, ...children) => {
   children.flat().forEach(child => child === null || child === undefined || child === false ? null
     : made.appendChild(typeof child === 'string' || typeof child === 'number'
       ? document.createTextNode(String(child)) : child));
+  // A picture the browser could not draw is usually one the engine refused to give: without this, the tile
+  // would show a broken image and nobody would learn why. Whoever reads refusals (api.js) is told which.
+  if (tag === 'img') made.addEventListener('error', () => { if (pictureRefused) pictureRefused(made); });
   return made;
 };
+
+let pictureRefused = null;
+export const whenPictureFails = handler => { pictureRefused = handler; };
 
 export const button = (label, onClick, attrs = {}) =>
   node('button', { class: 'ss-btn', type: 'button', ...attrs, on: { click: onClick, ...(attrs.on || {}) } }, label);
@@ -114,6 +120,9 @@ export const select = (value, options, onChange, attrs = {}) =>
 const toasts = node('div', { class: 'ss-toasts', role: 'status', 'aria-live': 'polite' });
 
 export function toast(said, { kind = 'plain', action = null, label = '', seconds = 6 } = {}) {
+  // A refusal is already standing in its notice: the caller's « could not be taken: <the same sentence> »
+  // would say it a second time, in a second style. A detached node keeps the caller's .remove() harmless.
+  if (standing && standing.made.isConnected && String(said).includes(standing.said)) return node('div');
   if (!toasts.isConnected) document.body.appendChild(toasts);
   const made = node('div', { class: 'ss-toast', 'data-kind': kind }, node('span', { text: said }),
     action && node('button', { type: 'button', text: label, on: { click: () => { made.remove(); action(); } } }),
@@ -122,6 +131,60 @@ export function toast(said, { kind = 'plain', action = null, label = '', seconds
   if (seconds) setTimeout(() => made.remove(), seconds * 1000);
   return made;
 }
+
+/* ── a notice: a refusal, in the engine's own sentence, said once and where the work is ───────────────────────
+ * A 401, 403 or 409 is not a passing event like a saved draft: it says what this person may not do here, and
+ * it stays until they dismiss it or the next refusal replaces it — one notice, never a pile. It stands at the
+ * top of the canvas (the tile area), and in the toasts' corner on a screen that has no canvas. The panes are
+ * redrawn from scratch on every change, which would take the notice away with them, so it is put back after
+ * each redraw rather than asking every pane to remember it. The colours are the page's tokens, which follow
+ * Superset's theme, so a refusal looks like the rest of Superset and not like a stack trace.
+ */
+let standing = null;                                   // { said, kind, made }
+let watching = null;
+
+const studioNode = () => document.getElementById('sharpsight-studio');
+
+function place() {
+  if (!standing) return;
+  const { made, said } = standing;
+  const studio = studioNode();
+  // the sentence is already on the page in a callout of its own (« This project could not be opened: … »)
+  const elsewhere = studio && [...studio.querySelectorAll('.ss-callout')]
+    .some(one => one !== made && !made.contains(one) && one.textContent.includes(said));
+  if (elsewhere) {
+    if (made.isConnected) made.remove();
+    return;
+  }
+  const where = studio && studio.querySelector('.ss-viewport');
+  if (where) {
+    if (where.firstChild !== made) where.insertBefore(made, where.firstChild);
+    return;
+  }
+  if (!toasts.isConnected) document.body.appendChild(toasts);
+  if (made.parentNode !== toasts) toasts.insertBefore(made, toasts.firstChild);
+}
+
+export function notice(said, { kind = 'bad' } = {}) {
+  const text = String(said || '').trim();
+  notice.last = text;                                  // what was last said: read by the browser checks
+  if (standing) standing.made.remove();
+  if (!text) { standing = null; return null; }
+  const made = node('div', { class: 'ss-callout ss-notice', 'data-kind': kind, role: 'alert',
+    style: 'display: flex; gap: 10px; align-items: flex-start; margin: 0 0 8px; '
+      + 'border-radius: var(--ss-radius-sm, 8px); box-shadow: var(--ss-shadow, none); pointer-events: auto' },
+  node('span', { style: 'flex: 1', text }),
+  node('button', { type: 'button', text: '✕', 'aria-label': 'Dismiss', style: 'all: unset; cursor: pointer',
+    on: { click: () => { made.remove(); if (standing && standing.made === made) standing = null; } } }));
+  standing = { said: text, kind, made };
+  if (!watching && typeof MutationObserver === 'function') {
+    watching = new MutationObserver(place);
+    watching.observe(studioNode() || document.body, { childList: true, subtree: true });
+  }
+  place();
+  return made;
+}
+notice.last = '';
 
 /* ── one modal at a time: the chart gallery, the shortcuts ───────────────────────────────────────────────── */
 let open = null;

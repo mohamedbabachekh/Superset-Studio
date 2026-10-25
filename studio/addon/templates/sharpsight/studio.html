@@ -10,6 +10,9 @@
   The CSRF token is rendered here, from Flask's own helper, because the Studio writes: a draft, a commit, a
   picture. The extension's API refuses a write without it (csrf_exempt = False, measured). If the helper is
   not there, the script asks Superset's own endpoint for one instead.
+
+  A refusal the extension's API answers later (JSON {message} with the engine's 401 or 403) is the Studio's
+  to draw; `data-ask` names whom to ask, read from rbac.yaml as refused.html does.
 #}
 {% extends "superset/spa.html" %}
 
@@ -25,7 +28,7 @@
   </style>
   <div id="app" data-bootstrap="{{ bootstrap_data }}"></div>
   <main id="sharpsight-studio" data-project="{{ sharpsight_project }}" data-user="{{ sharpsight_user }}"
-        data-links='{{ sharpsight_links | safe }}'
+        data-links='{{ sharpsight_links | safe }}' data-ask='{{ (sharpsight_ask or []) | tojson }}'
         data-csrf="{{ csrf_token() if csrf_token is defined else '' }}">
     <div style="padding: 24px; color: #5B6472;">Opening {{ sharpsight_project }}…</div>
   </main>

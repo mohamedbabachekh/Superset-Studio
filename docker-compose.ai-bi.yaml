@@ -96,6 +96,9 @@ services:
       AIBI_SUPERSET_PASSWORD: "${AIBI_SUPERSET_PASSWORD}"
       AIBI_API_TOKEN: "${AIBI_API_TOKEN:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
       AIBI_SUPERSET_GATEWAY_TOKEN: "${AIBI_SUPERSET_GATEWAY_TOKEN:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
+      # With Superset's token the engine believes the person from the assertion Superset signs with this key,
+      # and from no header (ADR 0027, S2; aibi/identity.py). The same value is Superset's SHARPSIGHT_ASSERTION_KEY.
+      AIBI_ASSERTION_KEY: "${AIBI_ASSERTION_KEY:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
       # Which model reads a request. `none` (the default) is the deterministic planner — it calls nobody.
       # `claude` or `openai` put a model in front of it (aibi/llm.py); the key stays here, out of the image.
       AIBI_LLM_PROVIDER: "${AIBI_LLM_PROVIDER:-none}"
@@ -105,8 +108,8 @@ services:
       # Deployment to another Superset is parked in v1 (ADR 0027): the engine refuses it unless this says true.
       AIBI_DEPLOY_ENABLED: "${AIBI_DEPLOY_ENABLED:-false}"
     ports:
-      # Loopback, and not negotiable the way the kit's own port is: the API trusts the user named in a header
-      # because the caller holds the gateway's token. It is the portal's backend, not something to browse to.
+      # Loopback, and not negotiable the way the kit's own port is: the command line's token names its user in a
+      # header (Superset's calls carry a signed assertion instead). It is the portal's backend, not a page.
       - "127.0.0.1:${AIBI_PORT:-3003}:8080"
     volumes:
       # the governed registries: read-only, so the service cannot edit them. Mounted at the path they have in the
@@ -159,9 +162,12 @@ services:
       # (aibi/main.py, SUPERSET_MAY).
       SHARPSIGHT_ENGINE_URL: "http://sharpsight-ai-bi:8080"
       SHARPSIGHT_ENGINE_TOKEN: "${AIBI_SUPERSET_GATEWAY_TOKEN:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
+      # The token says only that the caller is Superset. Who a call is for, the extension signs with this key,
+      # per call, from the person's Superset session; the engine believes that and no header.
+      SHARPSIGHT_ASSERTION_KEY: "${AIBI_ASSERTION_KEY:?run bash ai-bi.sh start once: it writes the engine's secrets into .env}"
       # the bundle Superset may load: its checksum, said HERE and not in the folder the bundle is in — whoever
       # could replace the bundle there could replace a checksum beside it (written by studio/extension/build.py)
-      SHARPSIGHT_EXTENSION_SHA256: "4bdb7169cc9653829c759a33d7c7873740ce1fd7a4249b900fdf444c2e6a12bb"
+      SHARPSIGHT_EXTENSION_SHA256: "04689c67a67d7e2dc8adf0748a72b81037aac2bfe1a01ae33ce9d8527ac55821"
       SHARPSIGHT_EXTENSIONS_DIR: /app/sharpsight/extensions
       # the Studio's own stylesheet and script, read as they are in the repository: no build step, no Node
       SHARPSIGHT_STUDIO_DIR: /app/sharpsight/studio

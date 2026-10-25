@@ -1,13 +1,18 @@
 """The AI BI service's API — what the SharpSight portal calls.
 
 WHO IS CALLING. In the target architecture the portal authenticates a person with Keycloak and calls this
-service on their behalf. That portal is not part of this kit, so the same two facts arrive as two headers:
+service on their behalf. That portal is not part of this kit, so the same two facts arrive as headers, through
+one of two doors (the `channel` every audit record carries):
 
-    Authorization: Bearer <AIBI_API_TOKEN>     the caller is the gateway (one shared secret, in .env)
-    X-SharpSight-User: dev.user                the person it is acting for (governance/registry/security/rbac.yaml)
+    superset   Authorization: Bearer <AIBI_SUPERSET_GATEWAY_TOKEN>    the caller is Superset's extension
+               X-SharpSight-Assertion: v1.<payload>.<mac>             the person, signed from their Superset
+                                                                      session for this one call (aibi/identity.py)
+    cli        Authorization: Bearer <AIBI_API_TOKEN>                 the engine's own command line
+               X-SharpSight-User: dev.user                            the person it is acting for
 
-The second header is trusted BECAUSE of the first, exactly as a gateway's identity header is — which is why
-the port is published on loopback only and the token is never optional.
+Through Superset, `X-SharpSight-User` is ignored: a header anything holding the token could write is not an
+identity (ADR 0027, S2). The command line still names its user — it is the break-glass path, and every call
+made through it is on the record as `cli`. The port is published on loopback only and no token is optional.
 
 The interactive documentation page is off: it loads its script from a CDN, and this kit calls nobody.
 The machine-readable description is at /openapi.json.
@@ -17,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
 import subprocess
 import threading
@@ -26,11 +32,14 @@ from contextlib import asynccontextmanager
 from typing import Any, Callable, Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__, compatibility
-from .audit import AuditLog
+from . import identity as assertions
+from .audit import CHANNEL, ROUTE, AuditLog
 from .config import Settings, get_settings
 from .config import deploy_enabled as deploy_enabled_in_environment
 from .config import targets as config_targets
@@ -265,8 +274,41 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="SharpSight AI BI", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
 
 
+_log = logging.getLogger("aibi.main")
+
+
+def _channel(request: Request) -> Optional[str]:
+    return getattr(request.state, "channel", None)
+
+
+def _route(request: Request) -> str:
+    return f"{request.method} {request.url.path}"
+
+
+def _refusal(request: Request, exc: Exception, status: int, reason: str, code: Optional[str] = None) -> None:
+    """Every refusal on the record (ADR 0027, S7): a 401, a 403, a policy's or a lifecycle's — who asked, through
+    which door, for what, and why not. One that is on the record already (the lifecycle writes its own) is not
+    written twice. The trail failing must not turn a refusal into a 500: it is logged, and the refusal stands."""
+    if getattr(exc, "audited", False):
+        return
+    audit = getattr(service, "audit", None)
+    if audit is None:
+        return
+    state = request.state
+    claimed = {k: v for k, v in (("claimed_user", getattr(state, "claimed", None)),) if v}
+    try:
+        audit.record(action="access:refused", user=getattr(state, "user", None) or "anonymous",
+                     request_id=str(uuid.uuid4()), actor="human", outcome="refused",
+                     project_id=(request.scope.get("path_params") or {}).get("project_id"),
+                     channel=_channel(request) or "unknown", route=_route(request),
+                     detail={"status": status, "reason": reason[:600], "code": code, **claimed})
+    except Exception:  # noqa: BLE001
+        _log.exception("a refusal could not be written to the audit trail")
+
+
 @app.exception_handler(PolicyError)
-async def _policy(_, exc: PolicyError):
+async def _policy(request: Request, exc: PolicyError):
+    _refusal(request, exc, 403, str(exc), exc.code)
     return JSONResponse(status_code=403, content={"error": str(exc), "code": exc.code})
 
 
@@ -276,8 +318,17 @@ async def _registry(_, exc: RegistryError):
 
 
 @app.exception_handler(LifecycleError)
-async def _lifecycle(_, exc: LifecycleError):
+async def _lifecycle(request: Request, exc: LifecycleError):
+    _refusal(request, exc, 409, str(exc), "lifecycle")
     return JSONResponse(status_code=409, content={"error": str(exc)})
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _http(request: Request, exc: StarletteHTTPException):
+    # who is not believed (401) and who may not (403) are refusals like any other; the rest answer as FastAPI does
+    if exc.status_code in (401, 403):
+        _refusal(request, exc, exc.status_code, str(exc.detail), getattr(exc, "code", None))
+    return await http_exception_handler(request, exc)
 
 
 @app.exception_handler(ProjectUnreadable)
@@ -296,14 +347,15 @@ async def _superset(_, exc: SupersetError):
     return JSONResponse(status_code=502, content={"error": f"the BI engine answered: {exc}"})
 
 
-# What SUPERSET may ask. The extension's backend runs inside Superset and names the person signed in there: for
-# that it holds a token — its own, not the gateway's. With it the engine answers these four calls and refuses
-# every other, whoever is named. So « nothing in Superset approves » does not rest on the extension's source: a
-# fault in it, another extension, Superset itself — none of them can approve, restore or read the audit trail
-# with the only secret Superset has. The rule that PROD needs a second person is the engine's to hold.
-# What the gateway's own token may ask for — the token the extension inside Superset carries, for the person
-# signed in there. Everything a developer DOES in the Studio is here; nothing that approves, promotes,
-# rejects or restores is, so the rule that PROD needs a second person cannot be gone round from Superset.
+# What SUPERSET may ask. The extension's backend runs inside Superset and carries, for the person signed in
+# there, a token of its own and an assertion signed for that person and that call (aibi/identity.py). With it
+# the engine answers these calls and refuses every other. Approving and requesting changes are here since ADR
+# 0027: the person is now proven rather than named, the decision is bound to the version and the package they
+# were shown, and who may approve what — someone other than the requester, by default — is the engine's rule,
+# not the extension's. Restoring, discarding, the people and the audit trail are not.
+#
+# The package is NOT here (S1): it is cut from the service account's render and holds every row's dashboard,
+# and Superset's token is no way to it. On the command line it is behind the same rule the tiles obey.
 SUPERSET_MAY = frozenset({
     ("GET", "/projects"), ("GET", "/projects/{project_id}/changes"),
     ("POST", "/projects/{project_id}/commit"), ("GET", "/runs/{run_id}"),
@@ -317,8 +369,8 @@ SUPERSET_MAY = frozenset({
     ("POST", "/projects/{project_id}/alter"),
     # what a run found, last time: the levels of validation only a run can produce
     ("GET", "/projects/{project_id}/report"), ("GET", "/datasets/{dataset_id}/lineage"),
-    # the immutable package a version was cut as (§47.2 « Export Package »): reading it is not promoting it
-    ("GET", "/projects/{project_id}/versions/{version}/package"),
+    # the review card's two decisions, each naming the version and the package's sha256 it was shown (S4)
+    ("POST", "/projects/{project_id}/approve"), ("POST", "/projects/{project_id}/reject"),
     # the explorer's governed lists (the brief's section 7): read-only, and filtered to this person
     ("GET", "/datasets"), ("GET", "/metrics"), ("GET", "/templates"),
     # one governed dataset, for the Studio's data-modelling screen: its registry metadata and its COLUMNS —
@@ -360,21 +412,48 @@ def _same(presented: str, expected: str) -> bool:
     return bool(expected) and hmac.compare_digest(presented.encode(), expected.encode())
 
 
-def caller(request: Request, authorization: str = Header(default=""),
-           x_sharpsight_user: str = Header(default="")) -> Identity:
+# Polled every few seconds by whoever started a run; reading it says nothing a record would need, and a line
+# per poll would bury the calls that do
+_CLI_UNRECORDED = frozenset({("GET", "/runs/{run_id}")})
+
+
+async def caller(request: Request, authorization: str = Header(default=""),
+                 x_sharpsight_user: str = Header(default=""),
+                 x_sharpsight_assertion: str = Header(default="")) -> Identity:
+    """Who is asking, and through which door. Async on purpose: it runs in the request's own context, so the
+    channel and the route it sets there are read by every audit record the request writes, wherever from."""
     token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+    template = getattr(request.scope.get("route"), "path", "")
+    ROUTE.set(_route(request))
     if _same(token, service.settings.api_token):
-        request.state.via = "command line"
-        return service.policy.identify(x_sharpsight_user)
+        request.state.via, request.state.channel = "command line", "cli"
+        CHANNEL.set("cli")
+        request.state.user = x_sharpsight_user or None
+        identity = service.policy.identify(x_sharpsight_user)
+        # The break-glass path: whoever holds this token names any user, so every call is on the record
+        audit = getattr(service, "audit", None)
+        if audit is not None and (request.method, template) not in _CLI_UNRECORDED:
+            audit.record(action="cli:call", user=identity.user, request_id=str(uuid.uuid4()), actor="human",
+                         project_id=request.path_params.get("project_id"), channel="cli", route=_route(request))
+        return identity
     if _same(token, service.settings.superset_gateway_token):
-        request.state.via = "Superset"
-        route = getattr(request.scope.get("route"), "path", "")
-        if not superset_may(request.method, route):
+        request.state.via, request.state.channel = "Superset", "superset"
+        CHANNEL.set("superset")
+        try:
+            user = assertions.verify(x_sharpsight_assertion, getattr(service.settings, "assertion_key", ""),
+                                     request.method, request.url.path)
+        except assertions.AssertionInvalid as exc:
+            request.state.claimed = exc.claimed or x_sharpsight_user or None
+            raise HTTPException(status_code=401, detail=(
+                f"a call through Superset is believed for the person its assertion proves, and this one proves "
+                f"nobody: {exc}")) from None
+        request.state.user = user
+        if not superset_may(request.method, template):
             raise HTTPException(status_code=403, detail=(
                 "this token is Superset's: with it the engine answers for the projects, the Studio, a validation, "
-                "a commit and a run, and for nothing else — this is asked from the command line, with the "
-                "gateway's own token"))
-        return service.policy.identify(x_sharpsight_user)
+                "a commit, a run and a decision on the version shown, and for nothing else — this is asked from "
+                "the command line"))
+        return service.policy.identify(user)
     raise HTTPException(status_code=401, detail="this API is called by the SharpSight gateway, with its token")
 
 
@@ -460,36 +539,13 @@ def metrics(certified_only: bool = False, identity: Identity = Depends(reader)) 
     return service.tools.list_metrics(_context(identity), certified_only=certified_only)
 
 
-@app.get("/dimensions/{name}")
-def dimension(name: str, dataset_id: Optional[str] = None, identity: Identity = Depends(reader)) -> Any:
-    return service.tools.get_dimension(_context(identity), dimension=name, dataset_id=dataset_id)
-
-
 @app.get("/templates")
 def templates(identity: Identity = Depends(reader)) -> Any:
     return service.tools.list_dashboard_templates(_context(identity))
 
 
-@app.get("/templates/{template_id}")
-def template(template_id: str, identity: Identity = Depends(reader)) -> Any:
-    return service.tools.get_dashboard_template(_context(identity), template_id=template_id)
-
-
-# ── tools ───────────────────────────────────────────────────────────────────────────────────────────────────
-class ToolCall(BaseModel):
-    project_id: Optional[str] = None
-    arguments: dict[str, Any] = Field(default_factory=dict)
-
-
-@app.get("/tools")
-def tools(identity: Identity = Depends(reader)) -> Any:
-    return [{"name": spec.name, "description": spec.description, "needs": spec.capability,
-             "arguments": spec.arguments.model_json_schema()} for spec in Toolbox.specs()]
-
-
-@app.post("/tools/{name}")
-def call_tool(name: str, call: ToolCall, identity: Identity = Depends(caller)) -> Any:
-    return service.tools.call(name, _context(identity, call.project_id), call.arguments)
+# One dimension, one template, the tool list and calling a tool by name were routes nothing called (ADR 0027):
+# the last ran any tool, as anyone the command line named. The tools stay, reached through the pipeline.
 
 
 # ── generation ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -574,14 +630,6 @@ def get_run(run_id: str, identity: Identity = Depends(reader)) -> Any:
     place = RUNS.place(run_id)
     # a run waiting its turn is still `running` to whoever polls it; it also says where it stands
     return {**run.model_dump(), "queued": True, "place": place} if place else run
-
-
-@app.get("/runs")
-def list_runs(project_id: Optional[str] = None, identity: Identity = Depends(reader)) -> Any:
-    return [{"id": r.id, "project_id": r.project_id, "status": r.status, "quality_gate": r.quality_gate,
-             "user": r.user, "version": r.version, "started_at": r.started_at, "ended_at": r.ended_at,
-             "error": r.error}
-            for r in service.store.list_runs(project_id)]
 
 
 # ── what a person edited in Superset: validated, and committed as a version ────────────────────────────────
@@ -747,11 +795,23 @@ def _sees_the_picture(project: dict[str, Any], identity: Identity) -> bool:
                     for d in datasets))
 
 
-def _require_the_picture(project: dict[str, Any], identity: Identity) -> None:
+def _require_the_picture(project: dict[str, Any], identity: Identity, what: str = "these tiles") -> None:
+    """The tile rule, for everything cut from the service account's render: the tiles, the version's
+    screenshot and its package (ADR 0027, S1) — on every channel. The refusal is audited by the handler."""
     if not _sees_the_picture(project, identity):
-        raise PolicyError(f"{identity.user} may not see these tiles: they are drawn as the engine's service "
+        raise PolicyError(f"{identity.user} may not see {what}: they are drawn as the engine's service "
                           "account sees the dashboard, every row of it. Superset draws the dashboard itself "
                           f"under {identity.user}'s own access.", "picture_denied")
+
+
+def _read(identity: Identity, what: str, project_id: Optional[str] = None, **detail: Any) -> None:
+    """A sensitive read on the record (S7): a package, a screenshot, a tile, the audit trail, everything the
+    Studio is shown. The channel and the route come from the request (main.caller). A stand-in service
+    without a trail (a test) records nothing."""
+    audit = getattr(service, "audit", None)
+    if audit is not None:
+        audit.record(action=f"read:{what}", user=identity.user, request_id=str(uuid.uuid4()), actor="human",
+                     project_id=project_id, detail=detail)
 
 
 def _studio_payload(project: dict[str, Any], identity: Identity) -> dict[str, Any]:
@@ -827,6 +887,8 @@ def _studio_payload(project: dict[str, Any], identity: Identity) -> dict[str, An
                       "created_by": v.created_by, "title": v.title,
                       # the package's file name, as lifecycle.build_package records it (`file`)
                       "git_commit": v.git_commit, "package": (v.package or {}).get("file"),
+                      # what a decision on this version names, with the version (S4): the review card sends it
+                      "sha256": (v.package or {}).get("sha256"),
                       "validation": (v.validation or {}).get("summary") or {}}
                      for v in service.store.list_versions(project["project_id"])],
         "ask": service.copilot.examples(spec, template),
@@ -861,7 +923,9 @@ def studio(project_id: str, identity: Identity = Depends(reader)) -> Any:
     project = _project(project_id, identity)
     if not project.get("spec"):
         raise LifecycleError(f"{project_id} has no specification yet: a project starts with a request")
-    return _studio_payload(project, identity)
+    payload = _studio_payload(project, identity)
+    _read(identity, "studio", project_id, editing=payload["editing"], pictures=payload["pictures"] is not None)
+    return payload
 
 
 class Draft(BaseModel):
@@ -1134,6 +1198,7 @@ def picture(project_id: str, slot: str, identity: Identity = Depends(reader)) ->
     path = service.pictures.tile(project_id, slot)
     if path is None:
         raise HTTPException(status_code=404, detail=f"no picture of {slot} has been taken")
+    _read(identity, "tile", project_id, slot=slot)
     return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-cache"})
 
 
@@ -1212,63 +1277,83 @@ def _file_at(project_id: str, version: str, path: str) -> bytes:
     return done.stdout
 
 
-@app.get("/projects/{project_id}/versions/{version}/spec")
-def version_spec(project_id: str, version: str, identity: Identity = Depends(reader)) -> Any:
-    _project(project_id, identity)
-    return service.lifecycle.specification_at(project_id, version)
-
-
-@app.get("/projects/{project_id}/versions/{version}/validation")
-def version_validation(project_id: str, version: str, identity: Identity = Depends(reader)) -> Response:
-    _project(project_id, identity)
-    return Response(_file_at(project_id, version, "tests/validation_report.json"), media_type="application/json")
+# A version's specification and its validation report had routes nothing called (ADR 0027); both are in the
+# version's package and its git history, and GET /projects/{id}/report says what the last validation found.
 
 
 @app.get("/projects/{project_id}/versions/{version}/screenshot")
 def version_screenshot(project_id: str, version: str, viewport: str = "desktop",
                        identity: Identity = Depends(reader)) -> Response:
-    _project(project_id, identity)
+    """The picture visual QA took of a version — the service account's render, so behind the tile rule (S1)."""
+    _require_the_picture(_project(project_id, identity), identity, "this version's screenshot")
     if not viewport.isalnum():
         raise HTTPException(status_code=400, detail="a viewport is one word")
-    return Response(_file_at(project_id, version, f"documentation/dashboard-{viewport}.png"), media_type="image/png")
+    found = _file_at(project_id, version, f"documentation/dashboard-{viewport}.png")
+    _read(identity, "screenshot", project_id, version=version, viewport=viewport, bytes=len(found))
+    return Response(found, media_type="image/png")
 
 
 @app.get("/projects/{project_id}/versions/{version}/package")
 def version_package(project_id: str, version: str, identity: Identity = Depends(reader)) -> FileResponse:
-    _project(project_id, identity)
+    """The immutable package a version was cut as. It holds the screenshots of the service account's render,
+    every row of it, so it is behind the tile rule on every channel (ADR 0027, S1): guest.user and east.analyst
+    once downloaded a 418,398-byte package showing all 16 regions."""
+    _require_the_picture(_project(project_id, identity), identity, "this version's package")
     record = service.store.get_version(project_id, version)
     path = service.lifecycle.package_path(record) if record else None
     if path is None:
         raise HTTPException(status_code=404, detail="this version has no package")
+    _read(identity, "package", project_id, version=version, file=path.name,
+          sha256=(record.package or {}).get("sha256"))
     return FileResponse(path, media_type="application/zip", filename=path.name)
 
 
 # ── review ──────────────────────────────────────────────────────────────────────────────────────────────────
-class Decision(BaseModel):
-    target: Literal["UAT", "PROD"]
-    comment: str = ""
-    confirm: bool = False
+# Approve and Request changes, from the Studio's review card or the command line. Each names what the person
+# was shown — the version and the sha256 of its package — and is refused (409) when that is no longer the
+# latest version and its package (S4). Each runs under the project's lock (S5): two decisions on one project
+# are never taken at once, and the second is told so. Who may approve — by default someone other than whoever
+# asked for the dashboard — is policies.yaml's rule, held by the policy engine.
+class DecisionBody(BaseModel):
+    version: str = Field(min_length=1, max_length=40)
+    sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    comment: str = Field(default="", max_length=1000)
 
 
-class Rejection(BaseModel):
-    comment: str = Field(min_length=3)
-
-
-class Restore(BaseModel):
-    version: str
+def _approval_target(project_id: str, channel: Optional[str]) -> str:
+    """The gate an approval of the latest version is for, read from where it stands rather than asked for.
+    In review, it is the review's approval. A version already in UAT goes on to PROD only by the command
+    line (the break-glass path, v1 having one Superset): from the Studio, approving it again is refused as a
+    decision already taken, never read as a second, bigger one."""
+    latest = service.store.latest_version(project_id)
+    if channel == "cli" and latest is not None and latest.status in ("UAT", "APPROVED_FOR_PROD"):
+        return "PROD"
+    return "UAT"
 
 
 @app.post("/projects/{project_id}/approve")
-def approve(project_id: str, decision: Decision, identity: Identity = Depends(caller)) -> Any:
+def approve(project_id: str, body: DecisionBody, request: Request, identity: Identity = Depends(caller)) -> Any:
     _project(project_id, identity)
-    return service.lifecycle.promote(identity, project_id, decision.target, decision.comment, decision.confirm,
-                                     str(uuid.uuid4()))
+    channel = _channel(request)
+
+    def decide() -> Any:
+        target = _approval_target(project_id, channel)
+        return service.lifecycle.promote(identity, project_id, target, body.comment, True, str(uuid.uuid4()),
+                                         version=body.version, sha256=body.sha256, channel=channel)
+
+    return PROJECT_LOCKS.run(project_id, f"an approval by {identity.user}", decide)
 
 
 @app.post("/projects/{project_id}/reject")
-def reject(project_id: str, rejection: Rejection, identity: Identity = Depends(caller)) -> Any:
+def reject(project_id: str, body: DecisionBody, request: Request, identity: Identity = Depends(caller)) -> Any:
     _project(project_id, identity)
-    return service.lifecycle.reject(identity, project_id, rejection.comment, str(uuid.uuid4()))
+    if len(body.comment.strip()) < 3:
+        raise LifecycleError("requesting changes needs a comment saying what to change. Nothing was decided.")
+    channel = _channel(request)
+    return PROJECT_LOCKS.run(project_id, f"a request for changes by {identity.user}",
+                             lambda: service.lifecycle.reject(identity, project_id, body.comment.strip(),
+                                                              str(uuid.uuid4()), version=body.version,
+                                                              sha256=body.sha256, channel=channel))
 
 
 @app.post("/projects/{project_id}/discard")
@@ -1278,30 +1363,8 @@ def discard(project_id: str, identity: Identity = Depends(caller)) -> Any:
                              lambda: service.lifecycle.discard(identity, project_id, str(uuid.uuid4())))
 
 
-@app.post("/projects/{project_id}/restore")
-def restore(project_id: str, request: Restore, identity: Identity = Depends(caller)) -> Any:
-    """Put the dashboard back as a version specified it. Superset keeps no history; SharpSight does."""
-    _project(project_id, identity)
-    service.policy.require(identity, "bi.restore")
-    latest = service.store.latest_version(project_id)
-    if latest and latest.state == "PROD":
-        raise LifecycleError("a dashboard in PROD is not restored in place: generate a new version and promote it")
-    spec = service.lifecycle.specification_at(project_id, request.version)
-    ctx = _context(identity, project_id)
-
-    def put_back() -> dict[str, Any]:
-        verdict = service.tools.save_dashboard_spec(ctx, spec=spec)
-        if not verdict.passed:
-            raise LifecycleError("that version's specification is no longer valid: "
-                                 + "; ".join(f"{c.name} {c.detail}" for c in verdict.failures))
-        return service.tools.apply_specification(ctx)
-
-    applied = PROJECT_LOCKS.run(project_id, f"a restore by {identity.user}", put_back)
-    service.audit.record(action="restore", user=identity.user, request_id=ctx.request_id, actor="human",
-                         project_id=project_id, detail={"restored_version": request.version},
-                         superset_assets=[{"type": "dashboard", "id": applied["dashboard"]["id"], "action": "restored"}])
-    return {"project_id": project_id, "restored_version": request.version, "dashboard": applied["dashboard"],
-            "drift": service.lifecycle.drift(service.store.get_version(project_id, request.version))}
+# Restoring a version in place had no caller (ADR 0027). Undo in the Studio re-applies the previous
+# specification; the lifecycle keeps `specification_at` for it.
 
 
 # ── people ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1323,7 +1386,10 @@ def people_create(username: str, identity: Identity = Depends(caller)) -> Any:
 def audit(request_id: Optional[str] = None, project_id: Optional[str] = None, action: Optional[str] = None,
           limit: int = 200, identity: Identity = Depends(caller)) -> Any:
     service.policy.require(identity, "audit.read")
-    return service.audit.read(request_id=request_id, project_id=project_id, action=action, limit=min(limit, 2000))
+    found = service.audit.read(request_id=request_id, project_id=project_id, action=action, limit=min(limit, 2000))
+    # reading the trail is itself on it (S7), with what was asked — written after, so it is not in its own answer
+    _read(identity, "audit", project_id, request_id=request_id, action=action, records=len(found))
+    return found
 
 
 @app.get("/audit/verify")

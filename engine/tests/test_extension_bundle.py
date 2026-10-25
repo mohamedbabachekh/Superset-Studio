@@ -81,23 +81,31 @@ def test_the_bundle_is_laid_out_as_superset_reads_one():
                        ("/projects/<project_id>/report", "GET"),
                        # one dataset with its columns, and where it comes from: the modelling screen
                        ("/datasets/<dataset_id>", "GET"), ("/datasets/<dataset_id>/lineage", "GET"),
-                       ("/projects/<project_id>/versions/<version>/package", "GET"),
+                       # the review card's two decisions; the package is no longer read through Superset (S1)
+                       ("/projects/<project_id>/approve", "POST"), ("/projects/<project_id>/reject", "POST"),
                        ("/projects/<project_id>/alter", "POST"),
                        # where a version may go, where it has been, and taking it there
                        ("/targets", "GET"), ("/projects/<project_id>/deployments", "GET"),
                        ("/projects/<project_id>/versions/<version>/deploy", "POST")]
-    assert not re.search(r"approve|reject|restore|discard|/audit|/people", api.split('"""', 2)[2])
+    # the review card decides through it (ADR 0027), bound to a version and its sha256; nothing else that
+    # decides, restores or reads the trail does
+    assert not re.search(r"restore|discard|/audit|/people|/package", api.split('"""', 2)[2])
+    assert '"version": version, "sha256": sha256' in api
     # a POST is refused without Superset's CSRF token: Flask-AppBuilder exempts an API unless told otherwise
     assert "    csrf_exempt = False\n" in api
-    # who is asking comes from Superset's session, on the server
-    assert '"X-SharpSight-User": g.user.username' in api and "request.headers" not in api
+    # who is asking comes from Superset's session, on the server, and is SIGNED (ADR 0027, S2): every call the
+    # gateway makes carries the assertion, and none names its user in a header the engine would have to trust
+    assert "user or g.user.username" in api and "g.user.username, 120" in api and "request.headers" not in api
+    assert "ASSERTION_HEADER: assertion(key, user, method, path)" in api
+    assert "X-SharpSight-User" not in api
 
 
 def test_the_engine_answers_superset_s_token_for_what_a_developer_does_and_no_other(monkeypatch):
-    """Superset holds a token of its own. « The extension approves nothing » must not rest on the extension's
-    source: with that token the engine itself refuses everything but what a developer DOES — the projects,
-    the Studio and its draft, a validation, a commit, a run, and the governed lists the explorer shows — so
-    nothing inside Superset can approve, promote, restore or read the audit trail."""
+    """Superset holds a token of its own. What it reaches must not rest on the extension's source: with that
+    token the engine itself refuses everything but what a person does in the Studio — the projects, the Studio
+    and its draft, a validation, a commit, a run, the governed lists the explorer shows, and the review card's
+    two decisions (ADR 0027), each bound to a version and its sha256 — so nothing inside Superset can promote
+    to PROD, discard, read the audit trail or download a package (S1)."""
     from aibi import main
     from aibi.main import DEPLOY_MAY, SUPERSET_MAY, app, superset_may
 
@@ -119,29 +127,30 @@ def test_the_engine_answers_superset_s_token_for_what_a_developer_does_and_no_ot
                        ("GET", "/projects/{project_id}/picture/{slot}"),
                        ("GET", "/projects/{project_id}/report"),
                        ("GET", "/projects/{project_id}/studio"),
-                       ("GET", "/projects/{project_id}/versions/{version}/package"),
                        ("GET", "/runs/{run_id}"),
                        ("GET", "/templates"),
                        ("POST", "/projects/{project_id}/alter"),
+                       ("POST", "/projects/{project_id}/approve"),
                        ("POST", "/projects/{project_id}/commit"),
                        ("POST", "/projects/{project_id}/compose"),
                        ("POST", "/projects/{project_id}/draft/commit"),
                        ("POST", "/projects/{project_id}/draft/validate"),
                        ("POST", "/projects/{project_id}/pictures"),
                        ("POST", "/projects/{project_id}/propose"),
+                       ("POST", "/projects/{project_id}/reject"),
                        ("PUT", "/projects/{project_id}/draft")]
     # Deployment is parked in v1 (ADR 0027): Superset's token reaches where a version may go, where it has
     # been and taking it there only once AIBI_DEPLOY_ENABLED turns deployment back on. A deployment CARRIES
-    # OUT an approval that exists; the approval itself is refused below with every other decision.
+    # OUT an approval that exists; it is not one, and nothing else that decides is reached either.
     monkeypatch.setenv("AIBI_DEPLOY_ENABLED", "true")
     assert sorted(pair for pair in routes if superset_may(*pair)) == sorted(allowed + [
         ("GET", "/targets"), ("GET", "/projects/{project_id}/deployments"),
         ("POST", "/projects/{project_id}/versions/{version}/deploy")])
-    for refused in (("POST", "/projects/{project_id}/approve"), ("POST", "/projects/{project_id}/reject"),
-                    ("POST", "/projects/{project_id}/restore"), ("POST", "/projects/{project_id}/discard"),
-                    ("POST", "/projects/generate"), ("GET", "/audit"), ("POST", "/people/sync"),
-                    ("POST", "/tools/{name}")):
+    for refused in (("POST", "/projects/{project_id}/discard"), ("GET", "/audit"), ("POST", "/people/sync"),
+                    ("GET", "/projects/{project_id}/versions/{version}/package")):
         assert refused in routes and not superset_may(*refused), refused
+    # and a route the engine no longer has is not one Superset's token would reach if it came back unnoticed
+    assert not superset_may("POST", "/tools/{name}") and not superset_may("POST", "/projects/{project_id}/restore")
     # and what the extension's backend asks is exactly what the engine answers it for: the parked deployment
     # calls are still in the extension, and answer 404 through it while deployment is off
     api = (_folder() / "backend" / "src" / "sharpsight" / "bi" / "api.py").read_text(encoding="utf-8")

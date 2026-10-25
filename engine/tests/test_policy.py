@@ -132,6 +132,33 @@ def test_the_requester_cannot_approve_their_own_dashboard_for_production(policy)
         policy.require_approver(policy.identify("release.manager"), "PROD", "release.manager")
 
 
+def test_by_default_the_requester_does_not_approve_their_own_dashboard_even_for_uat(policy):
+    """ADR 0027: one approver, someone other than whoever asked — the version's creator, the project's, or the
+    draft's owner. The setting is off unless policies.yaml says true in so many words."""
+    reviewer = policy.identify("lead.reviewer")
+    assert policy.allows_self_approval() is False
+    assert policy.require_approver(reviewer, "UAT", "dev.user") is False
+    with pytest.raises(PolicyError) as refused:
+        policy.require_approver(reviewer, "UAT", "lead.reviewer")
+    assert refused.value.code == "self_approval"
+    with pytest.raises(PolicyError, match="someone else"):
+        policy.require_approver(reviewer, "UAT", "dev.user", {"dev.user", "lead.reviewer"})
+
+
+def test_with_the_setting_on_a_self_approval_is_allowed_and_said(policy, registry):
+    reviewer = policy.identify("lead.reviewer")
+    for spelled in ("true", "yes", 1):                       # not true in so many words: still off
+        registry.policies["approval"]["allow_self_approval"] = spelled
+        with pytest.raises(PolicyError):
+            policy.require_approver(reviewer, "UAT", "lead.reviewer")
+    registry.policies["approval"]["allow_self_approval"] = True
+    assert policy.require_approver(reviewer, "UAT", "lead.reviewer") is True
+    assert policy.require_approver(reviewer, "UAT", "dev.user") is False
+    # production still needs a second person, whatever the setting
+    with pytest.raises(PolicyError, match="second person"):
+        policy.require_approver(policy.identify("release.manager"), "PROD", "release.manager")
+
+
 def test_the_ai_can_never_approve(registry_copy):
     path = registry_copy / "security" / "rbac.yaml"
     rbac = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -331,6 +358,28 @@ def test_an_account_is_made_only_for_a_person_of_rbac_and_its_password_is_not_ke
             people.create(manager, nobody, "r2")
     with pytest.raises(PolicyError, match="access.manage"):
         people.sync(policy.identify("dev.user"), "r3")
+
+
+def test_every_sharpsight_role_exists_in_superset_after_a_sync_held_or_not(registry, policy, tmp_path):
+    """Superset's addon grants SharpSight's pages to the `sharpsight_*` roles, not to Alpha and Gamma (ADR
+    0027): a role nobody holds yet must exist all the same, or the grant is to nobody."""
+    people, engine = _people(registry, policy, tmp_path, {"admin": ["Admin"]})
+    done = people.sync(policy.identify("release.manager"), "r1")
+    declared = set(registry.rbac.superset_roles)
+    assert declared == {"sharpsight_bi_developer", "sharpsight_bi_reviewer", "sharpsight_bi_release_manager",
+                        "sharpsight_cem_analyst", "sharpsight_cem_regional_analyst", "sharpsight_auditor"}
+    assert declared <= set(engine.roles) and declared <= set(done["roles"])
+    # and every role a user of rbac.yaml would be given is among them
+    assert {r for u in registry.rbac.users for r in people.engine_roles(u)} <= declared
+
+
+def test_a_superset_role_must_carry_a_role_of_rbac(registry_copy):
+    path = registry_copy / "security" / "rbac.yaml"
+    rbac = yaml.safe_load(path.read_text(encoding="utf-8"))
+    rbac["superset_roles"].append("Alpha")
+    path.write_text(yaml.safe_dump(rbac), encoding="utf-8")
+    with pytest.raises(Exception, match="superset_roles"):
+        Registry(registry_copy)
 
 
 def test_a_developer_s_account_reaches_sql_lab_where_the_sharpsight_panel_is(registry, policy, tmp_path):

@@ -4,8 +4,8 @@
     python -m aibi.cli generate "<request>" [--user dev.user]
     python -m aibi.cli run <run id>
     python -m aibi.cli project <project id>
-    python -m aibi.cli approve <project id> UAT --user lead.reviewer
-    python -m aibi.cli approve <project id> PROD --user release.manager --confirm --comment "…"
+    python -m aibi.cli approve <project id> [UAT] --user lead.reviewer
+    python -m aibi.cli approve <project id> PROD --user release.manager --comment "…"
     python -m aibi.cli reject <project id> --user lead.reviewer --comment "…"
     python -m aibi.cli discard <project id>                    a project still in DEV, taken away
     python -m aibi.cli people --user release.manager           BI-engine accounts given the roles rbac.yaml says
@@ -13,7 +13,10 @@
     python -m aibi.cli audit [--project <id>] [--request <id>] --user lead.reviewer
     python -m aibi.cli compatibility                           the matrix, beside what is actually running
 
-It calls the service like any other client: with the gateway's token, and a user named on each call.
+It calls the service with the engine's own token (AIBI_API_TOKEN) and a user named on each call: the
+break-glass path, every call of which is on the audit trail as `channel=cli` (ADR 0027). A decision names
+what it decides on — the latest version and the sha256 of its package, read just before and printed — as
+one taken in the Studio does; the engine refuses it if that changed in between.
 """
 from __future__ import annotations
 
@@ -47,6 +50,18 @@ def call(method: str, path: str, user: str, **kwargs: Any) -> Any:
         print(f"refused ({answer.status_code}): {reason}", file=sys.stderr)
         sys.exit(1)
     return answer.json()
+
+
+def latest_decidable(project_id: str, user: str) -> dict[str, Any]:
+    """The version a decision from here is taken on: the latest, with its package's checksum, said aloud."""
+    versions = call("GET", f"/projects/{project_id}", user).get("versions") or []
+    if not versions:
+        print(f"refused: {project_id} has no version to decide on", file=sys.stderr)
+        sys.exit(1)
+    latest = versions[-1]
+    sha256 = (latest.get("package") or {}).get("sha256") or ""
+    print(f"deciding on {project_id} {latest['version']} ({latest['status']}), package sha256 {sha256 or 'none'}")
+    return {"version": latest["version"], "sha256": sha256, "status": latest["status"]}
 
 
 def _brief(summary: dict[str, Any]) -> str:
@@ -199,8 +214,10 @@ def main() -> int:
             command.add_argument("--gate", choices=["UAT", "PROD"], default="UAT")
             command.add_argument("--comment", default="")
         if name == "approve":
-            command.add_argument("target", choices=["UAT", "PROD"])
-            command.add_argument("--confirm", action="store_true")
+            # the gate is the version's: in review it is UAT, in UAT it is PROD. Named, it is checked, not chosen
+            command.add_argument("target", nargs="?", choices=["UAT", "PROD"])
+            command.add_argument("--confirm", action="store_true", help="kept for older scripts: a decision that "
+                                 "names its version and package is the confirmation")
         if name in ("approve", "reject", "commit"):
             command.add_argument("--comment", default="")
         if name == "person":
@@ -244,15 +261,22 @@ def main() -> int:
     elif args.command == "project":
         print(json.dumps(call("GET", f"/projects/{args.project_id}", args.user), indent=2, ensure_ascii=False))
     elif args.command == "approve":
-        record = call("POST", f"/projects/{args.project_id}/approve", args.user,
-                      json={"target": args.target, "comment": args.comment, "confirm": args.confirm})
+        on = latest_decidable(args.project_id, args.user)
+        towards = "PROD" if on.pop("status") in ("UAT", "APPROVED_FOR_PROD") else "UAT"
+        if args.target and args.target != towards:
+            print(f"refused: {args.target} was named, and an approval of this version is for {towards}. "
+                  "Nothing was decided.", file=sys.stderr)
+            return 1
+        record = call("POST", f"/projects/{args.project_id}/approve", args.user, json={**on, "comment": args.comment})
         print(f"{record['project_id']} {record['version']} — {record['status']}")
         print("  gates    " + " → ".join(h["status"] for h in record["history"]))
         if record.get("package"):
             print(f"  package  {record['package'].get('exported_to') or record['package']['file']}  "
                   f"sha256 {record['package']['sha256']}  (verified: the file cut when the version was generated)")
     elif args.command == "reject":
-        record = call("POST", f"/projects/{args.project_id}/reject", args.user, json={"comment": args.comment})
+        on = latest_decidable(args.project_id, args.user)
+        on.pop("status")
+        record = call("POST", f"/projects/{args.project_id}/reject", args.user, json={**on, "comment": args.comment})
         print(f"{record['project_id']} {record['version']} — {record['status']}")
     elif args.command == "compatibility":
         found = call("GET", "/compatibility", args.user)

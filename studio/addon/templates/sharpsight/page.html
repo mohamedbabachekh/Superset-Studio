@@ -48,10 +48,16 @@
     (async function () {
       const out = document.getElementById('sharpsight-content');
       const primary = "{{ theme_tokens.colorPrimary | default('#0972BC') }}";
+      const french = {{ 'true' if sharpsight_french else 'false' }};
+      const ask = {{ (sharpsight_ask or []) | tojson }};
       try {
         const answer = await fetch('/extensions/sharpsight/bi/projects', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
-        const said = await answer.json();
-        if (!answer.ok) throw new Error(said.message || 'refused (' + answer.status + ')');
+        const said = await answer.json().catch(function () { return {}; });
+        if (!answer.ok) {
+          const error = new Error(said.message || 'refused (' + answer.status + ')');
+          error.status = answer.status;
+          throw error;
+        }
         out.textContent = '';
         const table = document.createElement('table');
         table.style.cssText = 'border-collapse:collapse;width:100%;background:#fff;border:1px solid #E3E6EC;border-radius:10px';
@@ -81,7 +87,25 @@
         out.appendChild(table);
         out.dataset.rows = said.result.length;
       } catch (error) {
-        out.textContent = error.message; out.dataset.problem = '1';
+        out.textContent = ''; out.dataset.problem = '1';
+        if (error.status !== 401 && error.status !== 403) { out.textContent = error.message; return; }
+        // A refusal said by the engine after the page was drawn: the same card as refused.html, in plain DOM,
+        // with the engine's own sentence and whom to ask — never the raw JSON.
+        const card = document.createElement('div');
+        card.setAttribute('role', 'alert'); card.dataset.status = String(error.status);
+        card.style.cssText = 'border:1px solid #E3E6EC;border-left:4px solid #C27A00;border-radius:10px;padding:20px 24px;background:#fff';
+        const title = document.createElement('h2');
+        title.style.cssText = 'font-size:18px;font-weight:600;margin:0 0 10px';
+        title.textContent = french ? 'Accès non autorisé' : 'Not allowed';
+        const sentence = document.createElement('p');
+        sentence.style.cssText = 'margin:0 0 10px'; sentence.textContent = error.message;
+        const whom = document.createElement('p');
+        whom.style.cssText = 'margin:0;color:#5B6472';
+        whom.textContent = french
+          ? 'Pour obtenir l’accès, demandez à ' + (ask.length ? ask.join(', ') + ' (qui gère les rôles SharpSight) ou à ' : '') + 'un administrateur de Superset.'
+          : 'To get access, ask ' + (ask.length ? ask.join(', ') + ' (who manages SharpSight’s roles) or ' : '') + 'a Superset administrator.';
+        card.append(title, sentence, whom);
+        out.appendChild(card);
       }
     })();
   </script>
