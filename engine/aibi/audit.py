@@ -85,7 +85,8 @@ class AuditLog:
                outcome: str = "ok", detail: Optional[dict[str, Any]] = None,
                duration_ms: Optional[int] = None, metrics: Optional[list[str]] = None,
                visual_qa: Optional[dict[str, Any]] = None, git_commit: Optional[str] = None,
-               channel: Optional[str] = None, route: Optional[str] = None) -> dict[str, Any]:
+               channel: Optional[str] = None, route: Optional[str] = None,
+               card_sha256: Optional[str] = None) -> dict[str, Any]:
         body = {
             "timestamp": utcnow(),
             "action": action,
@@ -114,6 +115,9 @@ class AuditLog:
             body["channel"] = channel
         if route:
             body["route"] = route
+        # which vocabulary card the copilot's model was shown, on every turn it read (ADR 0027)
+        if card_sha256:
+            body["card_sha256"] = card_sha256
         body = self._scrub(body)
         with self._lock:
             self._seq += 1

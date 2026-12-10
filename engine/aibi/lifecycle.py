@@ -186,15 +186,12 @@ class Lifecycle:
         major, minor, _ = version_key(latest.version)
         return f"{major}.{minor + 1}.0"
 
-    def store_version(self, ctx: ToolContext, requirement: dict[str, Any], report: ValidationReport,
-                      dbt_results: Optional[list[dict[str, Any]]] = None, notes: Optional[list[str]] = None,
+    def store_version(self, ctx: ToolContext, requirement: dict[str, Any], report: ValidationReport, *,
+                      notes: Optional[list[str]] = None,
                       history: Optional[list[StatusChange]] = None) -> ProjectVersion:
         """Write everything this version IS into the project's folder. Nothing is committed yet.
-        `history`: the gates the run went through to get here; the version carries them on.
-
-        `dbt_results` is a legacy parameter, accepted and ignored: callers still pass it in its place, before
-        `notes`, and it goes in wave 3 with the last of them (ADR 0027). The package no longer has a folder
-        for the table builder, nor a file of its results."""
+        `history`: the gates the run went through to get here; the version carries them on. `notes` and
+        `history` are named, never positional: a parameter that once sat between them is gone (ADR 0027)."""
         notes = list(notes or [])
         body = self.tools.project(ctx)
         project_id = body["project_id"]
@@ -489,9 +486,13 @@ class Lifecycle:
 
     def promote(self, identity: Identity, project_id: str, target: str, comment: str, confirm: bool,
                 request_id: str, *, version: Optional[str] = None, sha256: Optional[str] = None,
-                channel: Optional[str] = None) -> ProjectVersion:
+                channel: Optional[str] = None, publish: bool = False) -> ProjectVersion:
         """Approve the latest version for `target`. `version` and `sha256`, when given, are what the person
-        was shown, and the approval is refused unless they are still the latest version and its package."""
+        was shown, and the approval is refused unless they are still the latest version and its package.
+
+        `publish`: the v1 approval (ADR 0027), where there is one Superset and « Live » means published. A
+        version approved into UAT is then published at once, granted to the roles rbac.yaml gives it, and the
+        Live dashboard it replaces — when it was edited on a DEV copy — is withdrawn."""
         record = self.store.latest_version(project_id)
         if record is None:
             raise LifecycleError(f"BI project {project_id} has no version to promote")
@@ -561,6 +562,8 @@ class Lifecycle:
                                   deployment={"target": target, "version": record.version}, detail={"reason": broken})
                 raise LifecycleError(f"approved, and it failed on its way into UAT: {broken}")
             record.move("UAT", by="system", note=f"package {record.package['sha256'][:16]}… verified")
+            if publish:
+                marks = self.publish(project_id, record, identity.user)
         else:
             marks = {"published": True, "is_managed_externally": True,
                      "certified_by": f"{identity.user} (SharpSight)",
@@ -612,6 +615,33 @@ class Lifecycle:
                           deployment={"target": target, "version": record.version, "git_commit": record.git_commit,
                                       "tag": tag, "package": record.package, "comment": comment})
         return record
+
+    def publish(self, project_id: str, record: ProjectVersion, by: str) -> dict[str, Any]:
+        """Make an approved version Live in the one Superset of v1: the dashboard is published and marked, and
+        the Live dashboard it replaces, if it was edited on a DEV copy, is withdrawn — unpublished, kept, and
+        named on the project as retired, so nothing is deleted on the strength of an approval. Returns the
+        marks set, for the audit record.
+
+        Who may open it is the roles rbac.yaml gives it. They were written at every apply, and `promote` has
+        just refused the approval if the BI engine held anything else (access_differences), so publishing is
+        the moment those grants take effect, not a moment to write new ones."""
+        project = self.store.get_project(project_id) or {}
+        engine = project.get("engine") or {}
+        dashboard_id = record.dashboard["id"]
+        marks = {"published": True, "certified_by": f"{by} (SharpSight)",
+                 "certification_details": f"SharpSight BI project {project_id} v{record.version} — Live. "
+                                          f"Package sha256 {record.package['sha256'][:16]}…"}
+        self.superset.update_dashboard(dashboard_id, marks)
+        live = project.get("live") or {}
+        replaced = ((live.get("engine") or {}).get("dashboard") or {}).get("id")
+        if replaced and replaced != dashboard_id:
+            self.superset.update_dashboard(replaced, {"published": False, "certified_by": "",
+                                                      "certification_details": ""})
+            project.setdefault("retired", []).append({"dashboard": replaced, "version": live.get("version"),
+                                                      "replaced_by": record.version, "at": utcnow()})
+            project.pop("live", None)
+            self.store.save_project(project_id, project, utcnow())
+        return {**marks, "roles": (engine.get("access") or {}).get("roles", []), "replaced": replaced}
 
     def who_gets_in(self, project: dict[str, Any]) -> dict[str, Any]:
         """Ask the BI engine, role by role: an account with no SharpSight role must be refused; an account
@@ -732,6 +762,65 @@ class Lifecycle:
                                   "status": latest.status if latest else None, "packages_removed": packages})
         return {"project_id": project_id, "discarded": True, "removed_from_bi_engine": len(removed),
                 "generated_datasets": [d.id for d in generated]}
+
+    # ── the next version of a Live dashboard ────────────────────────────────────────────────────────────────
+    def dev_copy(self, project_id: str, by: str, request_id: str) -> Optional[dict[str, Any]]:
+        """The DEV copy the next version of a Live dashboard is edited on (ADR 0027): v1 has one Superset, so
+        a change applied to the Live dashboard in place would be seen by its whole audience before anybody
+        reviewed it. None when the project needs no copy — it is not Live, or its copy exists already.
+
+        The copy is Superset's own (charts duplicated, layout and filters carried), under an address of its own
+        and unpublished. Each slot is matched to its copied chart by its place in the layout, so the copilot
+        keeps writing the same slot; the Live dashboard is kept on the project as `live`, untouched, until an
+        approval of the next version publishes the copy and withdraws it (publish)."""
+        project = self.store.get_project(project_id)
+        latest = self.store.latest_version(project_id)
+        if project is None or project.get("live") or latest is None or latest.status not in HELD:
+            return None
+        engine = project.get("engine") or {}
+        live_id = (engine.get("dashboard") or {}).get("id")
+        if not live_id:
+            raise LifecycleError(f"{project_id} is Live and its dashboard is not in Superset: nothing to copy")
+        spec = DashboardSpec(**project["spec"])
+        slug = f"{project_id}-next"
+        copy_id = self.superset.copy_dashboard(live_id, spec.dashboard.title, duplicate_charts=True)
+        try:
+            self.superset.update_dashboard(copy_id, {"slug": slug, "published": False, "certified_by": "",
+                                                     "certification_details": "",
+                                                     "external_url": f"sharpsight://bi-project/{project_id}"})
+
+            def places(dashboard_id: int) -> dict[str, Any]:
+                position = json.loads((self.superset.get_dashboard(dashboard_id) or {}).get("position_json") or "{}")
+                return {key: (entry.get("meta") or {}).get("chartId") for key, entry in position.items()
+                        if isinstance(entry, dict) and entry.get("type") == "CHART"}
+
+            original, copied = places(live_id), places(copy_id)
+            by_old_id = {chart_id: key for key, chart_id in original.items()}
+            by_name = {c.get("slice_name"): c.get("id") for c in self.superset.dashboard_charts(copy_id)}
+            charts: dict[str, Any] = {}
+            for slot, chart in self.tools.live_charts(engine).items():
+                new_id = copied.get(by_old_id.get(chart["id"], "")) or by_name.get(chart.get("name"))
+                if new_id is None or new_id == chart["id"]:
+                    raise LifecycleError(f"the copy of {project_id}'s Live dashboard has no chart for {slot}")
+                found = self.superset.get_chart(new_id) or {}
+                charts[slot] = {**chart, "id": new_id, "uuid": found.get("uuid")}
+        except Exception:
+            self.superset.delete_dashboard(copy_id)            # a half-made copy is not left behind
+            raise
+        found = self.superset.get_dashboard(copy_id) or {}
+        public = (engine.get("dashboard") or {}).get("url", "").split("/superset/dashboard/")[0]
+        project["live"] = {"engine": engine, "version": latest.version, "copied_at": utcnow(), "by": by}
+        project["engine"] = {**engine, "dashboard": {"id": copy_id, "uuid": found.get("uuid"), "slug": slug,
+                                                     "url": f"{public}/superset/dashboard/{slug}/"},
+                             "charts": {**(engine.get("charts") or {}), **charts}}
+        self.store.save_project(project_id, project, utcnow())
+        self.audit.record(action="dev_copy", user=by, request_id=request_id, actor="human", project_id=project_id,
+                          superset_assets=[{"type": "dashboard", "id": copy_id, "slug": slug, "action": "copied",
+                                            "from": live_id},
+                                           *({"type": "chart", "id": c["id"], "slot": s, "action": "copied"}
+                                             for s, c in charts.items())],
+                          detail={"live_version": latest.version, "live_dashboard": live_id})
+        return project["engine"]["dashboard"]
 
     # ── restore ─────────────────────────────────────────────────────────────────────────────────────────────
     def specification_at(self, project_id: str, version: str) -> DashboardSpec:

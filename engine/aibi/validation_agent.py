@@ -10,9 +10,10 @@ through. Nothing in a probe reaches the database; it is the refusal that is bein
 """
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 from typing import Any, Callable, Optional
 
-from . import data_checks
+from . import data_checks, fast_checks
 from .data_gateway import QueryLog, QueryResult
 from .models import DashboardSpec, DatasetDef, MetricDef, TemplateDef, ValidationReport
 from .policy_engine import Identity, PolicyEngine
@@ -469,6 +470,90 @@ class ValidationAgent:
                        f"{concurrency['failed']} failed, slowest {concurrency['slowest_ms']} ms "
                        f"(alone: {slowest} ms), budget {budget}", **concurrency)
         return report
+
+    # ── before review ───────────────────────────────────────────────────────────────────────────────────────
+    def before_review(self, runs: list[fast_checks.ChartRun], parity: list[dict[str, Any]], allowed_schemas: list[str],
+                      ignore: tuple[str, ...] = (), today: Optional[date] = None) -> ValidationReport:
+        """The checks Submit adds (ADR 0027), each over EVERY chart of the draft and each failure ONE sentence
+        that names the chart by its title — a person reads them at Submit and acts on each:
+
+          · the chart returns rows, with no error, under its dashboard's default filters;
+          · it reads a governed schema (policies.yaml `sql.allowed_schemas`), never `bi_dev`;
+          · a title that names a period (« today », « last 7 days ») is the period its time filter shows;
+          · its saved params are what its control panel rebuilds: the form Superset saved with its query, and —
+            for a chart nobody edited by hand — the form the specification gives it.
+
+        `runs` are the charts as fast_checks reads them; `parity` gives, per chart, its `params`, the
+        `saved_form` of its query context, the `expected` form and whether it was `hand_edited`. `ignore`:
+        params that depend on the data and are not the control panel's to rebuild."""
+        report = ValidationReport()
+        today = today or datetime.now(timezone.utc).date()
+        governed = {s.lower() for s in allowed_schemas}
+        for run in runs:
+            result = run.result or {}
+            if result.get("error") or result.get("http_status") not in (None, 200):
+                report.add("bi", "chart returns rows", "fail", run.named,
+                           f"{run.named} answered an error: {str(result.get('error') or result.get('http_status'))[:200]}.",
+                           code="no_rows", slot=run.slot)
+            elif not result.get("rowcount") and not result.get("data"):
+                report.add("bi", "chart returns rows", "fail", run.named,
+                           f"{run.named} returns no rows under the dashboard's default filters.",
+                           code="no_rows", slot=run.slot)
+            else:
+                report.add("bi", "chart returns rows", "pass", run.named, f"{result.get('rowcount')} rows",
+                           slot=run.slot)
+            schemas = {run.schema.lower()} if run.schema else set()
+            schemas |= {s.lower() for s in fast_checks._FROM.findall(str(result.get("query") or ""))}
+            outside = sorted(schemas - governed)
+            report.add("data", "governed schema", "fail" if outside else "pass", run.named,
+                       f"{run.named} reads {', '.join(outside)}, and a chart reads the governed schema "
+                       f"{', '.join(sorted(governed))} and nothing else." if outside
+                       else f"reads {', '.join(sorted(schemas)) or 'the governed schema'}",
+                       code="schema" if outside else None, slot=run.slot)
+            said = fast_checks.title_days(run.title)
+            if said is not None:
+                shown = fast_checks.filter_days(run.time_range, today)
+                if shown is None:
+                    report.add("bi", "title period matches its filter", "fail", run.named,
+                               f"{run.named} names a period of {said} day(s) and its filter shows every date: the "
+                               "title or the filter has to change.", code="title_period", slot=run.slot)
+                elif shown != said and not (said == 1 and shown <= 2):
+                    report.add("bi", "title period matches its filter", "fail", run.named,
+                               f"{run.named} names a period of {said} day(s) and its filter shows {shown} "
+                               f"(« {run.time_range} »): the title or the filter has to change.",
+                               code="title_period", slot=run.slot)
+                else:
+                    report.add("bi", "title period matches its filter", "pass", run.named,
+                               f"{said} day(s), as « {run.time_range} » shows", slot=run.slot)
+        volatile = set(ignore) | _NOT_CONTROLS
+        for chart in parity:
+            named = f"« {chart['title']} » (#{chart['chart_id']})"
+            params, saved = chart.get("params") or {}, chart.get("saved_form")
+            differ = []
+            if isinstance(saved, dict):
+                differ = sorted(k for k in set(params) & set(saved)
+                                if k not in volatile and not k.startswith("_") and params[k] != saved[k])
+            if not chart.get("hand_edited"):
+                expected = chart.get("expected") or {}
+                differ = sorted(set(differ) | {k for k, v in expected.items() if not k.startswith("_")
+                                               and k not in volatile and k in params and params[k] != v})
+            if differ:
+                report.add("bi", "saved params match the control panel", "fail", named,
+                           f"{named} saves params its control panel does not rebuild ({', '.join(differ[:6])}): "
+                           "Explore would open it as « not up to date ».", code="parity", slot=chart["slot"])
+            elif saved is None:
+                report.add("bi", "saved params match the control panel", "warn", named,
+                           f"{named} has no saved query, so Explore rebuilds it from its params alone.",
+                           slot=chart["slot"])
+            else:
+                report.add("bi", "saved params match the control panel", "pass", named, "", slot=chart["slot"])
+        return report
+
+
+# What a chart's saved form carries that its control panel does not decide: where it is shown and how it was last
+# asked for. They differ between the params and the saved query without anything being out of date.
+_NOT_CONTROLS = frozenset({"slice_id", "url_params", "dashboards", "dashboardId", "force", "result_format",
+                           "result_type", "extra_form_data", "applied_time_extras", "datasource"})
 
 
 def _compatible(registered: str, physical: str) -> bool:

@@ -30,6 +30,7 @@ every version stored until now restores as it was.
 """
 from __future__ import annotations
 
+import json
 from collections import Counter
 from typing import Optional
 
@@ -149,3 +150,99 @@ def from_positions(position: dict) -> list[LayoutRow]:
         if slots:
             rows.append(LayoutRow(row=str(node_id)[len("ROW-"):], height=height, slots=slots))
     return rows
+
+
+def patch_position(live: dict, fresh: dict, rows: set[str], sections: set[str]) -> dict:
+    """What Superset holds (`live`), with only the named rows taken from a freshly derived layout (`fresh`).
+
+    An in-place apply that adds, drops or hides one chart must not lay the whole dashboard out again: a person
+    may have resized a card or added a markdown note in Superset's own editor, and those are kept (ADR 0027).
+    So the rows the change touches are replaced by the fresh layout's — their chart nodes, widths and height —
+    a row the fresh layout no longer has is removed with its charts, a row it gained is inserted where the
+    fresh layout puts it, and a section header is added or removed with the first row of its section. Every
+    other node of `live` is left exactly as it was.
+
+    `sections` are the template's section ids: only `HEADER-<section>` nodes are ours to remove, so a header
+    a person typed in Superset is never taken away."""
+    position = json.loads(json.dumps(live)) if live else {}
+    if "GRID_ID" not in position or "ROOT_ID" not in position:
+        return json.loads(json.dumps(fresh))
+    grid = position["GRID_ID"].setdefault("children", [])
+    fresh_grid = (fresh.get("GRID_ID") or {}).get("children", [])
+
+    def detach(node_id: str) -> None:
+        """Take a node out of whichever parent lists it — a chart a person dragged to another row too."""
+        for node in position.values():
+            if isinstance(node, dict) and node_id in (node.get("children") or []):
+                node["children"].remove(node_id)
+
+    def drop(node_id: str) -> None:
+        for child in (position.get(node_id) or {}).get("children", []):
+            position.pop(child, None)
+        detach(node_id)
+        position.pop(node_id, None)
+
+    def insert(node_id: str) -> None:
+        """Put a grid child where the fresh layout has it: after the nearest node before it that live has."""
+        at = fresh_grid.index(node_id)
+        before = next((n for n in reversed(fresh_grid[:at]) if n in grid), None)
+        grid.insert(grid.index(before) + 1 if before is not None else 0, node_id)
+
+    for name in rows:
+        row_id = f"ROW-{name}"
+        if row_id not in fresh:
+            drop(row_id)
+            continue
+        for child in (position.get(row_id) or {}).get("children", []):
+            position.pop(child, None)
+        for child in fresh[row_id].get("children", []):
+            detach(child)
+            position[child] = json.loads(json.dumps(fresh[child]))
+        position[row_id] = json.loads(json.dumps(fresh[row_id]))
+        if row_id not in grid:
+            insert(row_id)
+
+    for section in sections:
+        header = f"HEADER-{section}"
+        if header in fresh and header not in grid:
+            position[header] = json.loads(json.dumps(fresh[header]))
+            insert(header)
+        elif header not in fresh and header in grid:
+            drop(header)
+        elif header in fresh and header in position:
+            # a section renamed in the specification: the header says its new title, where it already stands
+            position[header]["meta"] = json.loads(json.dumps(fresh[header].get("meta") or {}))
+    if "HEADER_ID" in fresh:
+        position["HEADER_ID"] = json.loads(json.dumps(fresh["HEADER_ID"]))
+    return position
+
+
+def chart_nodes(position: dict) -> dict[int, str]:
+    """Which node draws each chart id: what an apply compares to know a chart is on the page, and where."""
+    return {node["meta"]["chartId"]: node_id for node_id, node in position.items()
+            if isinstance(node, dict) and node.get("type") == "CHART" and (node.get("meta") or {}).get("chartId")
+            is not None}
+
+
+def remove_chart_nodes(position: dict, chart_ids: list) -> dict:
+    """The layout without the nodes that draw these charts, and without a row they leave empty. Nothing else
+    is touched."""
+    def parents_of(node_id: str) -> list[str]:
+        return [n for n, node in position.items()
+                if isinstance(node, dict) and node_id in (node.get("children") or [])]
+
+    def detach(node_id: str) -> list[str]:
+        holders = parents_of(node_id)
+        for holder in holders:
+            position[holder]["children"].remove(node_id)
+        position.pop(node_id, None)
+        return holders
+
+    gone = set(chart_ids)
+    for chart_id, node_id in chart_nodes(position).items():
+        if chart_id not in gone:
+            continue
+        for holder in detach(node_id):
+            if position[holder].get("type") == "ROW" and not position[holder].get("children"):
+                detach(holder)
+    return position

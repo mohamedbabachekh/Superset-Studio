@@ -325,6 +325,16 @@ class PolicyEngine:
                               "approves it (policies.yaml, approval.allow_self_approval is off)", "self_approval")
         return True
 
+    def may_approve(self, identity: Identity, requesters: set[str], target: str = "UAT") -> bool:
+        """Whether `identity` would be allowed to approve a dashboard these people asked for — the same rule
+        require_approver holds a decision to, asked without refusing anything, for a list (« Waiting for my
+        review ») that must not offer a decision the engine would then refuse."""
+        try:
+            self.require_approver(identity, target, next(iter(requesters), ""), requesters)
+        except PolicyError:
+            return False
+        return True
+
     # ── theme ───────────────────────────────────────────────────────────────────────────────────────────────
     def restricted(self, dataset: DatasetDef) -> list[str]:
         return [name for name, col in dataset.columns.items() if col.classification in RESTRICTED_CLASSIFICATIONS]

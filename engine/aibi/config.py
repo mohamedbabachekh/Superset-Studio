@@ -34,12 +34,16 @@ class Settings:
 
     api_token: str
     superset_gateway_token: str
-    # The model in front of the deterministic planner, if any. `none` (the default) calls nobody and needs no
-    # key or dependency; `claude` and `openai` are wired in aibi/llm.py and are opt-in per deployment.
+    # The copilot's model (aibi/llm.py, ADR 0027): `claude`, `openai`, `azure`, `openai_compatible` (with
+    # llm_base_url, the on-site choice) or `none` — the default, which calls nobody and answers in limited mode.
     llm_provider: str
     llm_model: str = ""
     llm_api_key: str = ""
     llm_base_url: str = ""
+    # Azure OpenAI names a resource, a deployment on it and an API version instead of a base URL and a model.
+    azure_endpoint: str = ""
+    azure_deployment: str = ""
+    azure_api_version: str = ""
     # The key Superset's extension signs each person's assertion with (aibi/identity.py, ADR 0027 S2). With
     # Superset's token the engine believes that assertion and no header; without a key it believes nothing.
     assertion_key: str = ""
@@ -118,6 +122,9 @@ def get_settings() -> Settings:
         llm_model=_env("AIBI_LLM_MODEL", ""),
         llm_api_key=_env("AIBI_LLM_API_KEY", ""),
         llm_base_url=_env("AIBI_LLM_BASE_URL", ""),
+        azure_endpoint=_env("AIBI_AZURE_ENDPOINT", ""),
+        azure_deployment=_env("AIBI_AZURE_DEPLOYMENT", ""),
+        azure_api_version=_env("AIBI_AZURE_API_VERSION", ""),
         deploy_enabled=deploy_enabled(),
         parallel_runs=max(1, int(_env("AIBI_PARALLEL_RUNS", "2"))),
     )

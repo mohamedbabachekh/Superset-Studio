@@ -549,6 +549,49 @@ ENVIRONMENT = {"DRAFT": "DEV", "AI_GENERATED": "DEV", "VALIDATING": "DEV", "VALI
 # Handed on: a version in one of these is neither regenerated in place nor discarded.
 HELD = ("APPROVED_FOR_UAT", "UAT", "APPROVED_FOR_PROD", "PROD")
 
+# What PEOPLE are shown: three states (ADR 0027). The ten gates stay underneath, and every one of them is still
+# held; a person is not asked to tell VALIDATING from AI_GENERATED to know that the dashboard is not in review
+# yet. A version sent back (UAT_FAILED) is work to do again, so it reads as a draft. v1 has one Superset, so
+# « Live » is not split into UAT and PROD: an approved dashboard is published, and that is what Live means.
+DRAFT_STEP, REVIEW_STEP, LIVE_STEP = "Draft", "In review", "Live"
+STEP = {"DRAFT": DRAFT_STEP, "AI_GENERATED": DRAFT_STEP, "VALIDATING": DRAFT_STEP, "VALIDATION_FAILED": DRAFT_STEP,
+        "UAT_FAILED": DRAFT_STEP, "READY_FOR_REVIEW": REVIEW_STEP, "APPROVED_FOR_UAT": LIVE_STEP,
+        "UAT": LIVE_STEP, "APPROVED_FOR_PROD": LIVE_STEP, "PROD": LIVE_STEP}
+
+
+def step(record: Optional["ProjectVersion"] = None, *, attempt: Optional[str] = None,
+         editing: bool = False) -> dict[str, Any]:
+    """The state a person is shown, a detail line, and the raw gate underneath, computed in one place so that
+    every surface reads the same name.
+
+    `record`: the project's latest version, or None when it has none yet. `attempt`: the gate of the project's
+    last generation or submission, which is what a project without a version — or with a newer draft than its
+    version — stands at. `editing`: a draft of the next version is being changed (a DEV copy of a Live
+    dashboard, or a draft sent back): the project reads as a Draft while its Live version stays Live. Pure: it
+    reads nothing but its arguments."""
+    gate = record.status if record is not None else attempt
+    if editing and record is not None and record.status in HELD:
+        # the next version is being edited: what is being worked on is a draft, whatever the last run said
+        gate = attempt if attempt is not None and STEP.get(attempt) == DRAFT_STEP else "DRAFT"
+    shown = STEP.get(gate or "DRAFT", DRAFT_STEP)
+    detail = ""
+    if shown == DRAFT_STEP:
+        refused = next((a for a in reversed(record.approvals) if a.decision == "rejected"), None) \
+            if record is not None else None
+        if gate in ("AI_GENERATED", "VALIDATING"):
+            detail = "Checking…"
+        elif gate == "VALIDATION_FAILED":
+            detail = "Checks found problems"
+        elif refused is not None and record is not None and record.status in ("DRAFT", "UAT_FAILED"):
+            detail = f"Sent back by {refused.by}" + (f": {refused.comment}" if refused.comment else "")
+    elif shown == REVIEW_STEP:
+        detail = "Waiting for a reviewer"
+    else:
+        by = next((a.by for a in reversed(record.approvals) if a.decision == "approved"), None) \
+            if record is not None else None
+        detail = f"Approved by {by}" if by else ""
+    return {"state": shown, "state_detail": detail, "gate": gate}
+
 
 class StatusChange(Strict):
     status: Gate

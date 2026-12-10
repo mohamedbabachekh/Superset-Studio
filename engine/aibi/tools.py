@@ -26,6 +26,7 @@ from typing import Any, Callable, Optional
 import requests
 from pydantic import BaseModel, Field
 
+from . import fast_checks
 from .audit import AuditLog
 from .chart_agent import ChartAgent
 from .dashboard_agent import DashboardAgent
@@ -170,6 +171,27 @@ def apply_access(superset: SupersetAdapter, policy: PolicyEngine, dashboard_id: 
                           "there (they restrict, they do not open): " + ", ".join(left))
     return {"audience": audience, "granted": granted, "rules": sorted(wanted), "assets": assets,
             "kept": {name: holders for name, holders in sorted(kept.items())}}
+
+
+def _as_object(value: Any) -> dict[str, Any]:
+    """A JSON document Superset keeps as text (a chart's `params`, its `query_context`), read as a mapping; an
+    empty mapping when it holds none or not one."""
+    if isinstance(value, dict):
+        return value
+    try:
+        found = json.loads(value or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def _datasource_id(params: dict[str, Any], chart: dict[str, Any]) -> Optional[int]:
+    """The Superset dataset a chart reads: its params say « 12__table »; a chart's own record may say it too."""
+    named = str(params.get("datasource") or "")
+    if "__" in named and named.split("__", 1)[0].isdigit():
+        return int(named.split("__", 1)[0])
+    found = chart.get("datasource_id")
+    return int(found) if isinstance(found, int) or str(found or "").isdigit() else None
 
 
 @dataclass
@@ -583,7 +605,9 @@ class Toolbox:
           "Its title and address come from the saved specification.")
     def create_superset_dashboard(self, ctx: ToolContext, note: dict) -> dict[str, Any]:
         body, spec = self._valid_spec(ctx)
-        slug = spec.dashboard.id
+        # A DEV copy of a Live dashboard has an address of its own (Lifecycle.dev_copy): the specification's
+        # id is the Live dashboard's, and Superset holds one dashboard per address.
+        slug = body.get("engine", {}).get("dashboard", {}).get("slug") or spec.dashboard.id
         known = body.get("engine", {}).get("dashboard", {}).get("id")
         existing = self.superset.get_dashboard(known) if known else None
         existing = existing or self.superset.get_dashboard(slug)
@@ -718,7 +742,8 @@ class Toolbox:
         filters = self.dashboards.native_filters(spec, engine["datasets"], charts, template)
         self.superset.update_dashboard(engine["dashboard"]["id"], {
             "dashboard_title": spec.dashboard.title,
-            "slug": spec.dashboard.id,
+            # a DEV copy keeps its own address: the specification's is the Live dashboard's
+            "slug": engine["dashboard"].get("slug") or spec.dashboard.id,
             "position_json": json.dumps(self.dashboards.layout(spec, template, charts)),
             "json_metadata": json.dumps(self.dashboards.json_metadata(spec, template, filters)),
             "css": self.dashboards.css(template, spec.theme.brand),
@@ -1206,6 +1231,103 @@ class Toolbox:
                                  "failed": [line(c) for c in seen if c.status == "fail"][:20],
                                  "warned": [line(c) for c in seen if c.status == "warn"][:20]}
         return report
+
+    @tool("check_before_review", "The checks Submit adds to the validation, over every chart of the draft as "
+          "Superset holds it now: each returns rows under the dashboard's default filters, reads the governed "
+          "schema only, has a title whose period is the one its filter shows, and has saved params that are "
+          "what its control panel rebuilds. Also names who edited the draft by hand in Superset.")
+    def check_before_review(self, ctx: ToolContext, note: dict) -> dict[str, Any]:
+        """What the re-audit of ADR 0027 found on charts nobody had checked — a « today » over 90 days (976), a
+        published chart on a `bi_dev` table (906), charts whose Explore says « not up to date » (56, 72, 74) —
+        made into checks a version must pass before it is offered for review. Each failure is one sentence
+        naming the chart by its title.
+
+        Hand edits are not set back (a requester owns their draft): they are listed, with who made them, so a
+        reviewer knows the version holds work no specification describes."""
+        body, spec = self._valid_spec(ctx)
+        engine = body.get("engine") or {}
+        template = self.registry.template(spec.dashboard.template)
+        dashboard = self.superset.get_dashboard(engine["dashboard"]["id"]) or {}
+        editors = self.superset_editors(body)
+        charts = self.live_charts(engine)
+        allowed = list(self.registry.policies.get("sql", {}).get("allowed_schemas") or ["bi"])
+        schema_of: dict[Any, Optional[str]] = {}
+        runs, parity = [], []
+        for component in spec.components:
+            chart = charts.get(component.slot)
+            if chart is None:
+                continue
+            live = self.superset.get_chart(chart["id"]) or {}
+            dataset = self.registry.dataset(component.dataset)
+            metric = self.registry.metric(component.metric)
+            engine_dataset = engine.get("datasets", {}).get(dataset.id)
+            params = _as_object(live.get("params"))
+            source = _datasource_id(params, live) or engine_dataset
+            if source not in schema_of:
+                schema_of[source] = (self.superset.get_dataset(source) or {}).get("schema") if source else None
+            # the period the chart shows on its dashboard: its own time range, or else the time filter's default
+            defaults, time_range = self.charts.dashboard_defaults(dashboard, chart["id"], dataset, engine_dataset)
+            own = params.get("time_range")
+            time_range = own if own not in (None, "", "No filter") else time_range
+            result = self.superset.chart_data(self.charts.query_context(
+                component, dataset, metric, source or engine_dataset, defaults, time_range))
+            title = live.get("slice_name") or chart.get("name") or component.title or component.slot
+            runs.append(fast_checks.ChartRun(
+                slot=component.slot, chart_id=chart["id"], title=title, kind=component.type, params=params,
+                result=result, dataset=dataset.id, schema=schema_of[source] or dataset.db_schema,
+                time_range=time_range, metric_key=metric.key, dimension=component.dimension))
+            expected = self.charts.form_data(component, dataset, metric, engine_dataset, template,
+                                             self.dashboards.scheme(spec, template),
+                                             spec.theme.sequential_scheme or template.theme.sequential_scheme)
+            parity.append({"slot": component.slot, "chart_id": chart["id"], "title": title, "params": params,
+                           "saved_form": _as_object(live.get("query_context")).get("form_data"),
+                           "expected": expected, "hand_edited": component.slot in editors["charts"]})
+        report = self.validation.before_review(runs, parity, allowed, ignore=self._DATA_DEPENDENT)
+        hand_edits = [{"chart": next((p["title"] for p in parity if p["slot"] == slot), slot), "slot": slot,
+                       "by": who} for slot, who in editors["charts"].items()]
+        if editors["dashboard"]:
+            hand_edits.append({"chart": None, "slot": None, "by": editors["dashboard"],
+                               "what": "the dashboard itself (layout, filters or title)"})
+        note.update(datasets=spec.datasets(), metrics=spec.metrics(), validation=report.summary(),
+                    detail={"failures": [c.detail for c in report.failures][:20], "hand_edits": hand_edits})
+        return {"report": report, "hand_edits": hand_edits, "people": editors["people"]}
+
+    def apply_in_place(self, ctx: ToolContext, before: DashboardSpec, after: DashboardSpec) -> dict[str, Any]:
+        """The changed charts of a draft written on the SAME chart ids, and the dashboard only when what it
+        holds — its layout, filters, sections, title — changed too. The engine's own fallback for the copilot's
+        Apply when no InPlaceApplier is installed: no pipeline, no screenshot; one PUT per changed chart, then
+        each changed chart asked for its rows."""
+        started = time.monotonic()
+        verdict = self.save_dashboard_spec(ctx, spec=after)
+        if not verdict.passed:
+            raise ToolError("the change is not a valid specification, and nothing was applied: " + "; ".join(
+                f"{c.name} ({c.subject}) {c.detail}".strip() for c in verdict.failures))
+        body = self.project(ctx)
+        engine = body.get("engine") or {}
+        was = {c.slot: c for c in before.components}
+        now = {c.slot: c for c in after.components}
+        for dataset_id in after.datasets():
+            if dataset_id not in (engine.get("datasets") or {}):
+                self.create_superset_dataset(ctx, dataset_id=dataset_id)
+        changed = [slot for slot, component in now.items() if was.get(slot) != component]
+        ids = [self.create_superset_chart(ctx, slot=slot)["id"] for slot in changed]
+        shape = lambda spec: (sorted(spec.dashboard.model_dump(exclude={"version"}).items()), spec.filters,  # noqa: E731
+                              [r.model_dump() for r in spec.layout], [s.model_dump() for s in spec.sections],
+                              spec.theme.model_dump(), sorted(c.slot for c in spec.components))
+        relaid = shape(before) != shape(after) or any(slot not in was for slot in now)
+        if relaid:
+            self.update_superset_dashboard(ctx)
+        body = self.project(ctx)
+        rows = {}
+        for slot in changed:
+            component = now[slot]
+            dataset, metric = self.registry.dataset(component.dataset), self.registry.metric(component.metric)
+            answer = self.superset.chart_data(self.charts.query_context(
+                component, dataset, metric, body["engine"]["datasets"][dataset.id]))
+            rows[slot] = {"rows": answer.get("rowcount"), "error": answer.get("error")}
+        return {"changed_chart_ids": ids, "changed_slots": changed, "dashboard_updated": relaid,
+                "removed_slots": [slot for slot in was if slot not in now], "rows": rows,
+                "ms": int((time.monotonic() - started) * 1000), "reload": True}
 
     @tool("commit_project_version", "Commit the project's files to the BI projects repository.", CommitArgs)
     def commit_project_version(self, ctx: ToolContext, note: dict, message: str) -> dict[str, Any]:

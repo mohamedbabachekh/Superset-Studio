@@ -1,25 +1,28 @@
-# The governed vocabulary the planner reads a request with.
+# The governed vocabulary a request is read with, in English and in French.
 #
-# This is what the deterministic planner understands today. When a language model is wired in (aibi/llm.py),
-# it produces the SAME structured requirement from freer wording, and everything downstream is unchanged —
-# so this file is also the list of intents a model is allowed to return.
+# A model (aibi/llm.py) receives this vocabulary through the card and returns a plan in its ids; the
+# deterministic reader (aibi/planner.py), which answers when no model is configured or the model is down, matches
+# these phrases itself. Both are checked by the same net in aibi/copilot.py, so this file is also the list of
+# intents, dimensions, grains and chart types a plan is allowed to name.
 intents:
   trend:
     purpose: trend
-    phrases: [daily trend, weekly trend, monthly trend, trend, over time, evolution, time series, timeline]
+    phrases: [daily trend, weekly trend, monthly trend, trend, over time, evolution, time series, timeline,
+              tendance, évolution, au fil du temps]
   ranking:
     purpose: ranking
-    phrases: [regional ranking, ranking, rank, top, league table, comparison by, breakdown by]
+    phrases: [regional ranking, ranking, rank, top, league table, comparison by, breakdown by, classement,
+              palmarès]
   distribution:
     purpose: distribution
-    phrases: [distribution, histogram, spread]
+    phrases: [distribution, histogram, spread, histogramme]
   # A part-to-whole view. It PREFERS a pie, and gets one only where the template's slot accepts it and the
   # metric's parts add up (metric.additive); otherwise it is drawn as the slot's next approved type, and
   # the run says so.
   share:
     purpose: distribution
     prefers: pie
-    phrases: [share by, share of, share, split by, split, composition, mix]
+    phrases: [share by, share of, share, split by, split, composition, mix, part de, répartition]
   # A trend read as a quantity, drawn from zero: an area.
   volume:
     purpose: trend
@@ -28,26 +31,100 @@ intents:
   geo:
     purpose: geo
     phrases: [geographic view, geographical view, geographic, geography, map, territorial view, carte, vue géographique]
+  # « tableau » alone is not a phrase here: « tableau de bord » is the dashboard itself.
   detail:
     purpose: detail
-    phrases: [detail table, details, detail, table of]
+    phrases: [detail table, details, detail, table of, tableau détaillé, détail]
 
 # whose colours the dashboard should wear, when the request says so (governance/registry/design/tokens.yaml, `brands`).
 # Without one of these, a dashboard wears SharpSight's.
 brands:
-  inwi: ["inwi's colours", "inwi's colors", inwi colours, inwi colors, inwi brand, inwi branding, inwi theme]
+  inwi: ["inwi's colours", "inwi's colors", inwi colours, inwi colors, inwi brand, inwi branding, inwi theme,
+         couleurs d'inwi, couleurs inwi]
 
 # words that name a column. Checked as whole words, longest first.
 dimensions:
   date: [date, daily, day, days]
   region: [region, regional, regions, région, régions, régional, régionale]
-  rat: [rat, radio access technology, technology, technologies]
+  rat: [rat, radio access technology, technology, technologies, technologie, techno]
   site_id: [site, sites]
 
 # a ranking with no dimension named ranks by the first of these the dataset has
 default_ranking_dimensions: [region, rat]
 
 time_grains:
-  P1D: [daily, day]
-  P1W: [weekly, week]
-  P1M: [monthly, month]
+  P1D: [daily, day, quotidien, quotidienne, journalier, journalière, jour par jour]
+  P1W: [weekly, week, hebdomadaire, semaine, semaine par semaine, par semaine]
+  P1M: [monthly, month, mensuel, mensuelle, mois, par mois]
+
+# The French names of the registered metrics. The metric registry is in English (its synonyms are what the
+# English reading matches); these are read the same way, and point at the same ids.
+metric_phrases:
+  cem.active_users: [utilisateurs actifs, abonnés actifs, utilisateurs]
+  cem.degraded_users: [utilisateurs dégradés, abonnés dégradés, utilisateurs impactés]
+  cem.degraded_rate: [taux de dégradation, taux dégradé, taux d'utilisateurs dégradés]
+  cem.qoe_score: [score qoe, qualité d'expérience, qualité de service perçue]
+
+# The French names of the templates, for the same reason: a template's own name and aliases are English.
+template_phrases:
+  executive: [exécutif, exécutive, vue exécutive, direction]
+  operational: [opérationnel, opérationnelle, exploitation]
+  geographic: [géographique]
+  management: [gestion, pilotage]
+  customer-experience: [expérience client]
+  telecom-kpi: [kpi télécom, kpi telecom, indicateurs télécom]
+
+# Words for a kind of chart. The id on the left is a visualization of visualizations.yaml; a slot still
+# decides whether it accepts it.
+chart_types:
+  map: [map, carte, choropleth]
+  bar: [bar chart, bar, bars, barres, histogramme en barres, diagramme en barres]
+  line: [line chart, line, courbe, ligne]
+  area: [area chart, area, aire, surface]
+  pie: [pie chart, pie, camembert, secteurs]
+  table: [table, tableau]
+  histogram: [histogram, histogramme]
+  big_number: [kpi, big number, headline number, card, tile, indicateur, chiffre clé]
+
+# The verbs of an edit, in both languages. The reader takes each to the closed operation it names.
+verbs:
+  add: [add, put, include, insert, ajoute, ajouter, rajoute, mets, insère]
+  remove: [remove, delete, drop, hide, take out, get rid of, retire, retirer, supprime, supprimer, enlève,
+           enlever, masque, cache]
+  replace: [replace, swap, remplace, remplacer]
+  rename: [rename, retitle, renomme, renommer]
+  make: [make, turn, rends, rendre, passe, mets]
+  regenerate: [regenerate, rebuild, redo, régénère, régénérer, refais, reconstruis]
+  move: [move, bring, send, déplace, déplacer, monte, descends]
+  sort: [sort, order, trie, trier, ordonne]
+
+# Words people use for what the registry does NOT govern, and the governed thing a question offers instead.
+# Nothing here is ever substituted: the copilot asks « Churn is not a governed metric: use Degraded Rate? ».
+ungoverned:
+  metrics:
+    churn rate: cem.degraded_rate
+    churn: cem.degraded_rate
+    attrition: cem.degraded_rate
+    customer happiness: cem.qoe_score
+    satisfaction: cem.qoe_score
+    nps: cem.qoe_score
+    arpu: null
+    revenue: null
+    chiffre d'affaires: null
+  dimensions:
+    device type: rat
+    device: rat
+    handset: rat
+    terminal: rat
+    city: region
+    ville: region
+    country: region
+    site: region
+  time_grains:
+    hourly: P1D
+    hour: P1D
+    par heure: P1D
+    horaire: P1D
+    quarterly: P1M
+    yearly: P1M
+    annual: P1M

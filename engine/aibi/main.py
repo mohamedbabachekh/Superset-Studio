@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import re
@@ -44,6 +45,7 @@ from .config import Settings, get_settings
 from .config import deploy_enabled as deploy_enabled_in_environment
 from .config import targets as config_targets
 from .copilot import Copilot, diff as spec_diff
+from .apply import ApplyError, InPlaceApplier
 from .data_gateway import DataGateway
 from .deploy import Deployer
 from .git_adapter import GitAdapter, GitError
@@ -51,12 +53,13 @@ from .layout import problems as layout_problems
 from .layout import resolve as layout_in_force
 from .layout import source as layout_source
 from .lifecycle import Lifecycle, LifecycleError
-from .llm import get_parser
+from .llm import NO_SUBJECT, get_parser, get_planner
 from .people import People
-from .models import HELD, ComponentSpec, DashboardSpec, Requirement, RunRecord, utcnow
+from .models import (HELD, LIVE_STEP, REVIEW_STEP, ComponentSpec, DashboardSpec, ProjectVersion, Requirement,
+                     RunRecord, step, utcnow)
 from .picture import PictureError, Pictures
-from .pipeline import Pipeline
-from .planner import new_steps, slugify
+from .pipeline import Pipeline, project_slug
+from .planner import new_steps
 from .policy_engine import Identity, PolicyEngine, PolicyError
 from .registry import Registry, RegistryError
 from .store import ProjectUnreadable, Store
@@ -91,6 +94,12 @@ class _ReadAhead:
         with self._guard:
             self._held.setdefault(prompt, []).append(requirement)
         return requirement
+
+    def hold(self, prompt: str, requirement: Requirement) -> None:
+        """A reading made elsewhere — the copilot's plan of a new dashboard — kept for the run of that prompt, so
+        the run builds what the person was answered about and the model is not asked a second time."""
+        with self._guard:
+            self._held.setdefault(prompt, []).append(requirement)
 
     def forget(self, prompt: str) -> None:
         """A request read ahead that will not run (refused with a 409): its reading is not kept."""
@@ -217,8 +226,14 @@ class Service:
         self.lifecycle = Lifecycle(self.tools, settings.exports_dir)
         # the Studio's tiles: one picture of the dashboard, cut per slot (aibi/picture.py)
         self.pictures = Pictures(self.tools.visual, state)
-        # the Studio's copilot: a request in words, answered with a proposal and never with a change
-        self.copilot = Copilot(self.registry, self.policy, self.tools.dashboards)
+        # the Studio's copilot: a model — or, with none configured, the deterministic reader in limited mode —
+        # that returns a plan the engine checks (ADR 0027). Its applies go through a Superset session of their
+        # own: a turn runs beside a generation's thread, and a requests session is not shared between threads.
+        self.planner = get_planner(settings, self.registry)
+        self.copilot = _copilot(self.registry, self.policy, self.tools.dashboards, self.planner)
+        self.applier = InPlaceApplier(
+            SupersetAdapter(settings.superset_url, settings.superset_user, settings.superset_password),
+            self.tools.charts, self.tools.dashboards)
         # taking a version to another Superset — the « run » environment — and proving it arrived
         self.deployer = Deployer(self.store, self.audit, self.lifecycle, self.policy, self.registry)
         self.targets = config_targets()
@@ -257,6 +272,15 @@ class Service:
                                   "deploy_enabled": self.settings.deploy_enabled,
                                   "datasets": len(self.registry.datasets), "metrics": len(self.registry.metrics),
                                   "templates": len(self.registry.templates)})
+
+
+def _copilot(registry: Registry, policy: PolicyEngine, dashboards: Any, planner: Any) -> Copilot:
+    """The copilot, handed the configured planner when it takes one. The planner seam and this route layer land
+    in the same wave (ADR 0027); until the copilot accepts a planner it reads with its own deterministic
+    reader, which is the limited mode the planner would have chosen with no provider configured."""
+    if "planner" in inspect.signature(Copilot.__init__).parameters:
+        return Copilot(registry, policy, dashboards, planner=planner)
+    return Copilot(registry, policy, dashboards)
 
 
 service: Optional[Service] = None
@@ -337,6 +361,13 @@ async def _unreadable(_, exc: ProjectUnreadable):
     return JSONResponse(status_code=409, content={"error": str(exc), "code": "project_unreadable"})
 
 
+@app.exception_handler(ApplyError)
+async def _apply(request: Request, exc: ApplyError):
+    # a change that cannot be made in place, said in a sentence: nothing was changed in Superset
+    _refusal(request, exc, 409, str(exc), "apply")
+    return JSONResponse(status_code=409, content={"error": str(exc), "code": "apply"})
+
+
 @app.exception_handler(ToolError)
 async def _tool(_, exc: ToolError):
     return JSONResponse(status_code=400, content={"error": str(exc)})
@@ -364,9 +395,17 @@ SUPERSET_MAY = frozenset({
     ("DELETE", "/projects/{project_id}/draft"), ("POST", "/projects/{project_id}/draft/validate"),
     ("POST", "/projects/{project_id}/draft/commit"), ("POST", "/projects/{project_id}/pictures"),
     ("GET", "/projects/{project_id}/picture/{slot}"),
-    # the copilot and the gallery: both answer with a proposal and change nothing by themselves
-    ("POST", "/projects/{project_id}/propose"), ("POST", "/projects/{project_id}/compose"),
-    ("POST", "/projects/{project_id}/alter"),
+    # the gallery's two forms: both answer with a proposal and change nothing by themselves
+    ("POST", "/projects/{project_id}/compose"), ("POST", "/projects/{project_id}/alter"),
+    # the v1 loop (ADR 0027): ask for a dashboard, change it in words — applied in place on the requester's own
+    # draft and undone the same way — submit it, and decide on it, from the Projects page and the Studio. Each
+    # is for the person the assertion proves, under that person's capabilities and the project's lock
+    ("POST", "/projects/generate"), ("POST", "/projects/{project_id}/copilot/turn"),
+    ("POST", "/projects/{project_id}/copilot/undo"), ("POST", "/projects/{project_id}/copilot/vote"),
+    ("POST", "/projects/{project_id}/submit"),
+    ("POST", "/projects/{project_id}/versions/{version}/approve"),
+    ("POST", "/projects/{project_id}/versions/{version}/request-changes"),
+    ("GET", "/me/work"),
     # what a run found, last time: the levels of validation only a run can produce
     ("GET", "/projects/{project_id}/report"), ("GET", "/datasets/{dataset_id}/lineage"),
     # the review card's two decisions, each naming the version and the package's sha256 it was shown (S4)
@@ -450,8 +489,8 @@ async def caller(request: Request, authorization: str = Header(default=""),
         request.state.user = user
         if not superset_may(request.method, template):
             raise HTTPException(status_code=403, detail=(
-                "this token is Superset's: with it the engine answers for the projects, the Studio, a validation, "
-                "a commit, a run and a decision on the version shown, and for nothing else — this is asked from "
+                "this token is Superset's: with it the engine answers for the projects, the Studio, the copilot, a "
+                "submission, a run and a decision on the version shown, and for nothing else — this is asked from "
                 "the command line"))
         return service.policy.identify(user)
     raise HTTPException(status_code=401, detail="this API is called by the SharpSight gateway, with its token")
@@ -550,8 +589,26 @@ def templates(identity: Identity = Depends(reader)) -> Any:
 
 # ── generation ──────────────────────────────────────────────────────────────────────────────────────────────
 class GenerateRequest(BaseModel):
-    prompt: str = Field(min_length=10, max_length=4000)
+    """A new dashboard, asked for in words. `request` is the v1 field (the Projects page's « New dashboard »);
+    `prompt` is the command line's, the audited break-glass path, whose run goes on to a version in review as it
+    always did. One of the two is given."""
+    request: Optional[str] = Field(default=None, max_length=4000)
+    prompt: Optional[str] = Field(default=None, max_length=4000)
+    conversation: list[dict[str, Any]] = Field(default_factory=list, max_length=40)
     wait: bool = False
+
+    @field_validator("request", "prompt")
+    @classmethod
+    def _long_enough(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and len(value.strip()) < 3:
+            raise ValueError("a request says what the dashboard is about")
+        return value
+
+    def asked(self) -> str:
+        said = self.request if self.request is not None else self.prompt
+        if said is None:
+            raise HTTPException(status_code=422, detail="a request is needed: what should the dashboard show?")
+        return said
 
 
 def _launch(run: RunRecord, job: Callable[[], Any], locked: Optional[str], wait: bool = False) -> Optional[int]:
@@ -588,26 +645,91 @@ def _started(run: RunRecord, place: Optional[int], **more: Any) -> dict[str, Any
 
 
 def _target_of(prompt: str) -> Optional[str]:
-    """The project a generation request is about, read the way the pipeline reads it (slugify(subject)).
+    """The project a generation request is about, read the way the pipeline reads it (project_slug(subject)).
     None when the request cannot be read: the pipeline reads it again, and its run says why it could not."""
     read = getattr(service.parser, "read_ahead", service.parser.parse)
     try:
-        return slugify(read(prompt).subject)
+        return project_slug(read(prompt).subject)
     except Exception:  # noqa: BLE001 — a request that cannot be read is the run's to report, not this route's
         return None
 
 
+def _copilot_record(action: str, identity: Identity, project_id: Optional[str], *, model: str,
+                    card: Optional[str], outcome: str = "ok", metrics: Optional[list[str]] = None,
+                    **detail: Any) -> None:
+    """One copilot event on the record (ADR 0027): a turn, a plan of a new dashboard, an apply, an undo, a
+    question, a refusal, a vote — with the person, the channel (from the request), the model that read it and
+    the fingerprint of the vocabulary card it was shown."""
+    service.audit.record(action=f"copilot:{action}", user=identity.user, request_id=str(uuid.uuid4()),
+                         actor="human" if action in ("apply", "undo", "vote") else "ai", ai_model=model or "none",
+                         project_id=project_id, outcome=outcome, metrics=metrics, card_sha256=card,
+                         detail=detail)
+
+
+def _plan_new(asked: str, conversation: list[dict[str, Any]], identity: Identity) -> dict[str, Any]:
+    """The copilot's reading of a request for a new dashboard: the requirement to build, or the questions to
+    ask instead. An unknown term is a question and never a substitution, and a request with no subject is a
+    question too, never a shared « untitled » project (ADR 0027)."""
+    copilot = getattr(service, "copilot", None)
+    plan_new = getattr(copilot, "plan_new", None)
+    requirement: Optional[Requirement] = None
+    answer, not_done, mode, card = None, [], "limited", None
+    if plan_new is not None:
+        turn = plan_new(request=asked, spec=None, template=None, identity=identity, conversation=conversation)
+        create = next((op for op in turn.plan.ops if op.op == "create_dashboard"), None)
+        requirement = create.requirement if create is not None else None
+        questions = list(turn.plan.questions)
+        answer, not_done, mode = turn.plan.answer, list(turn.plan.not_done), turn.plan.mode
+        model, card = turn.model.model_id, turn.card_sha256
+    else:
+        requirement = service.parser.parse(asked)
+        questions, model = [], service.parser.name
+    if requirement is not None:
+        questions += [term for term in requirement.unresolved if term not in questions]
+        if not requirement.subject.strip() or requirement.subject == NO_SUBJECT:
+            questions.append("What is the dashboard about? Say its subject, for example « QoE par région ».")
+        elif not requirement.metrics:
+            questions.append("Which governed metric should it show? None was named that the registry holds.")
+    elif not questions:
+        questions.append(answer or "What should the new dashboard show? Name a governed metric or a subject.")
+    _copilot_record("plan_new", identity, None, model=model, card=card,
+                    outcome="question" if questions else "ok", metrics=requirement.metrics if requirement else [],
+                    request=asked, mode=mode, questions=questions, not_done=not_done,
+                    subject=requirement.subject if requirement else None)
+    if questions:
+        _copilot_record("question", identity, None, model=model, card=card, outcome="question", request=asked,
+                        questions=questions)
+    return {"requirement": requirement, "questions": questions, "answer": answer, "not_done": not_done,
+            "mode": mode, "model": model}
+
+
 @app.post("/projects/generate")
-def generate(request: GenerateRequest, response: Response, identity: Identity = Depends(caller)) -> Any:
+def generate(body: GenerateRequest, response: Response, identity: Identity = Depends(caller)) -> Any:
+    """A new dashboard from a request in words. From the Projects page (`request`) it is read by the copilot
+    first: a question is answered 200 with no run and no project; otherwise the run builds the requester's
+    DRAFT — in Superset, owned by them, its data retrieved — and stops there, leaving the full checks to Submit.
+    From the command line (`prompt`) the run goes on to a version in review, as the break-glass path did."""
     service.policy.require(identity, "bi.generate")
-    target = _target_of(request.prompt)
+    asked = body.asked()
+    as_draft = body.request is not None
+    if as_draft:
+        planned = _plan_new(asked, body.conversation, identity)
+        if planned["questions"]:
+            return {"questions": planned["questions"], "answer": planned["answer"],
+                    "not_done": planned["not_done"], "mode": planned["mode"], "model": planned["model"],
+                    "project_id": None, "run_id": None}
+        target: Optional[str] = project_slug(planned["requirement"].subject)
+        # the run builds what the person was answered about, and the model is not asked a second time
+        getattr(service.parser, "hold", lambda prompt, requirement: None)(asked, planned["requirement"])
+    else:
+        target = _target_of(asked)
     run = RunRecord(id=uuid.uuid4().hex[:12], request_id=str(uuid.uuid4()), user=identity.user,
-                    project_id=target, prompt=request.prompt, ai_model=service.parser.name, steps=new_steps())
+                    project_id=target, prompt=asked, ai_model=service.parser.name, steps=new_steps())
     if target:
         try:
             PROJECT_LOCKS.take(target, f"run {run.id} by {identity.user}")
         except HTTPException:
-            getattr(service.parser, "forget", lambda prompt: None)(request.prompt)
+            getattr(service.parser, "forget", lambda prompt: None)(asked)
             raise
     try:
         service.store.save_run(run)
@@ -615,11 +737,15 @@ def generate(request: GenerateRequest, response: Response, identity: Identity = 
         if target:
             PROJECT_LOCKS.release(target)
         raise
-    place = _launch(run, lambda: service.pipeline.execute(run, identity), target, wait=request.wait)
-    if request.wait:
+    if as_draft:
+        job = lambda: service.pipeline.execute(run, identity, as_draft=True)  # noqa: E731
+    else:
+        job = lambda: service.pipeline.execute(run, identity)  # noqa: E731
+    place = _launch(run, job, target, wait=body.wait)
+    if body.wait:
         return service.store.get_run(run.id)
     response.status_code = 202
-    return _started(run, place)
+    return _started(run, place, **({"state": "Draft"} if as_draft else {}))
 
 
 @app.get("/runs/{run_id}")
@@ -814,6 +940,19 @@ def _read(identity: Identity, what: str, project_id: Optional[str] = None, **det
                      project_id=project_id, detail=detail)
 
 
+def _diff_base(project: dict[str, Any], latest: Optional[ProjectVersion]) -> DashboardSpec:
+    """What a draft's diff is read against: the latest version's specification as git holds it, or — for a
+    project with no version yet — the specification the generation applied. An apply keeps the project's own
+    specification equal to what Superset holds, so it is not the base once there is a version."""
+    if latest is not None:
+        try:
+            return service.lifecycle.specification_at(project["project_id"], latest.version)
+        except Exception:  # noqa: BLE001 — a version git cannot give back leaves the diff against the project
+            _log.warning("the specification of %s v%s was not read from git", project["project_id"], latest.version)
+    first = (project.get("undo") or [{}])[0].get("spec")
+    return DashboardSpec(**(first or project["spec"]))
+
+
 def _studio_payload(project: dict[str, Any], identity: Identity) -> dict[str, Any]:
     spec, from_draft = _studio_spec(project)
     template = service.registry.template(spec.dashboard.template)
@@ -821,6 +960,7 @@ def _studio_payload(project: dict[str, Any], identity: Identity) -> dict[str, An
     engine = project.get("engine") or {}
     charts = {slot: chart for slot, chart in (engine.get("charts") or {}).items() if chart.get("id")}
     rows = layout_in_force(spec, template)
+    base = _diff_base(project, latest) if from_draft else spec
     governed = []
     for component in spec.components:
         metric = service.registry.metrics.get(component.metric)
@@ -852,8 +992,12 @@ def _studio_payload(project: dict[str, Any], identity: Identity) -> dict[str, An
                     "owner": spec.dashboard.owner,
                     "version": latest.version if latest else None,
                     "gate": latest.status if latest else (project.get("attempt") or {}).get("status"),
+                    **{k: v for k, v in _state(project, latest, look=False).items() if k != "gate"},
                     "environment": latest.state if latest else "DEV",
                     "held": bool(latest and latest.status in HELD),
+                    # the next version of a Live dashboard is edited on a DEV copy: the Live one is named here
+                    "live_dashboard": (((project.get("live") or {}).get("engine") or {}).get("dashboard") or {})
+                    .get("url"),
                     "dashboard": (engine.get("dashboard") or {}).get("url"),
                     "may_edit": "bi.generate" in identity.capabilities},
         # the template's constraints, which are what the canvas is allowed to rearrange
@@ -880,10 +1024,14 @@ def _studio_payload(project: dict[str, Any], identity: Identity) -> dict[str, An
         # none for someone the service account's render would show more than Superset shows them
         "pictures": service.pictures.taken(project["project_id"]) if _sees_the_picture(project, identity) else None,
         # what the draft changes about the committed specification — the brief's review panel (§21)
-        "diff": spec_diff(DashboardSpec(**project["spec"]), spec, template) if from_draft else [],
+        "diff": _titled(spec_diff(base, spec, template), [base, spec], engine) if from_draft else [],
+        # the copilot's last applies, newest last, for Undo; and what the last Submit found, in sentences
+        "undo_depth": len(project.get("undo") or []),
+        "submission": project.get("submission"),
         # the versions this project has, and where each stands: the release panel (§22). Promotion is not
         # here and is not meant to be: PROD needs a second person, on the command line.
-        "versions": [{"version": v.version, "status": v.status, "state": v.state, "created_at": v.created_at,
+        "versions": [{"version": v.version, "status": v.status, "state": v.state, "step": step(v)["state"],
+                      "created_at": v.created_at,
                       "created_by": v.created_by, "title": v.title,
                       # the package's file name, as lifecycle.build_package records it (`file`)
                       "git_commit": v.git_commit, "package": (v.package or {}).get("file"),
@@ -1038,10 +1186,6 @@ def commit_draft(project_id: str, body: Commit, response: Response, identity: Id
     return _started(run, place, layout_of=layout_source(spec))
 
 
-class ProposeRequest(BaseModel):
-    request: str = Field(default="", max_length=500)
-
-
 class Compose(BaseModel):
     slot: str = Field(max_length=40)
     metric: str = Field(max_length=120)
@@ -1070,15 +1214,8 @@ def _proposal(project: dict[str, Any], identity: Identity, make) -> Any:  # noqa
     return proposal
 
 
-@app.post("/projects/{project_id}/propose")
-def propose(project_id: str, body: ProposeRequest, identity: Identity = Depends(caller)) -> Any:
-    """A request in words, answered with a proposal: what it would change, what it touches, whether it would
-    pass validation — and the specification as it would be. Nothing is saved. Applying it is the Studio
-    sending that specification back as a draft, through the same route as any other change (§47.6)."""
-    service.policy.require(identity, "bi.generate")
-    project = _project(project_id, identity)
-    return _proposal(project, identity,
-                     lambda spec, template: service.copilot.propose(body.request, spec, template, identity))
+# A request in words answered with a proposal (`propose`) had its last caller in the Studio of before ADR 0027:
+# the copilot's turn below replaces it, and applies in place what the person accepts.
 
 
 @app.post("/projects/{project_id}/compose")
@@ -1107,6 +1244,208 @@ def alter(project_id: str, body: Alter, identity: Identity = Depends(caller)) ->
     project = _project(project_id, identity)
     return _proposal(project, identity, lambda spec, template: service.copilot.alter(
         body.slot, body.model_dump(exclude={"slot"}), spec, template, identity))
+
+
+# ── the copilot's turn, applied in place, and undone ────────────────────────────────────────────────────────
+# One turn: the copilot reads the request against the draft and returns a plan the engine has checked (aibi/
+# copilot.py). Asked to, the route applies it — in place, on the requester's own draft in Superset, the changed
+# charts only and on the same ids (aibi/apply.py) — under the project's lock, and keeps what was there before on
+# an undo stack in the project's record, so one click puts it back the same way (ADR 0027).
+UNDO_DEPTH = 20
+
+
+class TurnRequest(BaseModel):
+    request: str = Field(min_length=1, max_length=2000)
+    conversation: list[dict[str, Any]] = Field(default_factory=list, max_length=40)
+    apply: bool = False
+    # a plan that does only part of what was asked lists the rest; it is applied only once that list is accepted
+    accept_not_done: bool = False
+
+
+class VoteRequest(BaseModel):
+    turn_id: str = Field(pattern=r"^[0-9a-f]{12}$")
+    vote: Literal["up", "down"]
+    comment: str = Field(default="", max_length=500)
+
+
+_SLOT_SAID = re.compile(r" \(([A-Za-z0-9_-]{1,40})\)(?= is no longer)| on ([A-Za-z0-9_-]{1,40})$")
+
+
+def _titled(lines: list[str], specs: list[DashboardSpec], engine: dict[str, Any]) -> list[str]:
+    """A diff in the words a person sees: each chart named by its title, never by its slot id. The title is the
+    specification's, or else the one Superset holds for that chart, or else what the chart shows."""
+    names: dict[str, str] = {}
+    for spec in specs:
+        for component in spec.components:
+            held = ((engine.get("charts") or {}).get(component.slot) or {}).get("name")
+            names.setdefault(component.slot, component.title or held or (
+                f"{component.type} of {component.metric}" if component.metric else component.slot))
+    if not names:
+        return list(lines)
+    slot_ids = re.compile(r"\b(" + "|".join(re.escape(slot) for slot in sorted(names, key=len, reverse=True))
+                          + r")\b")
+    titled = []
+    for line in lines:
+        # where a line names a chart by its title and its slot both, the slot goes
+        line = _SLOT_SAID.sub("", line)
+        titled.append(slot_ids.sub(lambda found: f"« {names[found.group(1)]} »", line))
+    return titled
+
+
+def _state(project: dict[str, Any], latest: Optional[ProjectVersion] = None, *, look: bool = True) -> dict[str, Any]:
+    """Draft, In review or Live, with its detail line and the gate underneath: computed here, once, for every
+    payload the engine answers with (models.step). A project editing the next version of a Live dashboard on
+    its DEV copy reads as a Draft."""
+    if look and latest is None:
+        latest = service.store.latest_version(project["project_id"])
+    return step(latest, attempt=(project.get("attempt") or {}).get("status"), editing=bool(project.get("live")))
+
+
+def _why_not_applied(turn: Any, accepted: bool) -> Optional[str]:
+    plan = turn.plan
+    if turn.after is None:
+        said = plan.questions or ([plan.answer] if plan.answer else [])
+        return "nothing to apply" + (": " + " ".join(said) if said else ": the request changes nothing")
+    if not turn.applicable:
+        failed = (turn.validation or {}).get("failures") or (turn.validation or {}).get("failed") or []
+        return "the change does not pass validation, so it is not applied" + (
+            ": " + "; ".join(str(f) for f in failed[:6]) if failed else "")
+    if (plan.not_done or plan.questions) and not accepted:
+        return ("part of the request is not done, and Apply waits until that is accepted: "
+                + "; ".join([*plan.not_done, *plan.questions]))
+    return None
+
+
+def _changeable(project_id: str) -> Optional[ProjectVersion]:
+    """The project's latest version, when its draft may be changed. A version In review is what a reviewer is
+    looking at: it is not changed under them."""
+    latest = service.store.latest_version(project_id)
+    if latest is not None and latest.status == "READY_FOR_REVIEW":
+        raise LifecycleError(f"{project_id} v{latest.version} is In review: it is approved, or sent back with a "
+                             "request for changes, before the draft is changed again. Nothing was applied.")
+    return latest
+
+
+def _apply_spec(project_id: str, identity: Identity, seen: DashboardSpec, after: DashboardSpec, *,
+                action: str, model: str, card: Optional[str], **detail: Any) -> dict[str, Any]:
+    """`after` applied in place to the project's draft, under the project's lock (the caller holds it). `seen`
+    is the draft the change was computed from: one changed since by someone else is refused, not overwritten.
+    A Live project gets its DEV copy first: the next version is never edited on the Live dashboard."""
+    latest = _changeable(project_id)
+    project = service.store.get_project(project_id) or {}
+    if latest is not None and latest.status in HELD and not project.get("live"):
+        service.lifecycle.dev_copy(project_id, identity.user, str(uuid.uuid4()))
+        project = service.store.get_project(project_id) or {}
+    before, _ = _studio_spec(project)
+    if before != seen:
+        raise HTTPException(status_code=409, detail=(
+            "the draft changed since this turn read it — another apply or an undo came first. Ask again: the "
+            "turn will read the draft as it is now. Nothing was applied."))
+    try:
+        result = service.applier.apply(project, before, after, identity)
+    except ApplyError as exc:
+        _copilot_record(action, identity, project_id, model=model, card=card, outcome="refused",
+                        reason=str(exc)[:600], **detail)
+        exc.audited = True                       # type: ignore[attr-defined] — on the record already
+        raise
+    stack = list(project.get("undo") or [])
+    if action == "apply":
+        stack = [*stack, {"spec": before.model_dump(exclude_none=True), "at": utcnow(), "by": identity.user,
+                          "request": detail.get("request")}][-UNDO_DEPTH:]
+    else:
+        stack = stack[:-1]
+    shown = after.model_dump(exclude_none=True)
+    project.update(spec=shown, spec_valid=True, undo=stack,
+                   draft={"spec": shown, "saved_at": utcnow(), "saved_by": identity.user, "applied": True})
+    service.store.save_project(project_id, project, utcnow())
+    _copilot_record(action, identity, project_id, model=model, card=card,
+                    outcome="ok" if result.passed else "warned", metrics=after.metrics(),
+                    changed_chart_ids=result.changed_chart_ids, created_chart_ids=result.created_chart_ids,
+                    removed_chart_ids=result.removed_chart_ids, elapsed_ms=result.elapsed_ms,
+                    checks_passed=result.passed, undo_depth=len(stack), **detail)
+    return {**result.as_dict(), "undo_depth": len(stack),
+            "dashboard": ((project.get("engine") or {}).get("dashboard") or {}).get("url"), **_state(project)}
+
+
+@app.post("/projects/{project_id}/copilot/turn")
+def copilot_turn(project_id: str, body: TurnRequest, identity: Identity = Depends(caller)) -> Any:
+    """One turn of the copilot on this project's draft: the plan, the diff in chart titles, the questions and
+    what is not done — and, with `apply`, the change made in place, when nothing is left unsaid or the person
+    accepted what is."""
+    service.policy.require(identity, "bi.generate")
+    project = _project(project_id, identity)
+    if not project.get("spec"):
+        raise LifecycleError(f"{project_id} has no dashboard yet: a project starts with a request")
+    spec, _ = _studio_spec(project)
+    template = service.registry.template(spec.dashboard.template)
+    turn = service.copilot.turn(request=body.request, spec=spec, template=template, identity=identity,
+                                conversation=body.conversation)
+    turn_id = uuid.uuid4().hex[:12]
+    model, card, plan = turn.model.model_id, turn.card_sha256, turn.plan
+    diff = _titled(list(turn.diff), [spec, *([turn.after] if turn.after is not None else [])],
+                   project.get("engine") or {})
+    _copilot_record("turn", identity, project_id, model=model, card=card,
+                    outcome="question" if plan.questions else "ok",
+                    metrics=turn.after.metrics() if turn.after is not None else spec.metrics(),
+                    turn_id=turn_id, request=body.request, mode=plan.mode, ops=[op.op for op in plan.ops],
+                    questions=plan.questions, not_done=plan.not_done, diff=diff, apply=body.apply)
+    if plan.questions:
+        _copilot_record("question", identity, project_id, model=model, card=card, outcome="question",
+                        turn_id=turn_id, request=body.request, questions=plan.questions)
+    answer = {**turn.model_dump(mode="json"), "turn_id": turn_id, "diff": diff, "applied": False, "apply": None,
+              "why_not_applied": None}
+    if body.apply:
+        why = _why_not_applied(turn, body.accept_not_done)
+        if why is not None:
+            _copilot_record("apply", identity, project_id, model=model, card=card, outcome="refused",
+                            turn_id=turn_id, request=body.request, reason=why)
+            answer["why_not_applied"] = why
+        else:
+            answer["apply"] = PROJECT_LOCKS.run(
+                project_id, f"an apply by {identity.user}",
+                lambda: _apply_spec(project_id, identity, spec, turn.after, action="apply", model=model,
+                                    card=card, turn_id=turn_id, request=body.request,
+                                    accepted_not_done=list(plan.not_done) if body.accept_not_done else []))
+            answer["applied"] = True
+    project = service.store.get_project(project_id) or project
+    return {**answer, **_state(project), "undo_depth": len(project.get("undo") or [])}
+
+
+@app.post("/projects/{project_id}/copilot/undo")
+def copilot_undo(project_id: str, identity: Identity = Depends(caller)) -> Any:
+    """Put back the specification the last apply replaced: applied in place the same way, on the same chart
+    ids where the slot survived, and the same uuid where a removed chart comes back."""
+    service.policy.require(identity, "bi.generate")
+    project = _project(project_id, identity)
+    model = getattr(getattr(service, "planner", None), "name", None) or service.parser.name
+
+    def undo() -> dict[str, Any]:
+        held = service.store.get_project(project_id) or project
+        stack = held.get("undo") or []
+        if not stack:
+            raise LifecycleError(f"{project_id} has nothing to undo: no change applied by the copilot is kept")
+        seen, _ = _studio_spec(held)
+        top = stack[-1]
+        return _apply_spec(project_id, identity, seen, DashboardSpec(**top["spec"]), action="undo", model=model,
+                           card=None, undid=top.get("request"), undid_at=top.get("at"))
+
+    return PROJECT_LOCKS.run(project_id, f"an undo by {identity.user}", undo)
+
+
+@app.post("/projects/{project_id}/copilot/vote")
+def copilot_vote(project_id: str, body: VoteRequest, identity: Identity = Depends(caller)) -> Any:
+    """A thumbs up or down on one turn, on the record with the model that read it and the card it was shown —
+    both taken from the turn's own audit record, not from what the page sends."""
+    service.policy.require(identity, "bi.read")
+    _project(project_id, identity)
+    turn = next((r for r in reversed(service.audit.read(project_id=project_id, action="copilot:turn", limit=2000))
+                 if (r.get("detail") or {}).get("turn_id") == body.turn_id), None)
+    if turn is None:
+        raise HTTPException(status_code=404, detail=f"no copilot turn {body.turn_id} on {project_id}")
+    _copilot_record("vote", identity, project_id, model=turn.get("ai_model") or "none",
+                    card=turn.get("card_sha256"), turn_id=body.turn_id, vote=body.vote, comment=body.comment,
+                    request=(turn.get("detail") or {}).get("request"))
+    return {"turn_id": body.turn_id, "vote": body.vote, "recorded": True}
 
 
 class Deploy(BaseModel):
@@ -1212,6 +1551,8 @@ def _listed(body: dict[str, Any]) -> dict[str, Any]:
             # has no version, where its only attempt stopped
             "version": latest.version if latest else None,
             "status": latest.status if latest else attempt.get("status"),
+            # what a person reads: Draft, In review or Live (models.step), the gate above staying underneath
+            **_state(body, latest, look=False),
             "environment": latest.state if latest else "DEV",
             # the last generation asked of it, whether or not it produced a version
             "last_attempt": {k: attempt.get(k) for k in ("run_id", "status", "version", "by", "error")}
@@ -1255,7 +1596,8 @@ def projects(identity: Identity = Depends(reader)) -> Any:
 def project(project_id: str, identity: Identity = Depends(reader)) -> Any:
     body = _project(project_id, identity)
     return {"project": {k: body.get(k) for k in ("project_id", "title", "template", "tenant", "created_by",
-                                                 "created_at", "spec", "spec_valid", "engine", "attempt")},
+                                                 "created_at", "spec", "spec_valid", "engine", "attempt")}
+            | _state(body),
             "versions": service.store.list_versions(project_id),
             "git": service.git.projects.log(limit=20, path=project_id)}
 
@@ -1354,6 +1696,151 @@ def reject(project_id: str, body: DecisionBody, request: Request, identity: Iden
                              lambda: service.lifecycle.reject(identity, project_id, body.comment.strip(),
                                                               str(uuid.uuid4()), version=body.version,
                                                               sha256=body.sha256, channel=channel))
+
+
+# ── v1: Submit, and the decision on the version shown ──────────────────────────────────────────────────────
+# Submit takes the draft as Superset holds it through the full checks — the validation with its data checks,
+# what Submit adds (rows, the governed schema, a title's period, the control panel's parity), visual QA, the
+# package — and makes it a version In review. A hand edit made in Superset is not set back: who made it is read
+# (changed_by) and listed in the result, so the reviewer knows the version holds work no specification says.
+class SubmitBody(BaseModel):
+    comment: str = Field(default="", max_length=500)
+    wait: bool = False
+
+
+def _submission(project_id: str, run: RunRecord) -> dict[str, Any]:
+    """What a submission found, in sentences: every failure, every hand edit, and where the project stands."""
+    steps = {s.key: s for s in run.steps}
+    checked = steps.get("validate_query_results")
+    summary = (checked.summary if checked else None) or {}
+    failures = [f.get("detail") or f"{f.get('category')} · {f.get('check')} · {f.get('subject')}"
+                for f in summary.get("failed") or []]
+    seen = steps.get("visual_qa")
+    failures += [f.get("detail") or f.get("check") for f in ((seen.summary if seen else None) or {}).get("failed") or []
+                 if (f.get("detail") or f.get("check")) not in failures]
+    if run.status == "failed" and not failures and run.error:
+        failures.append(run.error)
+    project = service.store.get_project(project_id) or {"project_id": project_id}
+    latest = service.store.latest_version(project_id)
+    in_review = run.status == "succeeded" and latest is not None and latest.version == run.version
+    return {"run_id": run.id, "project_id": project_id, "status": run.status, "submitted": in_review,
+            "version": run.version if in_review else None,
+            "sha256": (latest.package or {}).get("sha256") if in_review else None,
+            "failures": failures, "hand_edits": summary.get("hand_edits") or [], "at": run.ended_at or utcnow(),
+            **_state(project, latest)}
+
+
+@app.post("/projects/{project_id}/submit")
+def submit(project_id: str, body: SubmitBody, response: Response, identity: Identity = Depends(caller)) -> Any:
+    """The requester's draft, sent for review — after the full checks, which each say in a sentence what keeps
+    it out. 202 and a run to follow; with `wait`, the submission's result itself."""
+    service.policy.require(identity, "bi.generate")
+    project = _project(project_id, identity)
+    if not project.get("spec") or not (project.get("engine") or {}).get("dashboard"):
+        raise LifecycleError(f"{project_id} has no draft in Superset to submit")
+    _changeable(project_id)
+    run = RunRecord(id=uuid.uuid4().hex[:12], request_id=str(uuid.uuid4()), user=identity.user, project_id=project_id,
+                    prompt=f"Submit of {project_id}" + (f": {body.comment}" if body.comment else ""),
+                    ai_model=service.parser.name, steps=new_steps())
+    PROJECT_LOCKS.take(project_id, f"a submission by {identity.user}")
+    try:
+        service.store.save_run(run)
+    except BaseException:
+        PROJECT_LOCKS.release(project_id)
+        raise
+
+    def work() -> None:
+        done = service.pipeline.execute(run, identity, submit=project_id)
+        held = service.store.get_project(project_id) or {}
+        found = _submission(project_id, done)
+        held["submission"] = {k: found[k] for k in ("run_id", "status", "submitted", "version", "sha256",
+                                                     "failures", "hand_edits", "at")}
+        if found["submitted"]:
+            # the draft became the version a reviewer decides on: there is nothing left to undo past it
+            held.pop("draft", None)
+            held.pop("undo", None)
+        service.store.save_project(project_id, held, utcnow())
+
+    place = _launch(run, work, project_id, wait=body.wait)
+    if body.wait:
+        return _submission(project_id, service.store.get_run(run.id))
+    response.status_code = 202
+    return _started(run, place)
+
+
+class VersionDecision(BaseModel):
+    sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    comment: str = Field(default="", max_length=1000)
+
+
+def _decided(project_id: str, record: ProjectVersion) -> dict[str, Any]:
+    project = service.store.get_project(project_id) or {"project_id": project_id}
+    package = service.lifecycle.package_path(record) if record.package else None
+    decision = record.approvals[-1] if record.approvals else None
+    return {"project_id": project_id, "version": record.version, "status": record.status,
+            "sha256": (record.package or {}).get("sha256"), "package": package.name if package else None,
+            "decision": decision.model_dump() if decision else None,
+            "dashboard": (record.dashboard or {}).get("url"), **_state(project, record)}
+
+
+@app.post("/projects/{project_id}/versions/{version}/approve")
+def approve_version(project_id: str, version: str, body: VersionDecision, request: Request,
+                    identity: Identity = Depends(caller)) -> Any:
+    """Approve the version shown, named with the sha256 of its package: it goes Live — published, with the
+    roles rbac.yaml gives it — and its package and the audit record say so. By default someone other than the
+    requester approves; the setting that allows a self-approval records it as one."""
+    _project(project_id, identity)
+    channel = _channel(request)
+    record = PROJECT_LOCKS.run(project_id, f"an approval by {identity.user}", lambda: service.lifecycle.promote(
+        identity, project_id, "UAT", body.comment, True, str(uuid.uuid4()), version=version, sha256=body.sha256,
+        channel=channel, publish=True))
+    return _decided(project_id, record)
+
+
+@app.post("/projects/{project_id}/versions/{version}/request-changes")
+def request_changes(project_id: str, version: str, body: VersionDecision, request: Request,
+                    identity: Identity = Depends(caller)) -> Any:
+    """Send the version shown back to its requester as a Draft, saying what to change."""
+    _project(project_id, identity)
+    if len(body.comment.strip()) < 3:
+        raise LifecycleError("requesting changes needs a comment saying what to change. Nothing was decided.")
+    channel = _channel(request)
+    record = PROJECT_LOCKS.run(project_id, f"a request for changes by {identity.user}",
+                               lambda: service.lifecycle.reject(identity, project_id, body.comment.strip(),
+                                                                str(uuid.uuid4()), version=version,
+                                                                sha256=body.sha256, channel=channel))
+    return _decided(project_id, record)
+
+
+# ── my work ─────────────────────────────────────────────────────────────────────────────────────────────────
+@app.get("/me/work")
+def my_work(identity: Identity = Depends(reader)) -> Any:
+    """The Projects page's two lists: what this person asked for, and what waits for their review — only what
+    the engine would let them decide on (someone else's request, unless self-approval is allowed)."""
+    mine, waiting = [], []
+    for body in service.store.list_projects():
+        if body.get("tenant") != identity.tenant:
+            continue
+        try:
+            project_id = str(body["project_id"])
+            latest = service.store.latest_version(project_id)
+            requesters = {name for name in (body.get("created_by"), (body.get("draft") or {}).get("saved_by"),
+                                            latest.created_by if latest else None) if name}
+            shown = {"project_id": project_id, "title": body.get("title"),
+                     "version": latest.version if latest else None,
+                     "sha256": (latest.package or {}).get("sha256") if latest else None,
+                     "requested_by": body.get("created_by"),
+                     "dashboard": ((body.get("engine") or {}).get("dashboard") or {}).get("url"),
+                     **_state(body, latest)}
+            if identity.user in requesters:
+                mine.append(shown)
+            if (latest is not None and latest.status == "READY_FOR_REVIEW"
+                    and service.policy.may_approve(identity, requesters)):
+                waiting.append(shown)
+        except Exception:  # noqa: BLE001 — one unreadable record does not empty a person's lists
+            _log.warning("project %s left out of /me/work", body.get("project_id"), exc_info=True)
+    return {"mine": mine, "waiting_for_my_review": waiting}
+
 
 
 @app.post("/projects/{project_id}/discard")

@@ -11,11 +11,14 @@ re-typed as a formula in a chart: one definition, on the dataset, with its certi
 from __future__ import annotations
 
 import json
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .models import ComponentOptions, ComponentSpec, DatasetDef, MetricDef, TemplateDef
 from .registry import Registry
 from .semantic_agent import d3_format
+
+# (engine dataset id, column, ascending) → the first value a select filter lists, or None
+FirstValue = Callable[[int, str, bool], Any]
 
 
 class ChartAgent:
@@ -294,7 +297,80 @@ class ChartAgent:
     # ── the same component, as a plain query ────────────────────────────────────────────────────────────────
     def query_context(self, component: ComponentSpec, dataset: DatasetDef, metric: MetricDef,
                       engine_dataset_id: int, filters: Optional[list[dict[str, Any]]] = None,
-                      time_range: Optional[str] = None) -> dict[str, Any]:
+                      time_range: Optional[str] = None, *, dashboard: Optional[dict[str, Any]] = None,
+                      chart_id: Optional[int] = None,
+                      first_value: Optional[FirstValue] = None) -> dict[str, Any]:
+        """With `dashboard` (the dashboard as Superset holds it, or its json_metadata), the query is the one
+        the chart sends ON that dashboard when it opens: its native filters' defaults are rebuilt and added —
+        a « select first item » resolved to the value it actually selects, through `first_value` — exactly as
+        the frame applies them. Read alone, the KPI of the re-audit said 3900; on its dashboard, 50."""
+        if dashboard is not None:
+            extra, range_ = self.dashboard_defaults(dashboard, chart_id, dataset, engine_dataset_id, first_value)
+            filters = [*(filters or []), *extra]
+            time_range = time_range or range_
+        return self._query_context(component, dataset, metric, engine_dataset_id, filters, time_range)
+
+    def dashboard_defaults(self, dashboard: dict[str, Any], chart_id: Optional[int], dataset: DatasetDef,
+                           engine_dataset_id: int,
+                           first_value: Optional[FirstValue] = None) -> tuple[list[dict[str, Any]], Optional[str]]:
+        """The filter clauses and the time range a dashboard's native filters give one chart when it opens.
+
+        A filter reaches the chart when the chart is in its scope (`chartsInScope`, or not `excluded` when the
+        filter lists none — a chart not yet created, `chart_id` None, is taken as in scope) and, for a value
+        filter, when the chart's dataset has the column: Superset drops a clause on a column the dataset does
+        not hold, and so does this. A filter with no default and no « first item » adds nothing."""
+        metadata = dashboard
+        if "json_metadata" in dashboard or "native_filter_configuration" not in dashboard:
+            raw = dashboard.get("json_metadata") or "{}"
+            metadata = json.loads(raw) if isinstance(raw, str) else raw
+        clauses: list[dict[str, Any]] = []
+        time_range: Optional[str] = None
+        for config in metadata.get("native_filter_configuration") or []:
+            if config.get("type", "NATIVE_FILTER") != "NATIVE_FILTER" or not self._in_scope(config, chart_id):
+                continue
+            mask = config.get("defaultDataMask") or {}
+            extra = mask.get("extraFormData") or {}
+            controls = config.get("controlValues") or {}
+            target = ((config.get("targets") or [{}])[0] or {})
+            column = (target.get("column") or {}).get("name")
+            if config.get("filterType") == "filter_time":
+                time_range = extra.get("time_range") or (mask.get("filterState") or {}).get("value") or time_range
+                continue
+            if column and column not in dataset.columns and target.get("datasetId") != engine_dataset_id:
+                continue
+            given = [f for f in extra.get("filters") or [] if f.get("col") in dataset.columns]
+            if given:
+                clauses += given
+                continue
+            if controls.get("defaultToFirstItem") and column in dataset.columns and first_value is not None:
+                # The dataset the filter lists its values from is its own target, not the chart's.
+                source = target.get("datasetId") or engine_dataset_id
+                value = first_value(source, column, controls.get("sortAscending", True) is not False)
+                if value is not None:
+                    clauses.append({"col": column, "op": "IN", "val": [value]})
+        return clauses, time_range
+
+    @staticmethod
+    def _in_scope(config: dict[str, Any], chart_id: Optional[int]) -> bool:
+        if chart_id is None:
+            return True
+        listed = config.get("chartsInScope")
+        if listed is not None:
+            return chart_id in listed
+        return chart_id not in ((config.get("scope") or {}).get("excluded") or [])
+
+    def saved_query_context(self, component: ComponentSpec, dataset: DatasetDef, metric: MetricDef,
+                            engine_dataset_id: int, form: dict[str, Any]) -> dict[str, Any]:
+        """The query context Superset keeps WITH a chart, as its own Explore would save it: the chart's query
+        alone, no dashboard filter, served from cache when it can be, and carrying the form it came from."""
+        context = self._query_context(component, dataset, metric, engine_dataset_id, None, None)
+        context["force"] = False
+        context["form_data"] = form
+        return context
+
+    def _query_context(self, component: ComponentSpec, dataset: DatasetDef, metric: MetricDef,
+                       engine_dataset_id: int, filters: Optional[list[dict[str, Any]]] = None,
+                       time_range: Optional[str] = None) -> dict[str, Any]:
         """What the component asks of the data, sent through the engine's own query API. Used to retrieve and
         validate the dashboard's data independently of how any chart plugin builds its request.
 
@@ -312,8 +388,15 @@ class ChartAgent:
             query["time_range"] = time_range
         kind = component.type
         if kind in ("line", "area"):
-            query["columns"] = [component.dimension or dataset.time_column]
-            query["orderby"] = [[component.dimension or dataset.time_column, True]]
+            axis = component.dimension or dataset.time_column
+            grain = component.options.time_grain
+            # The grain is part of the question: a weekly trend read at the day's grain is 90 rows where the
+            # frame draws 13, and a check of « the data reflects P1W » would be reading another chart. A
+            # daily chart (or one with no grain) asks for the plain column, as it always did.
+            query["columns"] = [axis if grain in (None, "P1D") else
+                                {"timeGrain": grain, "columnType": "BASE_AXIS", "sqlExpression": axis,
+                                 "label": axis, "expressionType": "SQL"}]
+            query["orderby"] = [[axis, True]]
         elif kind in ("bar", "table", "pie"):
             query["columns"] = [component.dimension]
             query["orderby"] = [[metric.key, component.options.sort == "asc"]]

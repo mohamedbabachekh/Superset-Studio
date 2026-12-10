@@ -1,0 +1,582 @@
+{
+ "metrics": [
+  {
+   "id": "cem.active_users",
+   "name": "Active Users",
+   "synonyms": [
+    "active users",
+    "active subscribers",
+    "users"
+   ],
+   "unit": "users per day",
+   "description": "Subscribers with at least one session, as a daily average over the selected period. On a single day it is that day's count.",
+   "dimensions": [
+    "date",
+    "region",
+    "rat"
+   ],
+   "additive": true
+  },
+  {
+   "id": "cem.degraded_rate",
+   "name": "Degraded Rate",
+   "synonyms": [
+    "degraded rate",
+    "degradation rate",
+    "share of degraded users"
+   ],
+   "unit": "share of active users",
+   "description": "Share of active users whose experience was degraded. A ratio of sums, so it reads correctly at any level and over any period.",
+   "dimensions": [
+    "date",
+    "region",
+    "rat"
+   ],
+   "additive": false
+  },
+  {
+   "id": "cem.degraded_users",
+   "name": "Degraded Users",
+   "synonyms": [
+    "degraded users",
+    "degraded subscribers",
+    "impacted users"
+   ],
+   "unit": "users per day",
+   "description": "Active users whose experience fell under the acceptable threshold, as a daily average over the selected period.",
+   "dimensions": [
+    "date",
+    "region",
+    "rat"
+   ],
+   "additive": true
+  },
+  {
+   "id": "cem.qoe_score",
+   "name": "QoE Score",
+   "synonyms": [
+    "qoe score",
+    "qoe",
+    "quality of experience",
+    "experience score"
+   ],
+   "unit": "score, 1 to 5",
+   "description": "Quality of experience on a 1 to 5 scale, weighted by the active users behind each row, so it can be read at any level of region, technology or period without re-weighting.",
+   "dimensions": [
+    "date",
+    "region",
+    "rat"
+   ],
+   "additive": false
+  }
+ ],
+ "templates": [
+  {
+   "id": "customer-experience",
+   "name": "Customer experience",
+   "aliases": [
+    "customer-experience",
+    "customer experience",
+    "cx",
+    "cem"
+   ],
+   "description": "Four KPIs, the distribution beside the trend, then ranking and geography.",
+   "slots": {
+    "kpi_1": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_2": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_3": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_4": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "distribution_1": {
+     "purpose": "distribution",
+     "accepts": [
+      "histogram",
+      "pie"
+     ]
+    },
+    "trend_1": {
+     "purpose": "trend",
+     "accepts": [
+      "line",
+      "area"
+     ]
+    },
+    "ranking_1": {
+     "purpose": "ranking",
+     "accepts": [
+      "bar",
+      "table"
+     ]
+    },
+    "map_1": {
+     "purpose": "geo",
+     "accepts": [
+      "map",
+      "table"
+     ]
+    }
+   }
+  },
+  {
+   "id": "executive",
+   "name": "Executive overview",
+   "aliases": [
+    "executive",
+    "exec",
+    "executive-telecom-v1"
+   ],
+   "description": "Headline KPIs on top, the trend and its distribution, then ranking and geography.",
+   "slots": {
+    "kpi_1": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_2": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_3": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_4": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "trend_1": {
+     "purpose": "trend",
+     "accepts": [
+      "line",
+      "area"
+     ]
+    },
+    "distribution_1": {
+     "purpose": "distribution",
+     "accepts": [
+      "histogram",
+      "pie"
+     ]
+    },
+    "ranking_1": {
+     "purpose": "ranking",
+     "accepts": [
+      "bar",
+      "table"
+     ]
+    },
+    "map_1": {
+     "purpose": "geo",
+     "accepts": [
+      "map",
+      "table"
+     ]
+    }
+   }
+  },
+  {
+   "id": "geographic",
+   "name": "Geographic view",
+   "aliases": [
+    "geographic",
+    "geo",
+    "map",
+    "territorial"
+   ],
+   "description": "A large map beside its ranking, three KPIs above, the trend underneath.",
+   "slots": {
+    "kpi_1": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_2": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_3": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "map_1": {
+     "purpose": "geo",
+     "accepts": [
+      "map"
+     ]
+    },
+    "ranking_1": {
+     "purpose": "ranking",
+     "accepts": [
+      "bar",
+      "table"
+     ]
+    },
+    "trend_1": {
+     "purpose": "trend",
+     "accepts": [
+      "line",
+      "area"
+     ]
+    }
+   }
+  },
+  {
+   "id": "management",
+   "name": "Management review",
+   "aliases": [
+    "management",
+    "management review",
+    "managers",
+    "mgmt",
+    "steering"
+   ],
+   "description": "Three headline KPIs, the trend beside what makes up the total, then the ranking and its figures.",
+   "slots": {
+    "kpi_1": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_2": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_3": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "trend_1": {
+     "purpose": "trend",
+     "accepts": [
+      "line",
+      "area"
+     ]
+    },
+    "distribution_1": {
+     "purpose": "distribution",
+     "accepts": [
+      "pie",
+      "histogram"
+     ]
+    },
+    "ranking_1": {
+     "purpose": "ranking",
+     "accepts": [
+      "bar",
+      "table"
+     ]
+    },
+    "detail_1": {
+     "purpose": "detail",
+     "accepts": [
+      "table"
+     ]
+    }
+   }
+  },
+  {
+   "id": "operational",
+   "name": "Operational monitoring",
+   "aliases": [
+    "operational",
+    "operations",
+    "ops"
+   ],
+   "description": "Four KPIs, one wide trend, then a ranking beside the detail rows.",
+   "slots": {
+    "kpi_1": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_2": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_3": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_4": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "trend_1": {
+     "purpose": "trend",
+     "accepts": [
+      "line",
+      "area"
+     ]
+    },
+    "ranking_1": {
+     "purpose": "ranking",
+     "accepts": [
+      "bar",
+      "table"
+     ]
+    },
+    "detail_1": {
+     "purpose": "detail",
+     "accepts": [
+      "table"
+     ]
+    }
+   }
+  },
+  {
+   "id": "telecom-kpi",
+   "name": "Telecom KPI board",
+   "aliases": [
+    "telecom-kpi",
+    "telecom kpi",
+    "kpi board"
+   ],
+   "description": "Six headline KPIs, two trends compared, a ranking and a detail table.",
+   "slots": {
+    "kpi_1": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_2": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_3": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_4": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_5": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "kpi_6": {
+     "purpose": "kpi",
+     "accepts": [
+      "big_number"
+     ]
+    },
+    "trend_1": {
+     "purpose": "trend",
+     "accepts": [
+      "line",
+      "area"
+     ]
+    },
+    "trend_2": {
+     "purpose": "trend",
+     "accepts": [
+      "line",
+      "area"
+     ]
+    },
+    "ranking_1": {
+     "purpose": "ranking",
+     "accepts": [
+      "bar",
+      "table"
+     ]
+    },
+    "detail_1": {
+     "purpose": "detail",
+     "accepts": [
+      "table"
+     ]
+    }
+   }
+  }
+ ],
+ "intents": {
+  "trend": [
+   "daily trend",
+   "weekly trend",
+   "monthly trend",
+   "trend",
+   "over time",
+   "evolution",
+   "time series",
+   "timeline",
+   "tendance",
+   "évolution",
+   "au fil du temps"
+  ],
+  "ranking": [
+   "regional ranking",
+   "ranking",
+   "rank",
+   "top",
+   "league table",
+   "comparison by",
+   "breakdown by",
+   "classement",
+   "palmarès"
+  ],
+  "distribution": [
+   "distribution",
+   "histogram",
+   "spread",
+   "histogramme"
+  ],
+  "share": [
+   "share by",
+   "share of",
+   "share",
+   "split by",
+   "split",
+   "composition",
+   "mix",
+   "part de",
+   "répartition"
+  ],
+  "volume": [
+   "volume over time",
+   "volume trend",
+   "area chart",
+   "cumulative trend"
+  ],
+  "geo": [
+   "geographic view",
+   "geographical view",
+   "geographic",
+   "geography",
+   "map",
+   "territorial view",
+   "carte",
+   "vue géographique"
+  ],
+  "detail": [
+   "detail table",
+   "details",
+   "detail",
+   "table of",
+   "tableau détaillé",
+   "détail"
+  ]
+ },
+ "dimensions": {
+  "date": [
+   "date",
+   "daily",
+   "day",
+   "days"
+  ],
+  "region": [
+   "region",
+   "regional",
+   "regions",
+   "région",
+   "régions",
+   "régional",
+   "régionale"
+  ],
+  "rat": [
+   "rat",
+   "radio access technology",
+   "technology",
+   "technologies",
+   "technologie",
+   "techno"
+  ],
+  "site_id": [
+   "site",
+   "sites"
+  ]
+ },
+ "time_grains": {
+  "P1D": [
+   "daily",
+   "day",
+   "quotidien",
+   "quotidienne",
+   "journalier",
+   "journalière",
+   "jour par jour"
+  ],
+  "P1W": [
+   "weekly",
+   "week",
+   "hebdomadaire",
+   "semaine",
+   "semaine par semaine",
+   "par semaine"
+  ],
+  "P1M": [
+   "monthly",
+   "month",
+   "mensuel",
+   "mensuelle",
+   "mois",
+   "par mois"
+  ]
+ },
+ "chart_types": [
+  "area",
+  "bar",
+  "big_number",
+  "histogram",
+  "line",
+  "map",
+  "pie",
+  "table"
+ ],
+ "brands": [
+  "inwi",
+  "sharpsight"
+ ]
+}

@@ -202,6 +202,33 @@ class SupersetAdapter:
         self._request("PUT", f"/api/v1/dataset/{dataset_id}/refresh")
 
     # ── charts ──────────────────────────────────────────────────────────────────────────────────────────────
+    def first_value(self, engine_dataset_id: int, column: str, ascending: bool = True) -> Any:
+        """The first value a select filter lists for a column — what its « select first item » picks when the
+        dashboard opens. Asked of Superset the way the filter asks it: one column, no metric, one row, in the
+        filter's own order. None when the column holds nothing."""
+        answer = self.chart_data({
+            "datasource": {"id": engine_dataset_id, "type": "table"}, "force": False,
+            "queries": [{"columns": [column], "metrics": [], "orderby": [[column, ascending]], "row_limit": 1,
+                         "filters": [{"col": column, "op": "IS NOT NULL"}], "extras": {"where": "", "having": ""},
+                         "is_timeseries": False}],
+            "result_format": "json", "result_type": "full"})
+        rows = answer.get("data") or []
+        return rows[0].get(column) if rows and not answer.get("error") else None
+
+    def latest_value(self, engine_dataset_id: int, column: str) -> Any:
+        """The newest value of a dataset's time column, read through Superset like any chart's query — how
+        fresh the data is that a relative time filter shows. None when the dataset holds no row or the query
+        fails: the caller says it could not tell, it does not guess."""
+        answer = self.chart_data({
+            "datasource": {"id": engine_dataset_id, "type": "table"}, "force": False,
+            "queries": [{"columns": [], "metrics": [{"expressionType": "SQL", "sqlExpression": f"MAX({column})",
+                                                     "label": "latest"}],
+                         "filters": [], "extras": {"where": "", "having": ""}, "row_limit": 1,
+                         "is_timeseries": False}],
+            "result_format": "json", "result_type": "full"})
+        rows = answer.get("data") or []
+        return rows[0].get("latest") if rows and not answer.get("error") else None
+
     def get_chart(self, chart_id: int) -> Optional[dict[str, Any]]:
         try:
             return self._request("GET", f"/api/v1/chart/{chart_id}")["result"]
@@ -213,7 +240,24 @@ class SupersetAdapter:
     def create_chart(self, payload: dict[str, Any]) -> int:
         return self._request("POST", "/api/v1/chart/", json=payload)["id"]
 
-    def update_chart(self, chart_id: int, payload: dict[str, Any]) -> None:
+    def update_chart(self, chart_id: int, slice_name: Any = None, params: Any = None,
+                     query_context: Optional[dict[str, Any]] = None, **fields: Any) -> None:
+        """One PUT on the same chart id. Called the in-place way — `update_chart(id, slice_name, params,
+        query_context)` — the title and the params travel TOGETHER: sent apart, the dashboard frame can reload
+        between the two and show a weekly chart under its daily title. The saved query context is what lets
+        Superset answer `GET /api/v1/chart/<id>/data` and its reports for the chart (without one it answers
+        400, measured in the re-audit). The older form, a whole payload as the second argument, still works."""
+        if isinstance(slice_name, dict) and params is None and query_context is None:
+            payload = {**slice_name, **fields}
+        else:
+            payload = dict(fields)
+            if slice_name is not None:
+                payload["slice_name"] = slice_name
+            if params is not None:
+                payload["params"] = params if isinstance(params, str) else json.dumps(params, ensure_ascii=False)
+            if query_context is not None:
+                payload["query_context"] = json.dumps(query_context, ensure_ascii=False)
+                payload["query_context_generation"] = True
         self._request("PUT", f"/api/v1/chart/{chart_id}", json=payload)
 
     def delete_chart(self, chart_id: int) -> None:

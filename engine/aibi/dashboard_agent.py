@@ -519,6 +519,29 @@ class DashboardAgent:
             })
         return filters
 
+    # What a person may set on a filter in Superset's own filter editor and an apply keeps: its default value,
+    # « select first item » and the other controls, whether it is required. Its scope, its target and its name
+    # are the specification's, and are written again.
+    KEPT_FROM_LIVE = ("defaultDataMask", "controlValues", "requiredFirst", "cascadeParentIds")
+
+    def keep_live_filter_settings(self, spec: DashboardSpec, generated: list[dict[str, Any]],
+                                  live: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The specification's filters, carrying what Superset holds for the same filter id: an apply that
+        changes a chart must not reset the « Jour = first item » a person chose, or the KPI it reads goes from
+        50 back to 3900. One of OUR filters the specification no longer has is not kept; one Superset never
+        had starts from the generated defaults; a filter a person added in Superset's own editor (its id is
+        not one this file writes) is kept as it is, after ours."""
+        ours = f"NATIVE_FILTER-{spec.dashboard.id}-"
+        held = {f.get("id"): f for f in live or []}
+        kept = []
+        for one in generated:
+            before = held.get(one["id"])
+            merged = dict(one)
+            if before is not None:
+                merged.update({key: before[key] for key in self.KEPT_FROM_LIVE if key in before})
+            kept.append(merged)
+        return kept + [f for f in live or [] if not str(f.get("id", "")).startswith(ours)]
+
     def scheme(self, spec: DashboardSpec, template: TemplateDef) -> str:
         """The series a dashboard's charts are drawn in: the one its specification names; else its brand's;
         else its template's — which is SharpSight's own."""
