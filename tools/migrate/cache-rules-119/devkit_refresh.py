@@ -229,6 +229,7 @@ def is_live(dataset_id: int | None) -> bool:
 SEEN_PREFIX = "devkit_refresh:seen:"           # B3: one set per day (UTC, YYYYMMDD) of the queries (_same_query) asked
 SEEN_DAYS = 30                                 # B3: the window in which a daily-source query's days are counted
 REGULAR_DAYS = 3                               # B3: asked on this many days of SEEN_DAYS = re-queried every run
+RECENT_DAYS = 7                                # B3: opened within this many days = re-queried at the next run
 
 
 LOCK_PREFIX = "devkit_lock:"                   # B4: a cache key whose source query is running (refresher or admin)
@@ -1220,17 +1221,20 @@ class Refresher:
 
     def wanted(self, fp: str, e: dict) -> bool:
         """B3 (owner, 2026-12-10: « reduce and master the queries on Oracle and CEM »): a daily source's request is
-        re-queried at its run when it is a regular one — a filter value the refresher expands, or a query asked on
-        REGULAR_DAYS days of the last SEEN_DAYS (discover opens every dashboard's default view each morning) — or
-        when somebody asked for it since its last refresh. A one-off (a cross-filter click, a rare combination) is
-        filled the morning after it is asked, then waits to be asked again instead of costing Oracle every day."""
+        re-queried at its run when it is a filter value the refresher expands, was opened in the last RECENT_DAYS
+        days, or was asked on REGULAR_DAYS days of the last SEEN_DAYS (a dashboard read once a week or so). A one-off
+        (a cross-filter click, a rare combination) is re-queried for RECENT_DAYS mornings, then waits to be asked
+        again instead of costing Oracle every day; its last result stays in the cache meanwhile."""
         if e.get("made") == "filter":
             return True
         st = self.state.get(fp) or {}
         if not st.get("read_at") or st.get("keys") and self.ttl_left(st["keys"]) == -2:
             return True                                  # never filled, or gone from the cache: fill it once
-        if e.get("seen", 0) > st["read_at"]:
-            return True                                  # asked since its last refresh
+        if e.get("seen", 0) >= time.time() - RECENT_DAYS * 86400:
+            # opened in the last RECENT_DAYS days. « asked since its last refresh » alone (first version, 12-10 20:38)
+            # would have left dashboards 365, 53, 393, 410 on yesterday's data on 12-11 (nobody opened them that
+            # evening) and every Monday after a quiet weekend: the simulation of that night showed it before 07:00
+            return True
         return self.days_seen().get(_same_query(e), 0) >= REGULAR_DAYS
 
     def carry(self, old: list[str], new: list[str]) -> bool:
@@ -1617,8 +1621,8 @@ class Refresher:
                 todo.append((fp, e, why, sched))
         if on_demand and (time.time() - getattr(self, "on_demand_logged", 0)) > 3600:
             self.on_demand_logged = time.time()
-            _log(f"{on_demand} Oracle/CEM request(s) not re-queried this run: asked on fewer than {REGULAR_DAYS} days "
-                 f"of the last {SEEN_DAYS} and not since their last refresh (B3); their last result is kept")
+            _log(f"{on_demand} Oracle/CEM request(s) not re-queried this run: not opened for {RECENT_DAYS} days and "
+                 f"asked on fewer than {REGULAR_DAYS} days of the last {SEEN_DAYS} (B3); their last result is kept")
         if cut and (time.time() - getattr(self, "cut_logged", 0)) > 3600:
             self.cut_logged = time.time()
             _log(f"{cut} daily request(s) not re-queried before the cut-off ({DAILY_CUTOFF}): yesterday's data kept, "
