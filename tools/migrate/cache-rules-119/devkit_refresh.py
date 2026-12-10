@@ -231,6 +231,14 @@ SEEN_DAYS = 30                                 # B3: the window in which a daily
 REGULAR_DAYS = 3                               # B3: asked on this many days of SEEN_DAYS = re-queried every run
 
 
+LOCK_PREFIX = "devkit_lock:"                   # B4: a cache key whose source query is running (refresher or admin)
+LOCK_S = 1800                                  # a lock lapses after this, should its holder die
+_UNLOCK = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0
+"""
+
+
 def _day(ts: float | None = None) -> str:
     return time.strftime("%Y%m%d", time.gmtime(ts if ts is not None else time.time()))
 
@@ -401,6 +409,31 @@ def install(app) -> None:  # noqa: ANN001
                     dash = _dashboard_of({k: v for k, v in request.args.items() if k != "force"}, body.get("form_data"))
                     if keys and dash is not None and _bridge(body, keys, dash):
                         return None                         # admins too see the old result until they force
+                else:
+                    keys = _keys_of(body)
+                    if keys:
+                        # B4: one source query per cache key — the refresher or another admin may be running it
+                        token = f"admin:{os.getpid()}:{id(request)}:{time.time()}"
+                        if store.set(LOCK_PREFIX + keys[0], token, nx=True, ex=LOCK_S):
+                            g.devkit_lock = (keys[0], token)
+                        else:
+                            from superset.extensions import db
+                            db.session.rollback()           # no metadata transaction held while waiting
+                            end = time.time() + FORCE_WAIT
+                            while store.exists(LOCK_PREFIX + keys[0]) and time.time() < end:
+                                time.sleep(0.5)
+                            if not store.exists(LOCK_PREFIX + keys[0]) \
+                                    and all(store.exists(DATA_PREFIX + k) for k in keys):
+                                body = dict(body, force=False)    # just refreshed by the other one: read it
+                                request._cached_json = (body, body)
+                                request.args = ImmutableMultiDict(
+                                    [(k, v) for k, v in request.args.items(multi=True) if k != "force"])
+                                return None
+                            msg = ("Ce graphique est déjà en cours de rafraîchissement depuis la source. "
+                                   "Rechargez-le dans une minute.")
+                            return jsonify({"message": msg, "errors": [{"message": msg,
+                                            "error_type": "GENERIC_BACKEND_ERROR", "level": "warning",
+                                            "extra": {}}]}), 429
             elif not (path.startswith("/superset/explore_json") and "/data/" not in path
                       and not any(request.args.get(k) in ("true", "1") for k in ("csv", "query", "samples"))):
                 return None
@@ -434,6 +467,12 @@ def install(app) -> None:  # noqa: ANN001
     def _force_release(_exc):  # noqa: ANN001, ANN202
         from flask import g
 
+        held = g.pop("devkit_lock", None)
+        if held:
+            try:
+                store.eval(_UNLOCK, 1, LOCK_PREFIX + held[0], held[1])
+            except Exception:  # noqa: BLE001 — it lapses by itself (LOCK_S)
+                pass
         member = g.pop("devkit_force_slot", None)
         if member:
             try:
@@ -1120,6 +1159,54 @@ class Refresher:
             _log(f"cache keys checked: {carried} moved with their old result kept until the next run, {moved} moved "
                  f"with nothing to keep (re-queried once), {adopted} already filled under their new key")
 
+    def run_unique(self, todo: list, call, handle) -> None:  # noqa: ANN001
+        """B4 (owner, 2026-12-10): one source query per cache key. Superset's key ignores the dashboard, so a chart
+        shown on two dashboards (or two recordings of one query) was forced twice; now the first of each group is
+        run and the others take its outcome and its keys."""
+        groups: dict[tuple, list] = {}
+        for t in todo:
+            # what Superset's cache key is made of, without the dashboard (the key does not include it)
+            groups.setdefault(_same_query(dict(t[1], dash=None)), []).append(t)
+        twins = {g[0][0]: g[1:] for g in groups.values() if len(g) > 1}
+        if twins:
+            _log(f"{sum(map(len, twins.values()))} request(s) share the query of another one: run once (B4)")
+
+        def handle_group(item: tuple, result: tuple) -> None:
+            handle(item, result)
+            fp, outcome, took = result
+            src = self.state.get(fp) or {}
+            for t in twins.get(item[0], []):
+                st = self.state.setdefault(t[0], {})
+                if outcome.startswith("failed"):
+                    st.update(failed_at=src.get("failed_at"), error=src.get("error"), fails=st.get("fails", 0) + 1)
+                    out = outcome
+                elif src.get("keys") and outcome != "left for tonight":
+                    st.update(keys=src["keys"], read_at=src.get("read_at"), failed_at=None, error=None, fails=0)
+                    if st.pop("moved", None):
+                        st["moved_done"] = time.time()
+                    out = "same query"
+                else:
+                    out = outcome
+                self.store.hset(STATE_KEY, t[0], json.dumps(st))
+                handle(t, (t[0], out, 0.0))
+
+        self.run_all([g[0] for g in groups.values()], call, handle_group)
+
+    def lock(self, keys: list[str]) -> str | None:
+        """B4: hold a cache key while its source query runs (shared with Superset's admin path, _force_limit). None
+        when somebody else already runs it."""
+        if not keys:
+            return ""
+        token = f"refresher:{os.getpid()}:{time.time()}"
+        return token if self.store.set(LOCK_PREFIX + keys[0], token, nx=True, ex=LOCK_S) else None
+
+    def unlock(self, keys: list[str], token: str | None) -> None:
+        if keys and token:
+            try:
+                self.store.eval(_UNLOCK, 1, LOCK_PREFIX + keys[0], token)
+            except Exception:  # noqa: BLE001 — it lapses by itself (LOCK_S)
+                pass
+
     def days_seen(self) -> dict[str, int]:
         """B3: on how many of the last SEEN_DAYS days each query (_same_query) was asked; read once an hour."""
         if time.time() - getattr(self, "days_read", 0) < 3600 and hasattr(self, "days"):
@@ -1156,7 +1243,7 @@ class Refresher:
         return all(self.store.exists(DATA_PREFIX + k) for k in new)
 
     # ── every filter value (owner, 2026-12-08: « the cache holds every chart for every filter value ») ──
-    def filter_values(self, entry: dict, force: bool) -> list | None:
+    def filter_values(self, entry: dict, force: bool, fp: str | None = None) -> list | None:
         """The values a dashboard's select filter offers today: its own recorded request, sent again (force at the
         morning run, so « J-1 (08/12/2026) » replaces yesterday's labels). None when it cannot be read or the list
         is cut by its row limit (then nothing of it can be called stale)."""
@@ -1168,6 +1255,11 @@ class Refresher:
         if not r.ok:
             return None
         res = (r.json().get("result") or [{}])[0]
+        if force and fp and res.get("cache_key") and not res.get("error"):
+            # B4: this value list was just read from its source: the replay of the same run skips it
+            st = self.state.setdefault(fp, {})
+            st.update(keys=[res["cache_key"]], read_at=time.time(), failed_at=None, error=None, fails=0)
+            self.store.hset(STATE_KEY, fp, json.dumps(st))
         col = ((body.get("form_data") or {}).get("groupby") or [None])[0]
         rows = res.get("data") or []
         limit = ((body.get("queries") or [{}])[0]).get("row_limit") or 1000
@@ -1240,7 +1332,7 @@ class Refresher:
             vals = None
             for fp in item[1]:                    # the next recorded request of the same filter if one fails
                 try:
-                    vals = self.filter_values(entries[fp], force)
+                    vals = self.filter_values(entries[fp], force, fp)
                 except PermissionError:
                     raise
                 except Exception:  # noqa: BLE001 — that filter is not expanded this time
@@ -1444,7 +1536,19 @@ class Refresher:
                 if not self.due(fp, sched, time.time()):
                     return fp, "read", time.time() - t0
             t1 = time.time()
-            keys, _ = self.ask(entry, force=True)
+            token = self.lock(st.get("keys") or [])
+            if token is None:
+                # B4: the same query is already running (an admin's Refresh dashboard, or another thread): wait for
+                # it to end and read its result instead of sending the source a second copy
+                while self.store.exists(LOCK_PREFIX + st["keys"][0]) and time.time() - t1 < self.timeout:
+                    time.sleep(5)
+                keys, age = self.ask(entry, force=False)
+                st.update(keys=keys, read_at=time.time() - age, failed_at=None, error=None, fails=0)
+                return fp, "read (same query was running)", time.time() - t0
+            try:
+                keys, _ = self.ask(entry, force=True)
+            finally:
+                self.unlock(st.get("keys") or [], token)
             st.update(keys=keys, read_at=time.time(), failed_at=None, error=None, fails=0)
             if st.pop("moved", None):
                 st["moved_done"] = time.time()
@@ -1558,7 +1662,7 @@ class Refresher:
                     self.start_logged = time.time()
                     _log(f"daily run of {self.daily.at[0]}: first query {(time.time() - last.timestamp()) / 60:.1f} min "
                          "after its time (B6)")
-            self.run_all(todo, lambda a: self.run_one(*a), handle)
+            self.run_unique(todo, lambda a: self.run_one(*a), handle)
             dashes = sorted({e["dash"] for _, e, _, _ in todo})
             reasons = sorted({why for _, _, why, _ in todo})
             _log(f"{len(todo)} chart request(s) of dashboard(s) {', '.join(map(str, dashes))} ({', '.join(reasons)}): "
@@ -1662,7 +1766,7 @@ class Refresher:
                             p.update(state="done", finished=time.time())
                         self.store.hset(PROGRESS_KEY, str(e["dash"]), json.dumps(p))
 
-                self.run_all(todo, lambda t: self.run_one(
+                self.run_unique(todo, lambda t: self.run_one(
                     t[0], t[1], "first look" if str(t[1]["dash"]) in fill else "asked now", self.schedule_of(t[1])),
                     handle_now)
                 _log(f"re-queried now ({', '.join(sorted(asked))}): {done} done, {failed} failed")
