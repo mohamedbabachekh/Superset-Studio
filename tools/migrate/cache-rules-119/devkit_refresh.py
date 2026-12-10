@@ -76,6 +76,7 @@ from typing import NamedTuple
 
 REQUESTS_KEY = "devkit_refresh:requests"     # hash: fingerprint -> the recorded request (JSON)
 STATE_KEY = "devkit_refresh:state"           # hash: fingerprint -> its cache keys, when its data was read
+LAST_KEYS_KEY = "devkit_refresh:last_keys"   # hash: _same_query -> the cache keys of its last kept result (_bridge)
 DASHBOARDS_KEY = "devkit_refresh:dashboards" # hash: dashboard id -> what --status prints
 NOW_KEY = "devkit_refresh:now"               # set: dashboard ids (or « all ») to re-query at the next look
 DATA_PREFIX = "devkit_data_"                 # superset_config.py's DATA_CACHE_CONFIG prefix
@@ -258,6 +259,31 @@ def install(app) -> None:  # noqa: ANN001
             keys.append(qc.query_cache_key(q))
         return keys
 
+    def _bridge(body: dict, keys: list[str], dash: int) -> bool:
+        """Keep the old result when only the cache key moved (owner, 2026-12-10: « keep old until new refresh forced
+        by admin or next refresh auto »). A dataset saved or edited changes every key of its charts (changed_on is
+        part of it) although the chart's request is the same: its last result, kept under the old key, is copied
+        under the new one (COPY never overwrites a fresher result) and served, with its own « cached … ago ». The
+        next scheduled run or an admin's force replaces it. A chart whose request changed (edited chart, other
+        filter) has no old result here: nothing is copied. The old keys are found by _same_query (LAST_KEYS_KEY,
+        written by the refresher), so a reader's new browser session finds them too."""
+        try:
+            rec = {k: v for k, v in body.items() if k != "force"}
+            raw = store.hget(LAST_KEYS_KEY, _same_query({"kind": "data", "dash": dash, "path": request.path, "body": rec}))
+            old = json.loads(raw) if raw else None
+            if not old or len(old) != len(keys) or old == keys:
+                return False
+            if not all(store.exists(DATA_PREFIX + o) for o in old):
+                return False
+            for o, k in zip(old, keys):
+                if store.copy(DATA_PREFIX + o, DATA_PREFIX + k):
+                    store.expire(DATA_PREFIX + k, KEEP_DATA_S)
+            app.logger.info("devkit refresh: key moved, old result kept until the next refresh: %s", keys)
+            return all(store.exists(DATA_PREFIX + k) for k in keys)
+        except Exception as exc:  # noqa: BLE001 — without the copy, the rule that follows applies as before
+            app.logger.warning("devkit refresh: old result not carried to the new key: %s", exc)
+            return False
+
     @app.before_request
     def _cache_only():  # noqa: ANN202
         """Dashboards are read from the cache only (owner, 2026-12-08): for anyone but DEVKIT_FORCE_USERS, a
@@ -283,6 +309,8 @@ def install(app) -> None:  # noqa: ANN001
                 keys = _keys_of(body)
                 if keys and all(store.exists(DATA_PREFIX + k) for k in keys):
                     return None                     # in the cache: Superset serves it without a query
+                if keys and _bridge(body, keys, dash):
+                    return None                     # same request, key moved: yesterday's result until the next run
                 rec = {k: v for k, v in body.items() if k != "force"}
                 entry = {"kind": "data", "path": request.path, "args": args, "body": rec,
                          "daily": is_daily(_datasource_of(rec, rec.get("form_data"))), "seen": int(time.time()), "dash": dash}
@@ -319,6 +347,9 @@ def install(app) -> None:  # noqa: ANN001
                     keys = _keys_of(body)
                     if keys and all(store.exists(DATA_PREFIX + k) for k in keys):
                         return None                         # served from the cache: no query, no place taken
+                    dash = _dashboard_of({k: v for k, v in request.args.items() if k != "force"}, body.get("form_data"))
+                    if keys and dash is not None and _bridge(body, keys, dash):
+                        return None                         # admins too see the old result until they force
             elif not (path.startswith("/superset/explore_json") and "/data/" not in path
                       and not any(request.args.get(k) in ("true", "1") for k in ("csv", "query", "samples"))):
                 return None
@@ -989,7 +1020,7 @@ class Refresher:
         self.keys_checked = time.time()
         bodies = {fp: e["body"] for fp, e in entries.items()
                   if e.get("kind") == "data" and (self.state.get(fp) or {}).get("keys")}
-        fps, moved, adopted = list(bodies), 0, 0
+        fps, moved, adopted, carried = list(bodies), 0, 0, 0
         for i in range(0, len(fps), 50):
             try:
                 r = self.session.post(f"{self.base}/devkit/refresh-keys",
@@ -1010,12 +1041,35 @@ class Refresher:
                 if all(self.store.exists(DATA_PREFIX + k) for k in keys):
                     st["keys"] = keys                    # already filled under the new key: keep that one alive
                     adopted += 1
-                else:
+                elif self.carry(st.get("keys") or [], keys):
+                    # owner, 2026-12-10: the old result is copied under the new key and stays until the next scheduled
+                    # run (read_at is kept, so that run replaces it) or an admin's force; no query now
+                    st["keys"] = keys
+                    carried += 1
+                else:                                    # nothing old to keep: one query now, as before
                     st["moved"] = time.time()
                     moved += 1
                 self.store.hset(STATE_KEY, fp, json.dumps(st))
-        if moved or adopted:
-            _log(f"cache keys checked: {moved} moved (re-queried once), {adopted} already filled under their new key")
+        # where Superset's gate (_bridge) finds a chart's last result when its key moves: rebuilt every hour
+        index = {_same_query(e): json.dumps(self.state[fp]["keys"]) for fp, e in entries.items()
+                 if e.get("kind") == "data" and (self.state.get(fp) or {}).get("keys")}
+        pipe = self.store.pipeline()
+        pipe.delete(LAST_KEYS_KEY)
+        if index:
+            pipe.hset(LAST_KEYS_KEY, mapping=index)
+        pipe.execute()
+        if moved or adopted or carried:
+            _log(f"cache keys checked: {carried} moved with their old result kept until the next run, {moved} moved "
+                 f"with nothing to keep (re-queried once), {adopted} already filled under their new key")
+
+    def carry(self, old: list[str], new: list[str]) -> bool:
+        """Copy the result kept under the old keys to the new ones (COPY never overwrites one already there)."""
+        if not old or len(old) != len(new) or not all(self.store.exists(DATA_PREFIX + o) for o in old):
+            return False
+        for o, k in zip(old, new):
+            if self.store.copy(DATA_PREFIX + o, DATA_PREFIX + k):
+                self.store.expire(DATA_PREFIX + k, KEEP_DATA_S)
+        return all(self.store.exists(DATA_PREFIX + k) for k in new)
 
     # ── every filter value (owner, 2026-12-08: « the cache holds every chart for every filter value ») ──
     def filter_values(self, entry: dict, force: bool) -> list | None:
@@ -1294,6 +1348,8 @@ class Refresher:
             return fp, f"failed: {str(exc)[:160]}", time.time() - t0
         finally:
             self.store.hset(STATE_KEY, fp, json.dumps(st))
+            if entry.get("kind") == "data" and st.get("keys"):
+                self.store.hset(LAST_KEYS_KEY, _same_query(entry), json.dumps(st["keys"]))
             self.store.set(HEARTBEAT_KEY, int(time.time()))
 
     def pass_once(self) -> None:
