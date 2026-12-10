@@ -77,8 +77,8 @@ services:
       # 2026-12-08, owner: dashboards read from the cache only; EVERY source refilled at 07:00, requests kept while
       # their dashboard exists (a forgotten one would leave readers an empty chart)
       DEVKIT_REFRESH_AT: "07:00"
-      DEVKIT_REFRESH_KEEP_DAYS: "3650"
-      DEVKIT_REFRESH_KEEP_DAYS_SCHEDULED: "3650"
+      DEVKIT_REFRESH_KEEP_DAYS: "60"          # D4 (owner, 2026-12-10): forgotten after 60 days unopened
+      DEVKIT_REFRESH_KEEP_DAYS_SCHEDULED: "60"
       DEVKIT_REFRESH_MAX: "5000"
       # 2026-12-08: the refresher's long Oracle queries go to a Superset of their own (superset-refresh-api), never
       # to the workers that serve people

@@ -198,6 +198,43 @@ def is_daily(dataset_id: int | None) -> bool:
     return daily
 
 
+# D1 (owner, 2026-12-10): a chart on one of these backends that is not in the cache is answered from its source at
+# once (its queries take seconds) instead of « pas encore en cache » until 07:00; the result is then kept like the
+# others (KEEP_DATA_S) and refreshed by the 07:00 run. Oracle and the CEM (« yacht », CEM live included) never.
+LIVE_BACKENDS = {b.strip().lower() for b in os.environ.get("DEVKIT_LIVE_BACKENDS", "postgresql,mssql").split(",")
+                 if b.strip()}
+_LIVE_CACHE: dict[int, tuple[bool, float]] = {}
+
+
+def is_live(dataset_id: int | None) -> bool:
+    """Whether a reader's cache miss on this dataset may be read from its source at once (D1). Kept five minutes."""
+    if dataset_id is None or not LIVE_BACKENDS:
+        return False
+    hit = _LIVE_CACHE.get(dataset_id)
+    if hit and time.time() - hit[1] < 300:
+        return hit[0]
+    try:
+        from superset.connectors.sqla.models import SqlaTable
+        from superset.extensions import db
+
+        ds = db.session.get(SqlaTable, dataset_id)
+        live = bool(ds and ds.database and (ds.database.backend or "").lower() in LIVE_BACKENDS
+                    and not is_daily(dataset_id))
+    except Exception:  # noqa: BLE001 — in doubt, the cache-only rule: never a source query by mistake
+        return False
+    _LIVE_CACHE[dataset_id] = (live, time.time())
+    return live
+
+
+SEEN_PREFIX = "devkit_refresh:seen:"           # B3: one set per day (UTC, YYYYMMDD) of the queries (_same_query) asked
+SEEN_DAYS = 30                                 # B3: the window in which a daily-source query's days are counted
+REGULAR_DAYS = 3                               # B3: asked on this many days of SEEN_DAYS = re-queried every run
+
+
+def _day(ts: float | None = None) -> str:
+    return time.strftime("%Y%m%d", time.gmtime(ts if ts is not None else time.time()))
+
+
 def _is_admin() -> bool:
     from superset import security_manager
 
@@ -284,6 +321,15 @@ def install(app) -> None:  # noqa: ANN001
             app.logger.warning("devkit refresh: old result not carried to the new key: %s", exc)
             return False
 
+    def _note_seen(entry: dict) -> None:
+        """B3: the day this query was asked (served or refused), counted by the refresher (regular())."""
+        try:
+            k = SEEN_PREFIX + _day()
+            store.sadd(k, _same_query(entry))
+            store.expire(k, (SEEN_DAYS + 2) * 86400)
+        except Exception:  # noqa: BLE001 — counting is a convenience
+            pass
+
     @app.before_request
     def _cache_only():  # noqa: ANN202
         """Dashboards are read from the cache only (owner, 2026-12-08): for anyone but DEVKIT_FORCE_USERS, a
@@ -312,6 +358,11 @@ def install(app) -> None:  # noqa: ANN001
                 if keys and _bridge(body, keys, dash):
                     return None                     # same request, key moved: yesterday's result until the next run
                 rec = {k: v for k, v in body.items() if k != "force"}
+                _note_seen({"kind": "data", "dash": dash, "path": request.path, "body": rec})
+                if keys and is_live(_datasource_of(rec, rec.get("form_data"))):
+                    from flask import g
+                    g.devkit_live_keys = keys       # D1: read from the source now; _record keeps the result (KEEP_DATA_S)
+                    return None
                 entry = {"kind": "data", "path": request.path, "args": args, "body": rec,
                          "daily": is_daily(_datasource_of(rec, rec.get("form_data"))), "seen": int(time.time()), "dash": dash}
                 store.hset(REQUESTS_KEY, _fingerprint("data", [entry["path"], rec, None]), json.dumps(entry))
@@ -489,6 +540,13 @@ def install(app) -> None:  # noqa: ANN001
             fp = _fingerprint(entry["kind"], [entry["path"], entry.get("body"), entry.get("form")])
             entry.update(seen=int(time.time()), dash=dash)
             store.hset(REQUESTS_KEY, fp, json.dumps(entry))
+            _note_seen(entry)
+            from flask import g
+            for k in g.pop("devkit_live_keys", None) or []:
+                # D1: a local source's result read live is kept like the others until the 07:00 run replaces it
+                # (a dataset's own cache timeout, 900 s on the product's datasets, would end it within the hour)
+                if 0 <= store.ttl(DATA_PREFIX + k) < KEEP_DATA_S:
+                    store.expire(DATA_PREFIX + k, KEEP_DATA_S)
         except Exception as exc:  # noqa: BLE001 — recording is a convenience; the page's answer is not at stake
             app.logger.warning("devkit refresh: request not recorded: %s", exc)
         return response
@@ -1062,6 +1120,32 @@ class Refresher:
             _log(f"cache keys checked: {carried} moved with their old result kept until the next run, {moved} moved "
                  f"with nothing to keep (re-queried once), {adopted} already filled under their new key")
 
+    def days_seen(self) -> dict[str, int]:
+        """B3: on how many of the last SEEN_DAYS days each query (_same_query) was asked; read once an hour."""
+        if time.time() - getattr(self, "days_read", 0) < 3600 and hasattr(self, "days"):
+            return self.days
+        counts: dict[str, int] = {}
+        for i in range(SEEN_DAYS):
+            for sq in self.store.smembers(SEEN_PREFIX + _day(time.time() - i * 86400)):
+                counts[sq] = counts.get(sq, 0) + 1
+        self.days, self.days_read = counts, time.time()
+        return counts
+
+    def wanted(self, fp: str, e: dict) -> bool:
+        """B3 (owner, 2026-12-10: « reduce and master the queries on Oracle and CEM »): a daily source's request is
+        re-queried at its run when it is a regular one — a filter value the refresher expands, or a query asked on
+        REGULAR_DAYS days of the last SEEN_DAYS (discover opens every dashboard's default view each morning) — or
+        when somebody asked for it since its last refresh. A one-off (a cross-filter click, a rare combination) is
+        filled the morning after it is asked, then waits to be asked again instead of costing Oracle every day."""
+        if e.get("made") == "filter":
+            return True
+        st = self.state.get(fp) or {}
+        if not st.get("read_at") or st.get("keys") and self.ttl_left(st["keys"]) == -2:
+            return True                                  # never filled, or gone from the cache: fill it once
+        if e.get("seen", 0) > st["read_at"]:
+            return True                                  # asked since its last refresh
+        return self.days_seen().get(_same_query(e), 0) >= REGULAR_DAYS
+
     def carry(self, old: list[str], new: list[str]) -> bool:
         """Copy the result kept under the old keys to the new ones (COPY never overwrites one already there)."""
         if not old or len(old) != len(new) or not all(self.store.exists(DATA_PREFIX + o) for o in old):
@@ -1141,19 +1225,44 @@ class Refresher:
             cost = {str(k): float(v) for k, v in self.store.hgetall(COST_KEY).items()}
         except Exception:  # noqa: BLE001
             cost = {}
+        # B6 (owner, 2026-12-10): every filter's values are read first, several at a time (they were read one after
+        # another before the morning's work list was built, and wrote no heartbeat meanwhile)
+        fdefs_of: dict[int, dict] = {}
+        need: dict[tuple, list[str]] = {}
         for dash, fps in sorted(by_dash.items()):
-            fdefs = {f["id"]: f for f in self.dashboard_filters(dash)}
+            fdefs_of[dash] = fdefs = {f["id"]: f for f in self.dashboard_filters(dash)}
+            for fp in fps:
+                nid = (entries[fp]["body"].get("form_data") or {}).get("native_filter_id")
+                if nid in fdefs:
+                    need.setdefault((dash, nid), []).append(fp)
+
+        def read_values(item: tuple) -> tuple:
+            vals = None
+            for fp in item[1]:                    # the next recorded request of the same filter if one fails
+                try:
+                    vals = self.filter_values(entries[fp], force)
+                except PermissionError:
+                    raise
+                except Exception:  # noqa: BLE001 — that filter is not expanded this time
+                    vals = None
+                if vals is not None:
+                    break
+            return item[0], vals
+
+        with concurrent.futures.ThreadPoolExecutor(max(1, min(self.parallel, 8))) as pool:
+            for (dash, nid), vals in pool.map(read_values, need.items()):
+                self.store.set(HEARTBEAT_KEY, int(time.time()))
+                if vals is not None:
+                    fdefs_of[dash][nid]["values"] = vals
+        for dash, fps in sorted(by_dash.items()):
+            fdefs = fdefs_of[dash]
             if not fdefs:
                 continue
             charts = []
             for fp in fps:
                 fd = (entries[fp]["body"].get("form_data") or {})
                 nid = fd.get("native_filter_id")
-                if nid in fdefs and "values" not in fdefs[nid]:
-                    vals = self.filter_values(entries[fp], force)
-                    if vals is not None:
-                        fdefs[nid]["values"] = vals
-                elif not nid and fd.get("slice_id"):
+                if not nid and fd.get("slice_id"):
                     charts.append(fp)
             filters = [f for f in fdefs.values() if f.get("values") and len(f["values"]) <= FILTER_MAX_VALUES]
             for f in fdefs.values():
@@ -1380,13 +1489,13 @@ class Refresher:
                     raise
                 except Exception as exc:  # noqa: BLE001
                     _log(f"filter values of dashboard {dash} not expanded ({exc})")
-        self.check_keys(entries)
+        self.store.set(HEARTBEAT_KEY, int(time.time()))
         now = time.time()
         # « re-query now » (the page's button, --now) is the now_worker's: it must not wait for this pass, which
         # may take hours on the daily sources' night
         asked: set[str] = set()
         todo = []
-        cut = 0
+        cut = on_demand = 0
         for fp, e in entries.items():
             sched = self.schedule_of(e)
             now_asked = "all" in asked or str(e["dash"]) in asked or ("oracle" in asked and e.get("daily"))
@@ -1397,8 +1506,15 @@ class Refresher:
             if why == "catch-up" and e.get("daily") and self.past_cutoff(e, Schedule(0, self.daily.at, "daily"), now):
                 cut += 1
                 continue
+            if why == "daily run" and e.get("daily") and not self.wanted(fp, e):
+                on_demand += 1
+                continue
             if why:
                 todo.append((fp, e, why, sched))
+        if on_demand and (time.time() - getattr(self, "on_demand_logged", 0)) > 3600:
+            self.on_demand_logged = time.time()
+            _log(f"{on_demand} Oracle/CEM request(s) not re-queried this run: asked on fewer than {REGULAR_DAYS} days "
+                 f"of the last {SEEN_DAYS} and not since their last refresh (B3); their last result is kept")
         if cut and (time.time() - getattr(self, "cut_logged", 0)) > 3600:
             self.cut_logged = time.time()
             _log(f"{cut} daily request(s) not re-queried before the cut-off ({DAILY_CUTOFF}): yesterday's data kept, "
@@ -1436,6 +1552,12 @@ class Refresher:
                         p.update(state="done", finished=time.time())
                     self.store.hset(PROGRESS_KEY, str(e["dash"]), json.dumps(p))
 
+            if self.daily and any(why == "daily run" for _, _, why, _ in todo):
+                last = _slot(self.daily.at, dt.datetime.now().astimezone(), forward=False)
+                if last and getattr(self, "start_logged", 0) < last.timestamp():
+                    self.start_logged = time.time()
+                    _log(f"daily run of {self.daily.at[0]}: first query {(time.time() - last.timestamp()) / 60:.1f} min "
+                         "after its time (B6)")
             self.run_all(todo, lambda a: self.run_one(*a), handle)
             dashes = sorted({e["dash"] for _, e, _, _ in todo})
             reasons = sorted({why for _, _, why, _ in todo})
@@ -1450,6 +1572,8 @@ class Refresher:
             self.stretch(fp, self.schedule_of(e), now)
         self.summarise(entries, now)
         self.save(entries)
+        # B6: the hourly key check after the pass, not before: at 07:00 it held the first query back
+        self.check_keys(entries)
 
     def summarise(self, entries: dict[str, dict], now: float) -> None:
         per: dict[int, dict] = {}
