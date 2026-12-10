@@ -1,0 +1,216 @@
+# superset-srv only (2026-11-01, cache rules 2026-12-01).
+services:
+  # The database gets 80 GB, but Docker gives every container a 64 MB /dev/shm, which PostgreSQL uses for
+  # parallel queries: too small for a database that size.
+  devkit-db:
+    # 2026-12-09 (owner): the whole kit runs in sharpsight.slice, 80 % of .119 (44.8 cores, 402 GiB, set in
+    # /etc/systemd/system/sharpsight.slice); no cap of its own inside it, so workers and threads share the pool.
+    cgroup_parent: sharpsight.slice
+    deploy: !reset null
+    shm_size: 8g
+  # HTTPS ONLY from the network: people come in through the kit nginx on 8443. Plain HTTP stays on loopback, for
+  # install.sh (it waits on 127.0.0.1:3002) and for a look from the server itself. Not DEVKIT_BIND: the nginx
+  # port follows that variable too, and must stay on every interface.
+  # DEVKIT_COOKIE_SECURE stays false ON PURPOSE: the scheduled refresh signs in over http://superset-devkit:8088
+  # inside the Docker network with a session cookie, and a cookie marked Secure is not sent over plain HTTP.
+  superset-devkit:
+    depends_on:
+      devkit-redis:
+        condition: service_healthy   # A6: not before Redis has loaded its snapshot
+    # 2026-12-09 (owner): the whole kit runs in sharpsight.slice, 80 % of .119 (44.8 cores, 402 GiB, set in
+    # /etc/systemd/system/sharpsight.slice); no cap of its own inside it, so workers and threads share the pool.
+    cgroup_parent: sharpsight.slice
+    deploy: !reset null
+    ports: !override
+      - "127.0.0.1:${DEVKIT_PORT:-3002}:8088"
+    # THE CACHE RULES (owner, 2026-12-01): Oracle is queried at 00:30 (one query at a time, ~7.5 h: fresh by about 08:00) and kept until the next run; a reader's
+    # « Refresh dashboard » serves the cache there; an Admin re-reads with the « Recharger depuis la source »
+    # button. Mounted over the image's own files: removing these lines gives the image's behaviour back.
+    volumes:
+      - ./cache-rules/devkit_refresh.py:/app/pythonpath/devkit_refresh.py:ro
+      # (the « Recharger depuis la source » header button was taken out on 2026-12-01, owner's choice: an Admin
+      # re-reads with Superset's own « Actualiser le tableau de bord », which the force rule lets through for them)
+      # AS ON .46 (its docker-compose.override.yaml, carried in the dump's kit-config.tgz): the image's
+      # configuration with HTML_SANITIZATION = False, so a Handlebars chart may hold an <iframe srcdoc> app
+      # (« Disponibilité 2G — Sites & Metro »'s map). Without it Superset strips the iframe and the card is blank.
+      - ./overrides/superset_config.py:/app/pythonpath/superset_config.py:ro
+      # SharpSight > Santé de la plateforme (2026-12-05): a page under Superset top bar, installed by
+      # overrides/superset_config.py (repo: tools/migrate/health-119/app)
+      - ./health-app:/app/sharpsight-health:ro
+    environment:
+      DEVKIT_DAILY_BACKENDS: "oracle"
+      DEVKIT_DAILY_REFRESH_AT: "07:00"
+      # 2026-12-08, owner: the CEM read once a day at 07:00, one query at a time, kept until the next run
+      DEVKIT_DAILY_CONNECTIONS: "cem=07:00"
+      # 2026-12-08, owner: only the « admin » account re-queries Oracle and the CEM on demand (everyone is Admin)
+      DEVKIT_FORCE_USERS: "admin,fatimaezzahra.chakir,hasnaa.errami,Khawla_Andjar,mustapha.ouadou,Oualid_hramchi,rachida_rachdaoui,youssef_bourass"  # owner 2026-12-10: every Admin person; robots devkit-refresh, cloud-export stay cache-only
+      # 2026-12-09, owner: limit of admin chart queries at once — tried at 8, removed the same day (0 = no limit)
+      DEVKIT_FORCE_PARALLEL: "0"
+  devkit-refresh:
+    # 2026-12-09 (owner): the whole kit runs in sharpsight.slice, 80 % of .119 (44.8 cores, 402 GiB, set in
+    # /etc/systemd/system/sharpsight.slice); no cap of its own inside it, so workers and threads share the pool.
+    cgroup_parent: sharpsight.slice
+    deploy: !reset null
+    volumes:
+      - ./cache-rules/devkit_refresh.py:/app/pythonpath/devkit_refresh.py:ro
+    # The image's own check asks localhost:8088, where nothing listens in this container: it always read
+    # « unhealthy ». This one reads the heartbeat the refresher writes after every request and every pass; a
+    # request may wait up to an hour (DEVKIT_REFRESH_TIMEOUT), so 65 minutes without one means it is stuck or gone.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time, redis; r = redis.Redis.from_url(os.environ['SUPERSET_REDIS_URL']); raise SystemExit(0 if time.time() - int(r.get('devkit_refresh:heartbeat') or 0) < 7500 else 1)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
+    environment:
+      DEVKIT_DAILY_BACKENDS: "oracle"
+      DEVKIT_DAILY_REFRESH_AT: "07:00"
+      # 2026-12-08, owner: the CEM read once a day at 07:00, one query at a time, kept until the next run
+      DEVKIT_DAILY_CONNECTIONS: "cem=07:00"
+      # 2026-12-08, owner: only the « admin » account re-queries Oracle and the CEM on demand (everyone is Admin)
+      DEVKIT_FORCE_USERS: "admin,fatimaezzahra.chakir,hasnaa.errami,Khawla_Andjar,mustapha.ouadou,Oualid_hramchi,rachida_rachdaoui,youssef_bourass"  # owner 2026-12-10: every Admin person; robots devkit-refresh, cloud-export stay cache-only
+      # 2026-12-08: wait for a query until it ends instead of giving up at 330 s while Superset keeps running it
+      # (59 abandoned Oracle queries had filled 6 Superset workers and slowed every page)
+      DEVKIT_REFRESH_TIMEOUT: "7200"
+      # 2026-12-08, owner: the Oracle run (07:00) stops at 12:00; what is not re-queried by then keeps yesterday's data
+      DEVKIT_DAILY_CUTOFF: "12:00"
+      # 2026-12-08, owner: dashboards read from the cache only; EVERY source refilled at 07:00, requests kept while
+      # their dashboard exists (a forgotten one would leave readers an empty chart)
+      DEVKIT_REFRESH_AT: "07:00"
+      DEVKIT_REFRESH_KEEP_DAYS: "3650"
+      DEVKIT_REFRESH_KEEP_DAYS_SCHEDULED: "3650"
+      DEVKIT_REFRESH_MAX: "5000"
+      # 2026-12-08: the refresher's long Oracle queries go to a Superset of their own (superset-refresh-api), never
+      # to the workers that serve people
+      DEVKIT_SUPERSET_URL: "http://superset-refresh-api:8088"
+    depends_on:
+      superset-refresh-api:
+        condition: service_healthy
+    # 2026-12-06, owner: the image gives 256 MB and the refresher sat at ~60 %; doubled
+    # 2026-12-09, owner: 20 queries at a time; 8 CPUs, 20 GB
+  # 2026-12-09, owner: « all new dashboards refreshed ». A headless Chromium opens, once, each dashboard that has a
+  # chart with no recorded request (a new dashboard, a chart added) as « devkit-refresh »: the cache-only rule
+  # refuses and RECORDS each uncached chart without a database read, and the 07:00 run fills it. Run by cron at
+  # 04:30 UTC (05:30 Casablanca), never by « up -d » (profile). Image built offline: ~/discover-bundle/Dockerfile.
+  devkit-discover:
+    cgroup_parent: sharpsight.slice
+    image: devkit-discover:1.0.0
+    profiles: ["discover"]
+    environment:
+      SUPERSET_SECRET_KEY: "${DEVKIT_SECRET_KEY}"
+      SUPERSET_REDIS_URL: "redis://:${DEVKIT_REDIS_PASSWORD:?set DEVKIT_REDIS_PASSWORD in .env}@devkit-redis:6379/0"
+      DEVKIT_SUPERSET_URL: "http://superset-refresh-api:8088"
+      TZ: "${DEVKIT_TZ:-Africa/Casablanca}"
+    volumes:
+      - ./cache-rules/devkit_refresh.py:/app/pythonpath/devkit_refresh.py:ro
+      - ./cache-rules/devkit_discover.py:/app/pythonpath/devkit_discover.py:ro
+    init: true
+    shm_size: "512m"
+    deploy:
+      resources:
+        limits: { cpus: "2", memory: 2g }
+  # 2026-12-08, owner: a second Superset, same image, same configuration and same database and Redis, used ONLY
+  # by devkit-refresh. A refresh query that reads Oracle for 10 to 50 minutes holds one of these threads, never one
+  # of superset-devkit's, so pages and JS files stop queuing behind the night pass. Not published on any port.
+  superset-refresh-api:
+    depends_on:
+      devkit-redis:
+        condition: service_healthy   # A6: not before Redis has loaded its snapshot
+    # 2026-12-09 (owner): the whole kit runs in sharpsight.slice, 80 % of .119 (44.8 cores, 402 GiB, set in
+    # /etc/systemd/system/sharpsight.slice); no cap of its own inside it, so workers and threads share the pool.
+    cgroup_parent: sharpsight.slice
+    deploy: !reset null
+    extends:
+      file: docker-compose.yaml
+      service: superset-devkit
+    ports: !reset []
+    volumes:
+      # 2026-12-08: Oracle data landed once a night in the Dev kit store (dataset 3725 → oracle_landing.*)
+      - ./cache-rules/oracle_landing.py:/app/pythonpath/oracle_landing.py:ro
+      - ./cache-rules/landing:/app/landing:ro
+      - ./cache-rules/devkit_refresh.py:/app/pythonpath/devkit_refresh.py:ro
+      - ./overrides/superset_config.py:/app/pythonpath/superset_config.py:ro
+      - ./health-app:/app/sharpsight-health:ro
+    environment:
+      DEVKIT_DAILY_BACKENDS: "oracle"
+      DEVKIT_DAILY_REFRESH_AT: "07:00"
+      # 2026-12-08, owner: the CEM read once a day at 07:00, one query at a time, kept until the next run
+      DEVKIT_DAILY_CONNECTIONS: "cem=07:00"
+      # 2026-12-08, owner: only the « admin » account re-queries Oracle and the CEM on demand (everyone is Admin)
+      DEVKIT_FORCE_USERS: "admin,fatimaezzahra.chakir,hasnaa.errami,Khawla_Andjar,mustapha.ouadou,Oualid_hramchi,rachida_rachdaoui,youssef_bourass"  # owner 2026-12-10: every Admin person; robots devkit-refresh, cloud-export stay cache-only
+      DEVKIT_FORCE_PARALLEL: "0"
+      # 2026-12-09, owner: the refresher runs 30 queries at a time (was 3): 12 workers x 8 threads leave room to spare
+      SERVER_WORKER_AMOUNT: "12"
+      DEVKIT_RATELIMIT_APPLICATION: "1000 per second"   # owner 2026-12-10: only the refresher calls this Superset
+      # the refresher waits up to two hours (owner, 2026-12-08); gunicorn's gthread worker does not cut a running request at this
+      # limit, but keep it at least as long
+      GUNICORN_TIMEOUT: "7200"
+  # 2026-12-09, owner: « more processing for the Oracle threads ». Chart data (/api/v1/chart/data, legacy
+  # explore_json) goes to this Superset, set by the kit nginx; pages, logins, menus stay on superset-devkit. An admin
+  # opening a new Oracle dashboard held 60+ superset-devkit threads for 30 min that day and 27 of 40 page requests hung.
+  # Same image, configuration, database and Redis; 16 workers x 16 threads (owner: more capacity); no port.
+  superset-data:
+    depends_on:
+      devkit-redis:
+        condition: service_healthy   # A6: not before Redis has loaded its snapshot
+    # 2026-12-09 (owner): the whole kit runs in sharpsight.slice, 80 % of .119 (44.8 cores, 402 GiB, set in
+    # /etc/systemd/system/sharpsight.slice); no cap of its own inside it, so workers and threads share the pool.
+    cgroup_parent: sharpsight.slice
+    deploy: !reset null
+    extends:
+      file: docker-compose.yaml
+      service: superset-devkit
+    ports: !reset []
+    volumes:
+      - ./cache-rules/devkit_refresh.py:/app/pythonpath/devkit_refresh.py:ro
+      - ./overrides/superset_config.py:/app/pythonpath/superset_config.py:ro
+      - ./health-app:/app/sharpsight-health:ro
+    environment:
+      DEVKIT_DAILY_BACKENDS: "oracle"
+      DEVKIT_DAILY_REFRESH_AT: "07:00"
+      DEVKIT_DAILY_CONNECTIONS: "cem=07:00"
+      DEVKIT_FORCE_USERS: "admin,fatimaezzahra.chakir,hasnaa.errami,Khawla_Andjar,mustapha.ouadou,Oualid_hramchi,rachida_rachdaoui,youssef_bourass"  # owner 2026-12-10: every Admin person; robots devkit-refresh, cloud-export stay cache-only
+      DEVKIT_FORCE_PARALLEL: "0"
+      SERVER_WORKER_AMOUNT: "16"
+      SERVER_THREADS_AMOUNT: "16"
+      GUNICORN_TIMEOUT: "7200"
+  # 2026-12-06, owner: the image gives 64 MB and nginx sat at 87-88 %; doubled
+  devkit-proxy:
+    cgroup_parent: sharpsight.slice
+    # 2026-12-08: Superset's static files served by nginx itself (copy made by refresh-static.sh), so the page shell
+    # loads even when Superset's threads all wait on slow queries
+    volumes:
+      - ./superset-static:/srv/superset:ro
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 128m }
+  # The cache is kept on disk: Oracle's data lives only here between two 07:30 runs, and a restart of Redis or
+  # of the server must not empty it. A snapshot every 15 minutes when something changed.
+  devkit-redis:
+    cgroup_parent: sharpsight.slice
+    command: !override ["redis-server", "--save", "900 1", "--appendonly", "no", "--dir", "/data",
+                        "--maxmemory", "${DEVKIT_REDIS_MAXMEMORY:-1gb}", "--maxmemory-policy", "allkeys-lru",
+                        "--requirepass", "${DEVKIT_REDIS_PASSWORD:?set DEVKIT_REDIS_PASSWORD in .env}"]
+    # A6 (2026-12-10): a password (Superset keeps Python objects here: writing to Redis = running code in Superset).
+    # REDISCLI_AUTH lets redis-cli inside this container authenticate by itself (healthcheck, operators).
+    environment:
+      REDISCLI_AUTH: "${DEVKIT_REDIS_PASSWORD}"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    stop_grace_period: 120s        # the last snapshot finishes before the container stops
+    volumes:
+      - devkit-redis-data:/data
+
+  devkit-init:
+    cgroup_parent: sharpsight.slice
+  devkit-cem-sync:
+    cgroup_parent: sharpsight.slice
+  devkit-cert:
+    cgroup_parent: sharpsight.slice
+
+volumes:
+  devkit-redis-data:

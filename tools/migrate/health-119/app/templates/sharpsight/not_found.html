@@ -1,0 +1,62 @@
+{#
+  A mistyped address in Superset (any 404 that is not an API call): Superset's own top bar, a short message, the
+  address that was typed and the ways back. Installed by sharpsight_health.py (app.errorhandler(404)).
+#}
+{% extends "superset/spa.html" %}
+
+{% block body %}
+  <style id="ssh-page-style">
+    html:root, html:root body { height: auto !important; min-height: 100% !important; overflow-y: auto !important; }
+    #ssh-404 { font-family: {{ theme_tokens.fontFamily | default('Inter, system-ui, sans-serif') }}; color: #191919;
+      background: #f6f7f9; min-height: calc(100vh - 56px); display: grid; place-items: center; padding: 32px 16px; box-sizing: border-box; }
+    #ssh-404 .card { background: #fff; border: 1px solid #e6e8ec; border-radius: 14px; padding: 36px 40px 32px;
+      max-width: 560px; width: 100%; box-sizing: border-box; box-shadow: 0 8px 28px rgba(16, 24, 40, .06); }
+    #ssh-404 .code { font-size: 13px; color: #5d6470; letter-spacing: .06em; text-transform: uppercase; }
+    #ssh-404 h1 { font-size: 24px; font-weight: 650; margin: 6px 0 10px; letter-spacing: -.01em; }
+    #ssh-404 p { margin: 0 0 8px; color: #5d6470; font-size: 15px; line-height: 1.5; }
+    #ssh-404 .typed { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px; color: #191919;
+      background: #f6f7f9; border: 1px solid #e6e8ec; border-radius: 8px; padding: 8px 10px; margin: 14px 0 22px; word-break: break-all; }
+    #ssh-404 .acts { display: flex; gap: 10px; flex-wrap: wrap; }
+    #ssh-404 a, #ssh-404 button { font: inherit; font-size: 14px; border-radius: 8px; padding: 9px 16px; text-decoration: none;
+      cursor: pointer; border: 1px solid #d4d8de; background: #fff; color: #191919; }
+    #ssh-404 a.primary { background: {{ theme_tokens.colorPrimary | default('#2370cd') }}; border-color: transparent; color: #fff; }
+    #ssh-404 a:hover, #ssh-404 button:hover { filter: brightness(.97); }
+    #ssh-404 a.primary:hover { filter: brightness(1.08); }
+  </style>
+  <div id="app" data-bootstrap="{{ bootstrap_data }}"></div>
+  <main id="ssh-404">
+    <section class="card" role="alert">
+      <div class="code">Erreur 404</div>
+      <h1>Cette page n’existe pas</h1>
+      <p>L’adresse est peut-être mal tapée, ou la page a été déplacée ou supprimée.</p>
+      <div class="typed">{{ typed }}</div>
+      <div class="acts">
+        <a class="primary" href="/superset/welcome/">Retour à l’accueil</a>
+        <a href="/dashboard/list/">Tableaux de bord</a>
+        <button type="button" id="ssh-404-back">Page précédente</button>
+      </div>
+    </section>
+  </main>
+{% endblock %}
+
+{% block tail_js %}
+  {{ super() }}
+  <script nonce="{{ macros.get_nonce() }}">
+    (function () {
+      var here = location.pathname;
+      document.getElementById('ssh-404-back').addEventListener('click', function () {
+        if (history.length > 1) history.back(); else location.href = '/superset/welcome/';
+      });
+      // a top-bar link changes the address without reloading: the message leaves with it
+      function leave() {
+        if (location.pathname === here) return;
+        ['ssh-404', 'ssh-page-style'].forEach(function (id) { var el = document.getElementById(id); if (el) el.remove(); });
+      }
+      ['pushState', 'replaceState'].forEach(function (name) {
+        var original = history[name];
+        history[name] = function () { var done = original.apply(this, arguments); leave(); return done; };
+      });
+      window.addEventListener('popstate', leave);
+    })();
+  </script>
+{% endblock %}

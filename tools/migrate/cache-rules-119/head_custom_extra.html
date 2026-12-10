@@ -1,0 +1,194 @@
+{#
+  Everything this kit adds to Superset's own pages. Superset includes this file in `superset/spa.html` for
+  every page it serves, which is the supported way in — no fork, no patched bundle.
+
+  WHY IT IS CSS AND NOT A TEMPLATE. Superset 6.1 draws its sign-in page in React, so Flask-AppBuilder's
+  `login_db.html` is never rendered (I replaced it first, and the stock page kept coming back). What is left
+  is the page it does draw, and antd's structure is stable enough to take hold of: a card inside
+  `main.ant-layout-content`, with the username field in it.
+
+  EVERY RULE IS SCOPED to a page that has the sign-in field — `body:has(input#username)`. Measured, not
+  assumed: antd renders those inputs with an id and NO name attribute, so a `[name=...]` scope matched nothing
+  and the whole sheet sat inert on the page (2026-10-01). Nothing here can reach SQL Lab, a dashboard or
+  Explore. And if a later Superset changes that structure, the rules
+  simply stop matching and the stock page comes back: nothing breaks.
+
+  The English in the card ("Sign in", "Enter your login and password below:") comes from Flask-AppBuilder, not
+  from Superset's catalogue, so the French translation step does not reach it; it is replaced here.
+#}
+<style>
+  /* ── the page ─────────────────────────────────────────────────────────────────────────────────────────── */
+  body:has(input#username) {
+    /* !important: Superset sets the page background from its theme, and a plain rule loses to it */
+    background:
+      radial-gradient(900px 520px at 12% -10%, rgba(9, 114, 188, .10), transparent 60%),
+      radial-gradient(760px 480px at 92% 110%, rgba(14, 127, 168, .12), transparent 62%),
+      #F6F7FB !important;
+  }
+  /* the navigation leads nowhere until you are signed in */
+  body:has(input#username) #main-menu { display: none; }
+  body:has(input#username) main.ant-layout-content { padding-top: 6vh; }
+
+  /* ── the card ─────────────────────────────────────────────────────────────────────────────────────────── */
+  body:has(input#username) .ant-card {
+    width: 100%; max-width: 430px; border: 0; border-radius: 18px; overflow: hidden;
+    box-shadow: 0 24px 60px -24px rgba(15, 23, 42, .28), 0 0 0 1px rgba(15, 23, 42, .06);
+  }
+  /* the SharpSight lockup above the title, drawn by the card's own head */
+  body:has(input#username) .ant-card-head {
+    border-bottom: 0; padding: 30px 32px 0; text-align: left;
+  }
+  body:has(input#username) .ant-card-head::before {
+    content: ""; display: block; height: 32px; margin-bottom: 18px;
+    background: url("/static/assets/images/sharpsight/sharpsight-lockup.png") left center / contain no-repeat;
+  }
+  /* « Sign in » → the French title. The size-0 trick keeps the element (and its layout) while replacing the
+     words, which is the only way to reach a string React renders from Flask-AppBuilder's catalogue. */
+  body:has(input#username) .ant-card-head-title { font-size: 0 !important; }
+  body:has(input#username) .ant-card-head-title::after {
+    content: "Connexion à l'atelier";
+    font-size: 19px; font-weight: 700; letter-spacing: -.01em; color: #0F172A;
+  }
+  body:has(input#username) .ant-card-body { padding: 10px 32px 30px; }
+  /* « Enter your login and password below: » → what this instance actually is */
+  body:has(input#username) .ant-card-body .ant-typography-secondary { font-size: 0 !important; }
+  body:has(input#username) .ant-card-body .ant-typography-secondary::after {
+    content: "Écrivez vos requêtes, dessinez vos tableaux de bord, puis emportez-les.";
+    font-size: 13.5px; line-height: 1.5; color: #64748B;
+  }
+
+  /* ── the fields and the button ────────────────────────────────────────────────────────────────────────── */
+  body:has(input#username) .ant-form-item-label > label { font-weight: 600; color: #334155; }
+  /* « Username: » / « Password: » / « Sign in » are Flask-AppBuilder's words, which the French catalogue does
+     not carry; they are replaced the same way as the title. The `for` attribute says which label is which. */
+  /* The words live in a CHILD span with its own font size — zeroing the label changed nothing visible, and
+     hiding the span took the text's box away with it. So the span keeps its place and loses only its size. */
+  body:has(input#username) label[for="username"] > span,
+  body:has(input#username) label[for="password"] > span { font-size: 0 !important; }
+  body:has(input#username) label[for="username"] > span::after { content: "Identifiant"; font-size: 12.5px; }
+  body:has(input#username) label[for="password"] > span::after { content: "Mot de passe"; font-size: 12.5px; }
+  body:has(input#username) .ant-btn-primary > span { font-size: 0 !important; }
+  body:has(input#username) .ant-btn-primary > span::after { content: "Se connecter"; font-size: 14.5px; }
+  body:has(input#username) .ant-input,
+  body:has(input#username) .ant-input-affix-wrapper,
+  body:has(input#username) .ant-input-password {
+    border-radius: 10px; padding-top: 9px; padding-bottom: 9px;
+  }
+  body:has(input#username) .ant-btn-primary {
+    width: 100%; height: 44px; border-radius: 999px; font-weight: 700; border: 0;
+    background: linear-gradient(135deg, #2A8FD8, #0972BC 55%, #075A94);
+    box-shadow: 0 10px 24px -10px rgba(9, 114, 188, .8);
+    transition: transform .15s ease, box-shadow .15s ease;
+  }
+  body:has(input#username) .ant-btn-primary:hover {
+    transform: translateY(-1px); box-shadow: 0 16px 30px -10px rgba(9, 114, 188, .9);
+  }
+
+  /* ── what is already waiting inside ───────────────────────────────────────────────────────────────────── */
+  body:has(input#username) .ant-card-body::after {
+    content: "Les sources sont déjà branchées : « CEM live » interroge le cluster sans rien copier, « Dev kit store » garde ce que vous y déposez. Commencez par SQL → SQL Lab.";
+    display: block; margin-top: 22px; padding-top: 16px; border-top: 1px solid #E2E8F0;
+    font-size: 12px; line-height: 1.6; color: #64748B;
+  }
+</style>
+
+{#
+  « RECHARGER DEPUIS LA SOURCE » (superset-srv, 2026-12-01). On a dashboard, an Admin gets a button beside
+  Superset's own, in the header: it asks the refresher (devkit_refresh.py) to re-query this dashboard's charts from
+  their sources, one at a time, follows how far it is, and reloads the page when the last one is in. The server
+  checks the role again (POST /devkit/refresh/<dashboard>): hiding the button is a courtesy, not the rule.
+  If Superset's header changes, the button falls back to a corner of the page instead of disappearing.
+#}
+<style>
+  #devkit-reload { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; margin-right: 8px;
+    border: 1px solid #0972BC; border-radius: 4px; background: #fff; color: #0972BC; font: 600 13px/1 Inter, sans-serif;
+    cursor: pointer; white-space: nowrap; }
+  #devkit-reload:hover { background: #EAF4FC; }
+  #devkit-reload[disabled] { cursor: progress; opacity: .85; }
+  #devkit-reload.devkit-float { position: fixed; right: 18px; bottom: 18px; z-index: 1000; height: 38px;
+    box-shadow: 0 8px 20px -8px rgba(15, 23, 42, .35); }
+</style>
+<script>
+(function () {
+  var NAME = "Recharger depuis la source";
+  function bootstrap() {
+    try { return JSON.parse(document.getElementById("app").getAttribute("data-bootstrap") || "{}"); } catch (e) { return {}; }
+  }
+  function isAdmin() {
+    var roles = ((bootstrap().user || {}).roles) || {};
+    return Object.prototype.hasOwnProperty.call(roles, "Admin");
+  }
+  function dashboardRef() {
+    var m = location.pathname.match(/^\/superset\/dashboard\/([^\/]+)\/?$/);
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+  function csrf() {
+    return fetch("/api/v1/security/csrf_token/", { credentials: "same-origin" })
+      .then(function (r) { return r.json(); }).then(function (j) { return j.result; });
+  }
+  function say(btn, text, busy) { btn.textContent = text; btn.disabled = !!busy; }
+
+  function follow(btn, ref, total, started) {
+    fetch("/devkit/refresh/" + encodeURIComponent(ref) + "/status", { credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(function (p) {
+        var done = (p.done || 0) + (p.failed || 0), n = p.total || total;
+        if (p.state === "done") {
+          say(btn, p.failed ? "Terminé, " + p.failed + " en échec : rechargement…" : "Terminé : rechargement…", true);
+          setTimeout(function () { location.reload(); }, 1200);
+          return;
+        }
+        if (Date.now() - started > 45 * 60 * 1000) { say(btn, "Toujours en cours : rechargez plus tard", false); return; }
+        say(btn, (p.state === "queued" ? "En attente… " : "Rechargement ") + done + " / " + n, true);
+        setTimeout(function () { follow(btn, ref, n, started); }, 3000);
+      })
+      .catch(function () { setTimeout(function () { follow(btn, ref, total, started); }, 5000); });
+  }
+
+  function click(btn, ref) {
+    if (!btn.dataset.armed) {            // a second click confirms: it queries the sources
+      btn.dataset.armed = "1"; say(btn, "Confirmer : interroger les sources ?");
+      setTimeout(function () { if (btn.dataset.armed === "1") { delete btn.dataset.armed; say(btn, NAME); } }, 5000);
+      return;
+    }
+    btn.dataset.armed = "2"; say(btn, "Envoi…", true);
+    csrf().then(function (token) {
+      return fetch("/devkit/refresh/" + encodeURIComponent(ref), { method: "POST", credentials: "same-origin",
+        headers: { "X-CSRFToken": token, "Content-Type": "application/json" }, body: "{}" });
+    }).then(function (r) {
+      if (!r.ok) throw new Error(r.status);
+      return r.json();
+    }).then(function (j) {
+      delete btn.dataset.armed;
+      if (!j.charts) {
+        say(btn, "Rien d'enregistré : ouvrez chaque onglet une fois", false);
+        setTimeout(function () { say(btn, NAME); }, 6000);
+        return;
+      }
+      follow(btn, ref, j.charts, Date.now());
+    }).catch(function (e) {
+      delete btn.dataset.armed;
+      say(btn, "Échec (" + e.message + ")", false);
+      setTimeout(function () { say(btn, NAME); }, 5000);
+    });
+  }
+
+  function place() {
+    var ref = dashboardRef(), old = document.getElementById("devkit-reload");
+    if (!ref || !isAdmin()) { if (old) old.remove(); return; }
+    var panel = document.querySelector('[data-test="dashboard-header-container"] .right-button-panel') ||
+                document.querySelector(".header-with-actions .right-button-panel");
+    if (old && old.dataset.ref === ref && (old.parentNode === panel || (!panel && old.classList.contains("devkit-float")))) return;
+    if (old) old.remove();
+    var btn = document.createElement("button");
+    btn.id = "devkit-reload"; btn.type = "button"; btn.dataset.ref = ref; btn.title = "Réinterroge les sources de ce tableau de bord (Admin)";
+    say(btn, NAME);
+    btn.addEventListener("click", function () { click(btn, ref); });
+    if (panel) { panel.insertBefore(btn, panel.firstChild); }
+    else { btn.classList.add("devkit-float"); document.body.appendChild(btn); }
+  }
+  // Superset draws its header after load and changes pages without reloading: look again now and then
+  document.addEventListener("DOMContentLoaded", place);
+  setInterval(place, 1500);
+})();
+</script>

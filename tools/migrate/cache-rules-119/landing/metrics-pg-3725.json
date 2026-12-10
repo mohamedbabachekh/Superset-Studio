@@ -1,0 +1,150 @@
+{
+ "updates": [
+  {
+   "id": 16679,
+   "name": "cssr_2g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'cssr2g' THEN valeur END) AS NUMERIC(20,6))"
+  },
+  {
+   "id": 16684,
+   "name": "cssr_3g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'cssr3g' THEN valeur END) AS NUMERIC(20,6))"
+  },
+  {
+   "id": 16680,
+   "name": "dcr_2g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'dcr2g' THEN valeur END) AS NUMERIC(20,6))"
+  },
+  {
+   "id": 16685,
+   "name": "dcr_3g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'dcr3g' THEN valeur END) AS NUMERIC(20,6))"
+  },
+  {
+   "id": 16681,
+   "name": "dispo_2g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'dispo2g' THEN valeur END) AS NUMERIC(20,6))"
+  },
+  {
+   "id": 16676,
+   "name": "kpis_hors_seuil",
+   "expr": "STRING_AGG(CASE WHEN hors_seuil = 1 THEN kpi_court END, ' · ' ORDER BY kpi_ordre)"
+  },
+  {
+   "id": 16673,
+   "name": "pct_hors_seuil",
+   "expr": "CAST(100 * SUM(CASE WHEN ville <> '-' THEN hors_seuil ELSE 0 END) / NULLIF(COUNT(DISTINCT CASE WHEN ville <> '-' THEN ville END), 0) AS NUMERIC(20,6))"
+  },
+  {
+   "id": 16677,
+   "name": "sites_2g",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'cssr2g' THEN nbr_sites END) AS NUMERIC(20,6))"
+  },
+  {
+   "id": 16682,
+   "name": "sites_3g",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'cssr3g' THEN nbr_sites END) AS NUMERIC(20,6))"
+  },
+  {
+   "id": 16678,
+   "name": "trafic_2g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'cssr2g' THEN trafic_voix END) AS NUMERIC(20,6))"
+  },
+  {
+   "id": 16683,
+   "name": "trafic_3g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'cssr3g' THEN trafic_voix END) AS NUMERIC(20,6))"
+  },
+  {
+   "id": 16688,
+   "name": "ville_selection",
+   "expr": "CASE WHEN COUNT(DISTINCT ville) <= 1 THEN MIN(ville) WHEN COUNT(DISTINCT ville) = 2 THEN MIN(ville) || ', ' || MAX(ville) ELSE MIN(ville) || ', ' || MAX(ville) || ' et ' || CAST(COUNT(DISTINCT ville) - 2 AS TEXT) || ' autre(s)' END"
+  }
+ ],
+ "all": [
+  {
+   "name": "count",
+   "expr": "COUNT(*)"
+  },
+  {
+   "name": "cssr_2g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'cssr2g' THEN valeur END) AS NUMERIC(20,6))"
+  },
+  {
+   "name": "cssr_3g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'cssr3g' THEN valeur END) AS NUMERIC(20,6))"
+  },
+  {
+   "name": "dcr_2g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'dcr2g' THEN valeur END) AS NUMERIC(20,6))"
+  },
+  {
+   "name": "dcr_3g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'dcr3g' THEN valeur END) AS NUMERIC(20,6))"
+  },
+  {
+   "name": "dispo_2g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'dispo2g' THEN valeur END) AS NUMERIC(20,6))"
+  },
+  {
+   "name": "kpi_rang",
+   "expr": "MIN(kpi_ordre)"
+  },
+  {
+   "name": "kpis_hors_seuil",
+   "expr": "STRING_AGG(CASE WHEN hors_seuil = 1 THEN kpi_court END, ' · ' ORDER BY kpi_ordre)"
+  },
+  {
+   "name": "nb_degradation",
+   "expr": "SUM(CASE WHEN ville <> '-' AND evolution IN ('Dégradation', 'Forte dégradation') THEN 1 ELSE 0 END)"
+  },
+  {
+   "name": "nb_forte_degradation",
+   "expr": "SUM(CASE WHEN ville <> '-' AND evolution = 'Forte dégradation' THEN 1 ELSE 0 END)"
+  },
+  {
+   "name": "nb_hors_seuil",
+   "expr": "SUM(CASE WHEN ville <> '-' THEN hors_seuil ELSE 0 END)"
+  },
+  {
+   "name": "nb_kpi_hors_seuil",
+   "expr": "SUM(hors_seuil)"
+  },
+  {
+   "name": "nb_villes",
+   "expr": "COUNT(DISTINCT CASE WHEN ville <> '-' THEN ville END)"
+  },
+  {
+   "name": "pct_hors_seuil",
+   "expr": "CAST(100 * SUM(CASE WHEN ville <> '-' THEN hors_seuil ELSE 0 END) / NULLIF(COUNT(DISTINCT CASE WHEN ville <> '-' THEN ville END), 0) AS NUMERIC(20,6))"
+  },
+  {
+   "name": "sites_2g",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'cssr2g' THEN nbr_sites END) AS NUMERIC(20,6))"
+  },
+  {
+   "name": "sites_3g",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'cssr3g' THEN nbr_sites END) AS NUMERIC(20,6))"
+  },
+  {
+   "name": "trafic_2g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'cssr2g' THEN trafic_voix END) AS NUMERIC(20,6))"
+  },
+  {
+   "name": "trafic_3g_j1",
+   "expr": "CAST(MAX(CASE WHEN kpi = 'cssr3g' THEN trafic_voix END) AS NUMERIC(20,6))"
+  },
+  {
+   "name": "ville_filtree",
+   "expr": "CASE WHEN COUNT(DISTINCT ville) < MAX(nb_villes_total) THEN 1 ELSE 0 END"
+  },
+  {
+   "name": "ville_selection",
+   "expr": "CASE WHEN COUNT(DISTINCT ville) <= 1 THEN MIN(ville) WHEN COUNT(DISTINCT ville) = 2 THEN MIN(ville) || ', ' || MAX(ville) ELSE MIN(ville) || ', ' || MAX(ville) || ' et ' || CAST(COUNT(DISTINCT ville) - 2 AS TEXT) || ' autre(s)' END"
+  },
+  {
+   "name": "ville_titre",
+   "expr": "CASE WHEN COUNT(DISTINCT ville) = 1 THEN 'Ville filtrée' ELSE 'Villes filtrées (' || COUNT(DISTINCT ville) || ')' END"
+  }
+ ]
+}

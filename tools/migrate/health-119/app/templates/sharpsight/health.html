@@ -1,0 +1,56 @@
+{#
+  SharpSight ▸ Santé de la plateforme, under Superset's own top bar (superset/spa.html, the « spa » bundle draws the
+  bar). Same pattern as studio/addon/templates/sharpsight/page.html: the app root keeps only the bar's height, and
+  the page removes itself when a bar link changes the address client-side.
+#}
+{% extends "superset/spa.html" %}
+
+{% block head_css %}
+  {{ super() }}
+  <link rel="stylesheet" href="/sharpsight/sante/assets/health.css">
+{% endblock %}
+
+{% block body %}
+  <style id="ssh-page-style">
+    /* Superset's screens scroll inside their own panel, so its global styles hold html/body at the window's
+       height with overflow hidden: this page scrolls the window. The `html:root` selectors outweigh the styles
+       Superset injects later; removed with the page when a top-bar link leaves /sharpsight/. */
+    html:root, html:root body { height: auto !important; min-height: 100% !important; max-height: none !important;
+      overflow: visible !important; overflow-y: auto !important; position: static !important; }
+    html:root #app, html:root #app > div, html:root #app > div > div { height: auto !important; min-height: 0 !important;
+      max-height: none !important; flex: none !important; overflow: visible !important; }
+  </style>
+  <div id="app" data-bootstrap="{{ bootstrap_data }}"></div>
+  <main id="ssh" data-view="{{ view | default('health') }}" data-allowed="{{ 'yes' if allowed else 'no' }}" data-user="{{ user }}" data-csrf="{{ csrf_token() }}"
+        style="--ssh-font: {{ theme_tokens.fontFamily | default('Inter, system-ui, sans-serif') }};
+               --ssh-accent: {{ theme_tokens.colorPrimary | default('#2370cd') }};">
+    {% if not allowed %}
+      <section class="ssh-refused" role="alert">
+        <h1>{{ 'Sécurité et connexions' if view == 'security' else 'Santé de la plateforme' }}</h1>
+        <p>Cette page est réservée aux administrateurs de Superset. Votre compte ({{ user }}) n’a pas le rôle Admin.</p>
+      </section>
+    {% else %}
+      <p class="ssh-loading">Lecture des mesures…</p>
+    {% endif %}
+  </main>
+{% endblock %}
+
+{% block tail_js %}
+  {{ super() }}
+  <script nonce="{{ macros.get_nonce() }}">
+    (function () {
+      function leave() {
+        if (location.pathname.indexOf('/sharpsight/') === 0) return;
+        ['ssh', 'ssh-page-style'].forEach(function (id) { var el = document.getElementById(id); if (el) el.remove(); });
+      }
+      ['pushState', 'replaceState'].forEach(function (name) {
+        var original = history[name];
+        history[name] = function () { var done = original.apply(this, arguments); leave(); return done; };
+      });
+      window.addEventListener('popstate', leave);
+    })();
+  </script>
+  {% if allowed %}
+    <script type="module" nonce="{{ macros.get_nonce() }}" src="/sharpsight/sante/assets/health.js"></script>
+  {% endif %}
+{% endblock %}

@@ -1,0 +1,1608 @@
+"""Scheduled data refresh: a dashboard opens on data that is already in the cache, refreshed when YOU decide.
+
+THE PROBLEM IT SOLVES (owner, 2026-10-15: « if I click on the dashboard it opens and shows the data, no waiting,
+no loading … schedule the caching for each dashboard, and at the right time re-query the database and reload the
+new data … easy to configure »). Superset fills its chart cache only when somebody asks: the first person to open
+a dashboard after the cache expired — or after a restart, since the kit's Redis keeps nothing on disk — waits for
+every query, the CEM's included. Superset's own « cache warm-up » replays a chart's SAVED query, which is not the
+query a dashboard sends (its filters, its time range, the native filters' defaults): it warms entries nobody reads.
+
+HOW. Two halves in one file:
+
+  · record (inside Superset, `install(app)` from FLASK_APP_MUTATOR): every chart request a DASHBOARD sends and
+    Superset ANSWERED (200) is written down in Redis exactly as it arrived — the body of /api/v1/chart/data, the
+    form of the legacy /superset/explore_json — with the dashboard it came from. Same request, same cache key: that
+    is what makes a replay fill the entry the page will read. A request for a CSV, the samples or the SQL is not
+    recorded; neither is a chart edited in Explore, nor the refresher's own.
+
+  · replay (the `devkit-refresh` container): signs in as its own account and, dashboard by dashboard, follows that
+    dashboard's SCHEDULE — a tag set in Superset itself, on the dashboard (Edit properties → Tags):
+
+        refresh:06:30     re-query at 06:30 every day (one tag per time: add refresh:13:00 for a second one;
+                          06h30 is understood too); the times are in DEVKIT_TZ
+        refresh:30m       re-query every 30 minutes (refresh:2h — every two hours)
+        refresh:weekly    every Monday and Tuesday at 13:00 (DEVKIT_WEEKLY_AT; owner, 2026-12-08)
+        refresh:monthly   the 2nd and the 5th of each month at 13:00 (DEVKIT_MONTHLY_AT; owner, 2026-12-08)
+        refresh:mon@13:00 a day of the week (mon tue wed thu fri sat sun, or lun mar mer jeu ven sam dim;
+                          mon,thu@07:00 for two), refresh:2@13:00 a day of the month (2,5@13:00 for two)
+        refresh:off       never re-query this one on a schedule
+
+    A dashboard without such a tag follows the kit's default, DEVKIT_REFRESH_EVERY_MIN / DEVKIT_REFRESH_AT in .env.
+
+    BETWEEN TWO REFRESHES THE DATABASE IS NOT ASKED. A cached result would expire on its own after the cache
+    timeout (the kit's hour, or a dataset's own — the product's datasets carry 900 s); the refresher instead
+    stretches its life in Redis to the next scheduled refresh. The data a reader sees is the one the schedule
+    fetched, and the cluster is queried at the times you chose and no others. Only an entry that is GONE (Redis
+    full, or restarted) is fetched again at once, since the next reader would otherwise wait for it.
+
+The list survives a restart: the refresher copies it to the kit's home volume after every pass and puts it back
+in Redis when Redis comes up empty — the very moment the cache is empty too, and the refresh most worth doing.
+
+    python devkit_refresh.py --status         each dashboard: its schedule, its charts, last and next refresh
+    python devkit_refresh.py --now 12         re-query dashboard 12 now (--now all: every dashboard)
+
+What it does NOT do:
+  · warm a dashboard nobody has opened yet: what a page asks is learnt by watching it ask. Open a newly scheduled
+    dashboard once — and each of its tabs, since a tab's charts are asked only when it is shown;
+  · warm the cache of a user with a row-level-security rule: their cache key is their own, and the refresher (an
+    admin, without rules) cannot fill it; such a user reads live, as before.
+
+THE DAILY SOURCES (superset-srv, owner's rule of 2026-12-01). A chart on a connection whose backend is in
+DEVKIT_DAILY_BACKENDS (« oracle ») follows DEVKIT_DAILY_REFRESH_AT (« 07:30 ») whatever its dashboard's tag says:
+  · the refresher re-queries it once a day at that time, Oracle's charts before the others', one at a time
+    (DEVKIT_REFRESH_PARALLEL=1), and keeps the result until the next run (and DAILY_MARGIN past it);
+  · in between nothing re-queries it: not the refresher when an entry falls out of the cache (it waits for the
+    next run), and not a reader's « Refresh dashboard » — for anyone but an Admin, `force` is taken off the request
+    and the cached result is served. A view nobody had asked for yet (a new filter value) reads the source once,
+    and is then kept until the next run like the others;
+  · DEVKIT_DAILY_CONNECTIONS (« cem=07:00 », owner 2026-12-08) does the same for named connections at their own
+    time, and their requests run ONE AT A TIME in a thread of their own, beside (not behind) the other sources;
+  · an Admin forces a re-read with Superset's own « Refresh dashboard », or with the « Recharger depuis la source »
+    button this kit adds to a dashboard's header (POST /devkit/refresh/<dashboard>): the refresher then re-queries
+    that dashboard's recorded requests, one at a time, and the page follows its progress and reloads.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import datetime as dt
+import hashlib
+import hmac
+import json
+import os
+import re
+import sys
+import time
+from typing import NamedTuple
+
+REQUESTS_KEY = "devkit_refresh:requests"     # hash: fingerprint -> the recorded request (JSON)
+STATE_KEY = "devkit_refresh:state"           # hash: fingerprint -> its cache keys, when its data was read
+DASHBOARDS_KEY = "devkit_refresh:dashboards" # hash: dashboard id -> what --status prints
+NOW_KEY = "devkit_refresh:now"               # set: dashboard ids (or « all ») to re-query at the next look
+DATA_PREFIX = "devkit_data_"                 # superset_config.py's DATA_CACHE_CONFIG prefix
+REFRESH_HEADER = "X-Devkit-Refresh"          # the refresher's own requests are not recorded
+REFRESH_USER = "devkit-refresh"
+MAX_BODY = 512 * 1024                        # a recorded request larger than this is not kept
+PROGRESS_KEY = "devkit_refresh:progress"     # hash: dashboard id -> a re-query asked from the page, and how far it is
+HEARTBEAT_KEY = "devkit_refresh:heartbeat"   # when the refresher last finished a request or a pass: its health check
+DAILY_BACKENDS = {b.strip().lower() for b in os.environ.get("DEVKIT_DAILY_BACKENDS", "oracle").split(",") if b.strip()}
+DAILY_AT = os.environ.get("DEVKIT_DAILY_REFRESH_AT", "07:30").strip()
+# Connections read once a day at their own time, ONE QUERY AT A TIME, kept until the next run (owner, 2026-12-08:
+# the CEM at 07:00): « cem=07:00 », several separated by commas. Same rule as the daily backends otherwise (a
+# reader's « Refresh dashboard » is served from the cache; an Admin may force).
+DAILY_CONNECTIONS = {k.strip().lower(): v.strip() for k, v in
+                     (p.split("=", 1) for p in os.environ.get("DEVKIT_DAILY_CONNECTIONS", "").split(",") if "=" in p)}
+# The daily backends' run stops at this time of day (owner, 2026-12-08: 08:00): an Oracle request not re-queried
+# by then keeps the day before's data and waits for the next night, instead of querying Oracle during working
+# hours. A pass already running stops too (checked before each query). « asked now » (the page's button, --now) is
+# not cut off; the connections of DEVKIT_DAILY_CONNECTIONS (the CEM, 07:00) are not either. Empty: no cut-off.
+DAILY_CUTOFF = os.environ.get("DEVKIT_DAILY_CUTOFF", "").strip()
+KEYS_EVERY = 3600                            # how often the stored cache keys are compared with Superset's (check_keys)
+# OLD DATA STAYS UNTIL NEW DATA REPLACES IT (owner, 2026-12-10). A recorded chart's result lives at least this long, and
+# keep_alive() renews it every KEEP_EVERY seconds on a thread of its own, beside the passes: a pass that crashes or runs
+# for hours no longer lets the data run out (on 12-10 every pass failed from 07:06 and 235 charts lost their 9 Dec data
+# at 19:00, nothing having renewed them). Superset writes a refresh that succeeds over the same entry and writes nothing
+# when it fails, so readers see the old result until the new one is there. When a chart is re-queried does NOT depend
+# on this lifetime (due() reads the time of the last read). A recording dropped (KEEP_DAYS) is no longer renewed.
+KEEP_DATA_S = int(float(os.environ.get("DEVKIT_KEEP_DATA_DAYS", "7") or 7) * 86400)
+KEEP_EVERY = 600
+MOVED_AGAIN = 6 * 3600                       # a key that moves again this soon after its re-query waits this long
+DAILY_MARGIN = 12 * 3600                   # a daily entry outlives its next run by this much, should that run be late
+DAILY_TRIES = 3                              # a daily request that fails is tried again this many times, ten minutes apart
+COST_KEY = "devkit_refresh:cost"             # hash: dataset id -> seconds one of its queries takes (moving average)
+COST_UNKNOWN = 300                           # a dataset never timed yet ranks in the middle of the night
+EXPANDED_KEY = "devkit_refresh:expanded"     # when the filter values were last turned into chart requests
+EXPANDED_DASH_KEY = "devkit_refresh:expanded_dash"  # hash: weekly/monthly dashboard -> when its values were last read
+# the daily sources (Oracle) are expanded only on these dashboards: every value of every filter is ~111 h of Oracle
+# queries a morning on .119 (2026-12-08), the run stops at 12:00. Elsewhere only yesterday's labels are moved to today's
+EXPAND_DAILY_DASHBOARDS = {int(x) for x in os.environ.get("DEVKIT_EXPAND_DAILY_DASHBOARDS", "").split(",") if x.strip().isdigit()}
+FILTER_MAX_VALUES = int(os.environ.get("DEVKIT_FILTER_MAX_VALUES", "50") or 50)  # a filter with more is not expanded
+
+
+def refresh_password(secret_key: str) -> str:
+    """The refresher's password, derived from the kit's secret: written nowhere, and the same in devkit-init (which
+    sets it) and in the refresher (which signs in with it). Changing the admin's password does not touch it."""
+    return hmac.new(secret_key.encode(), b"devkit-refresh-account", hashlib.sha256).hexdigest()
+
+
+# ── record: inside Superset ──────────────────────────────────────────────────────────────────────────────────────
+
+def _fingerprint(kind: str, payload: object) -> str:
+    return hashlib.sha1(f"{kind}\n{json.dumps(payload, sort_keys=True)}".encode()).hexdigest()
+
+
+def _no_session_noise(o: object) -> object:
+    """The query without `native_filters_key`: a random key each browser session puts in url_params. Other
+    url_params stay: a dataset whose SQL calls url_param() makes them part of Superset's cache key."""
+    if isinstance(o, dict):
+        return {k: _no_session_noise(v) for k, v in o.items() if k != "native_filters_key"}
+    if isinstance(o, list):
+        return [_no_session_noise(v) for v in o]
+    return o
+
+
+def _same_query(entry: dict) -> str:
+    """Two recorded requests that send Oracle the same query: what Superset builds its cache key from (the
+    datasource, `queries`, the result type and format), per dashboard. form_data (template, colours, chart id) and
+    the session's native_filters_key do not change the answer. On 2026-12-08 1,551 recorded Oracle requests were
+    561 queries: each copy cost a night-pass query of up to 20 minutes, and the copies filled the 2,000-entry list."""
+    if entry.get("kind") != "data":
+        return _fingerprint(entry.get("kind", "?"), [entry.get("dash"), entry.get("path"), entry.get("form")])
+    b = entry.get("body") or {}
+    return _fingerprint("data", [entry.get("dash"), entry.get("path"), b.get("datasource"),
+                                 _no_session_noise(b.get("queries")), b.get("result_type"), b.get("result_format")])
+
+
+def _dashboard_of(args: dict, form_data: object) -> int | None:
+    """The dashboard a chart request came from: the page puts it in the address, and in the form data."""
+    for value in (args.get("dashboard_id"), (form_data or {}).get("dashboardId") if isinstance(form_data, dict) else None):
+        try:
+            if value not in (None, ""):
+                return int(value)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _datasource_of(body: object, form_data: object) -> int | None:
+    """The dataset a chart request reads: {"datasource": {"id": 12, "type": "table"}} or form data's « 12__table »."""
+    for value in ((body or {}).get("datasource") if isinstance(body, dict) else None,
+                  (form_data or {}).get("datasource") if isinstance(form_data, dict) else None):
+        try:
+            if isinstance(value, dict) and value.get("type", "table") == "table":
+                return int(value["id"])
+            if isinstance(value, str) and value.endswith("__table"):
+                return int(value.split("__")[0])
+        except (KeyError, TypeError, ValueError):
+            pass
+    return None
+
+
+_DAILY_CACHE: dict[int, tuple[bool, float]] = {}
+
+
+def is_daily(dataset_id: int | None) -> bool:
+    """Whether this dataset's connection is one of the daily sources (Oracle). Kept five minutes."""
+    if dataset_id is None or not (DAILY_BACKENDS or DAILY_CONNECTIONS):
+        return False
+    hit = _DAILY_CACHE.get(dataset_id)
+    if hit and time.time() - hit[1] < 300:
+        return hit[0]
+    from superset.connectors.sqla.models import SqlaTable
+    from superset.extensions import db
+
+    ds = db.session.get(SqlaTable, dataset_id)
+    daily = bool(ds and ds.database and ((ds.database.backend or "").lower() in DAILY_BACKENDS
+                                         or (ds.database.database_name or "").lower() in DAILY_CONNECTIONS))
+    _DAILY_CACHE[dataset_id] = (daily, time.time())
+    return daily
+
+
+def _is_admin() -> bool:
+    from superset import security_manager
+
+    try:
+        return bool(security_manager.is_admin())
+    except Exception:  # noqa: BLE001 — not signed in, or no user: not an admin
+        return False
+
+
+FORCE_USERS = {u.strip() for u in os.environ.get("DEVKIT_FORCE_USERS", "").split(",") if u.strip()}
+# How many chart queries the accounts of DEVKIT_FORCE_USERS may run against their sources at the same time, every
+# source, every Superset process together (owner, 2026-12-09: 8). On 12-09 admin opened a new 37-chart Oracle
+# dashboard twice: 32 then 36 queries at once, each holding a Superset thread up to the 7,200 s timeout, and the
+# pages queued behind them. 0 = no limit.
+FORCE_PARALLEL = int(os.environ.get("DEVKIT_FORCE_PARALLEL", "0") or 0)
+FORCE_WAIT = int(os.environ.get("DEVKIT_FORCE_WAIT", "45") or 45)   # seconds a chart waits for a place, then says so
+FORCE_SLOTS_KEY = "devkit_refresh:force_slots"   # sorted set: one member per running query, score = when it lapses
+# take a place if one is free; places of a crashed worker lapse at their score
+_TAKE_SLOT = """
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+if redis.call('ZCARD', KEYS[1]) < tonumber(ARGV[2]) then
+  redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
+  return 1
+end
+return 0
+"""
+
+
+def _may_force() -> bool:
+    """Who may re-query a daily source (Oracle, the CEM) instead of reading its cache. DEVKIT_FORCE_USERS names them
+    (owner, 2026-12-08: only « admin »: every person on .119 holds the Admin role, and their « Refresh dashboard »
+    sent Oracle 69 forced queries that day). Unset: any Admin, as before."""
+    if not FORCE_USERS:
+        return _is_admin()
+    try:
+        from flask import g
+        return _is_admin() and getattr(g.user, "username", None) in FORCE_USERS
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def install(app) -> None:  # noqa: ANN001
+    """Record every answered dashboard chart request (see the module's docstring). Never fails the request.
+    Also: take `force` off a non-admin's request on a daily source, and the Admin's « re-query now » endpoints."""
+    import redis
+    from flask import abort, jsonify, request
+    from werkzeug.datastructures import ImmutableMultiDict
+
+    store = redis.Redis.from_url(os.environ["SUPERSET_REDIS_URL"])
+
+    def _keys_of(body: dict) -> list[str]:
+        """The cache keys Superset gives this chart request, computed as get_df_payload does (validate() first)."""
+        from superset.charts.schemas import ChartDataQueryContextSchema
+
+        qc = ChartDataQueryContextSchema().load(dict(body, force=False))
+        keys = []
+        for q in qc.queries:
+            q.validate()
+            keys.append(qc.query_cache_key(q))
+        return keys
+
+    @app.before_request
+    def _cache_only():  # noqa: ANN202
+        """Dashboards are read from the cache only (owner, 2026-12-08): for anyone but DEVKIT_FORCE_USERS, a
+        dashboard's chart request never reaches a database. Its « force » is dropped, whatever the source; a result
+        in Redis is served; one that is not there is refused with a message and recorded, so that the next 07:00
+        run fills it. Explore (no dashboard), drill-to-detail, « view query » and CSV/Excel exports are not
+        chart readings and go on as before. The refresher's own requests (REFRESH_HEADER) are not concerned."""
+        try:
+            if request.method != "POST" or request.headers.get(REFRESH_HEADER) or _may_force():
+                return None
+            path = request.path.rstrip("/")
+            if path == "/api/v1/chart/data" and request.is_json:
+                body = request.get_json(silent=True)
+                if not isinstance(body, dict):
+                    return None
+                if body.get("force"):
+                    body = dict(body, force=False)
+                    request._cached_json = (body, body)  # what Superset's request.json now returns
+                args = {k: v for k, v in request.args.items() if k != "force"}
+                dash = _dashboard_of(args, body.get("form_data"))
+                if dash is None or body.get("result_format", "json") != "json" or body.get("result_type", "full") != "full":
+                    return None
+                keys = _keys_of(body)
+                if keys and all(store.exists(DATA_PREFIX + k) for k in keys):
+                    return None                     # in the cache: Superset serves it without a query
+                rec = {k: v for k, v in body.items() if k != "force"}
+                entry = {"kind": "data", "path": request.path, "args": args, "body": rec,
+                         "daily": is_daily(_datasource_of(rec, rec.get("form_data"))), "seen": int(time.time()), "dash": dash}
+                store.hset(REQUESTS_KEY, _fingerprint("data", [entry["path"], rec, None]), json.dumps(entry))
+                msg = ("Données pas encore en cache : ce graphique sera rempli au rafraîchissement de "
+                       f"{os.environ.get('DEVKIT_REFRESH_AT', '07:00')}. Les tableaux de bord sont lus uniquement "
+                       "depuis le cache.")
+                return jsonify({"message": msg, "errors": [{"message": msg, "error_type": "GENERIC_BACKEND_ERROR",
+                                                            "level": "warning", "extra": {}}]}), 422
+            if path.startswith("/superset/explore_json") and request.args.get("force") == "true":
+                request.args = ImmutableMultiDict([(k, v) for k, v in request.args.items(multi=True) if k != "force"])
+        except Exception as exc:  # noqa: BLE001 — never break a page: the request goes on, without force
+            app.logger.warning("devkit refresh: cache-only rule not applied: %s", exc)
+        return None
+
+    @app.before_request
+    def _force_limit():  # noqa: ANN202
+        """At most FORCE_PARALLEL chart queries of DEVKIT_FORCE_USERS (admin) reach their sources at once, all Superset
+        processes together. A chart already in the cache is not counted. Over the limit a chart waits for a place up to
+        FORCE_WAIT seconds, then answers that it waits its turn: a reload must not stack up waiting threads."""
+        from flask import g
+
+        try:
+            if not FORCE_PARALLEL or request.method != "POST" or request.headers.get(REFRESH_HEADER) or not FORCE_USERS \
+                    or not _may_force():
+                return None
+            path = request.path.rstrip("/")
+            if path == "/api/v1/chart/data" and request.is_json:
+                body = request.get_json(silent=True)
+                if not isinstance(body, dict) or body.get("result_format", "json") != "json" \
+                        or body.get("result_type", "full") not in ("full", "results"):
+                    return None
+                if not body.get("force") and not request.args.get("force"):
+                    keys = _keys_of(body)
+                    if keys and all(store.exists(DATA_PREFIX + k) for k in keys):
+                        return None                         # served from the cache: no query, no place taken
+            elif not (path.startswith("/superset/explore_json") and "/data/" not in path
+                      and not any(request.args.get(k) in ("true", "1") for k in ("csv", "query", "samples"))):
+                return None
+            member = f"{os.getpid()}:{id(request)}:{time.time()}"
+            lapse = int(os.environ.get("DEVKIT_SQLLAB_TIMEOUT", "300") or 300) + 120
+            deadline = time.time() + FORCE_WAIT
+            first = True
+            while True:
+                now = time.time()
+                if store.eval(_TAKE_SLOT, 1, FORCE_SLOTS_KEY, now, FORCE_PARALLEL, now + lapse, member):
+                    g.devkit_force_slot = member
+                    return None
+                if first:
+                    # a waiting chart must not hold a metadata connection: reading the dataset (cache keys, rights)
+                    # opened a transaction, which would stay open the whole wait (30 of them seen on 12-09)
+                    from superset.extensions import db
+                    db.session.rollback()
+                    first = False
+                if now >= deadline:
+                    break
+                time.sleep(0.5)
+            msg = (f"{FORCE_PARALLEL} requêtes sont déjà en cours sur les sources : ce graphique attend son tour. "
+                   "Rechargez-le dans une minute.")
+            return jsonify({"message": msg, "errors": [{"message": msg, "error_type": "GENERIC_BACKEND_ERROR",
+                                                        "level": "warning", "extra": {}}]}), 429
+        except Exception as exc:  # noqa: BLE001 — never break a page: without the limit, the request goes on
+            app.logger.warning("devkit refresh: query limit not applied: %s", exc)
+            return None
+
+    @app.teardown_request
+    def _force_release(_exc):  # noqa: ANN001, ANN202
+        from flask import g
+
+        member = g.pop("devkit_force_slot", None)
+        if member:
+            try:
+                store.zrem(FORCE_SLOTS_KEY, member)
+            except Exception:  # noqa: BLE001 — the place lapses by itself
+                pass
+
+    def _dashboard(ref: str):  # noqa: ANN202
+        from superset.extensions import db
+        from superset.models.dashboard import Dashboard
+
+        q = db.session.query(Dashboard)
+        d = q.filter(Dashboard.id == int(ref)).one_or_none() if ref.isdigit() else q.filter(Dashboard.slug == ref).one_or_none()
+        if d is None:
+            abort(404)
+        return d
+
+    def _recorded(dash_id: int) -> int:
+        n = 0
+        for v in store.hvals(REQUESTS_KEY):
+            try:
+                n += json.loads(v).get("dash") == dash_id
+            except ValueError:
+                pass
+        return n
+
+    def refresh_now(ref: str):  # noqa: ANN202
+        if not _may_force():
+            abort(403)
+        d = _dashboard(ref)
+        n = _recorded(d.id)
+        if n:
+            store.hset(PROGRESS_KEY, str(d.id), json.dumps({"state": "queued", "total": n, "done": 0, "failed": 0,
+                                                             "asked": time.time()}))
+            store.sadd(NOW_KEY, str(d.id))
+        return jsonify({"dashboard": d.id, "title": d.dashboard_title, "charts": n})
+
+    def refresh_status(ref: str):  # noqa: ANN202
+        if not _is_admin():
+            abort(403)
+        d = _dashboard(ref)
+        raw = store.hget(PROGRESS_KEY, str(d.id))
+        return jsonify(json.loads(raw) if raw else {"state": "none"})
+
+    # Superset's CSRF protection covers this POST: the page sends the token /api/v1/security/csrf_token/ gives
+    app.add_url_rule("/devkit/refresh/<ref>", "devkit_refresh_now", refresh_now, methods=["POST"])
+    app.add_url_rule("/devkit/refresh/<ref>/status", "devkit_refresh_status", refresh_status, methods=["GET"])
+
+    def cache_keys():  # noqa: ANN202
+        """The cache keys Superset would use NOW for recorded chart requests, computed without running them
+        (owner, 2026-12-08). A key moves when its dataset is edited (« changed_on » is part of it) or for any other
+        reason Superset has; the refresher then still keeps the OLD entry alive, and every opening queries the
+        database (dashboards 429, 445, 378 that day). Body {"bodies": {fp: chart-data body}} → {fp: [keys] | null}."""
+        if not _is_admin():
+            abort(403)
+        out = {}
+        for fp, body in ((request.get_json(silent=True) or {}).get("bodies") or {}).items():
+            try:
+                out[fp] = _keys_of(body)   # validate() first, as get_df_payload does: it rewrites WHERE/HAVING
+            except Exception:  # noqa: BLE001 — a request Superset no longer accepts: no answer for it
+                out[fp] = None
+        return jsonify(out)
+
+    from superset.extensions import csrf
+
+    # the refresher's own call (Admin session, no page): exempt from the page's CSRF token like /api/v1/chart/data
+    app.add_url_rule("/devkit/refresh-keys", "devkit_refresh_keys", csrf.exempt(cache_keys), methods=["POST"])
+
+    @app.after_request
+    def _record(response):  # noqa: ANN001, ANN202
+        try:
+            if request.method != "POST" or response.status_code != 200 or request.headers.get(REFRESH_HEADER):
+                return response
+            path = request.path.rstrip("/")
+            args = {k: v for k, v in request.args.items() if k != "force"}
+            if path == "/api/v1/chart/data":
+                raw = request.get_data(cache=True)
+                if not raw or len(raw) > MAX_BODY:
+                    return response
+                body = json.loads(raw)
+                if body.get("result_format", "json") != "json" or body.get("result_type", "full") != "full":
+                    return response
+                body.pop("force", None)
+                dash = _dashboard_of(args, body.get("form_data"))
+                entry = {"kind": "data", "path": request.path, "args": args, "body": body,
+                         "daily": is_daily(_datasource_of(body, body.get("form_data")))}
+            elif path.startswith("/superset/explore_json") and "/data/" not in path:
+                if any(request.args.get(k) in ("true", "1") for k in ("csv", "query", "results", "samples")):
+                    return response
+                form = {k: v for k, v in request.form.items() if k != "force"}
+                if sum(len(v) for v in form.values()) > MAX_BODY:
+                    return response
+                try:
+                    fd = json.loads(form.get("form_data") or request.args.get("form_data") or "{}")
+                except ValueError:
+                    fd = {}
+                dash = _dashboard_of(args, fd)
+                entry = {"kind": "legacy", "path": request.path, "args": args, "form": form,
+                         "daily": is_daily(_datasource_of(None, fd))}
+            else:
+                return response
+            if dash is None:
+                return response          # Explore, SQL Lab's charts: somebody is drawing, not reading
+            fp = _fingerprint(entry["kind"], [entry["path"], entry.get("body"), entry.get("form")])
+            entry.update(seen=int(time.time()), dash=dash)
+            store.hset(REQUESTS_KEY, fp, json.dumps(entry))
+        except Exception as exc:  # noqa: BLE001 — recording is a convenience; the page's answer is not at stake
+            app.logger.warning("devkit refresh: request not recorded: %s", exc)
+        return response
+
+
+# ── schedules ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+class Schedule(NamedTuple):
+    every: int                 # seconds between two refreshes, 0 for none
+    at: tuple[str, ...]        # times of day, HH:MM
+    source: str                # « tag » or « default »
+
+    @property
+    def off(self) -> bool:
+        return not self.every and not self.at
+
+    def text(self) -> str:
+        if self.at:
+            return "at " + ", ".join(t.replace("@", " ") for t in self.at)
+        if self.every:
+            return f"every {self.every // 3600} h" if self.every % 3600 == 0 else f"every {self.every // 60} min"
+        return "off"
+
+
+_TIME = re.compile(r"([01]?\d|2[0-3])\s*[:hH]\s*([0-5]\d)")
+_DOW = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6,
+        "lun": 0, "mar": 1, "mer": 2, "jeu": 3, "ven": 4, "sam": 5, "dim": 6}
+_DOW_NAME = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+WEEKLY_AT = os.environ.get("DEVKIT_WEEKLY_AT", "mon,tue@13:00").strip()     # owner, 2026-12-08
+MONTHLY_AT = os.environ.get("DEVKIT_MONTHLY_AT", "2,5@13:00").strip()       # owner, 2026-12-08
+
+
+def _days_at(v: str) -> list[str] | None:
+    """« mon,tue@13:00 » → ["mon@13:00", "tue@13:00"]; « 2,5@13:00 » → ["d2@13:00", "d5@13:00"]; None if not one."""
+    if "@" not in v:
+        return None
+    days, t = v.split("@", 1)
+    m = _TIME.fullmatch(t.strip())
+    if not m:
+        return None
+    hm = f"{int(m.group(1)):02d}:{m.group(2)}"
+    out = []
+    for d in (x.strip() for x in days.split(",") if x.strip()):
+        if d[:3] in _DOW and d.isalpha():
+            out.append(f"{_DOW_NAME[_DOW[d[:3]]]}@{hm}")
+        elif d.isdigit() and 1 <= int(d) <= 31:
+            out.append(f"d{int(d)}@{hm}")
+        else:
+            return None
+    return out or None
+
+
+def _at_parts(t: str) -> tuple[str | None, int, int]:
+    """« 13:00 » → (None, 13, 0); « mon@13:00 » → ("mon", 13, 0); « d2@13:00 » → ("d2", 13, 0)."""
+    day, _, hm = t.rpartition("@")
+    h, m = map(int, hm.split(":"))
+    return (day or None), h, m
+
+
+def _day_ok(day: str | None, d: dt.date) -> bool:
+    if day is None:
+        return True
+    if day.startswith("d"):
+        return d.day == int(day[1:])
+    return d.weekday() == _DOW_NAME.index(day)
+
+
+def periodic(sched: Schedule) -> bool:
+    """Weekly or monthly: a schedule whose times fall on given days only."""
+    return any("@" in t for t in sched.at)
+_EVERY = re.compile(r"(\d+)\s*(m|min|mn|minutes?|h|hours?|heures?)")
+
+
+def parse_schedule(values: list[str], source: str) -> tuple[Schedule, list[str]]:
+    """« 06:30 », « 06h30 », « 30m », « 2h », « off » → a schedule, and the values it could not read."""
+    every, at, bad = 0, set(), []
+    for v in values:
+        v = v.strip().lower()
+        if not v:
+            continue
+        if v in ("off", "none", "non", "0"):
+            return Schedule(0, (), source), bad
+        if v in ("weekly", "hebdo", "hebdomadaire"):
+            v = WEEKLY_AT
+        elif v in ("monthly", "mensuel"):
+            v = MONTHLY_AT
+        if (days := _days_at(v)) is not None:
+            at.update(days)
+        elif m := _TIME.fullmatch(v):
+            at.add(f"{int(m.group(1)):02d}:{m.group(2)}")
+        elif m := _EVERY.fullmatch(v):
+            n = int(m.group(1)) * (3600 if m.group(2).startswith("h") else 60)
+            every = min(every, n) if every else n
+        else:
+            bad.append(v)
+    return Schedule(every if not at else 0, tuple(sorted(at)), source), bad
+
+
+def default_schedule() -> Schedule:
+    at = [t for t in os.environ.get("DEVKIT_REFRESH_AT", "").split(",") if t.strip()]
+    if at:
+        sched, bad = parse_schedule(at, "default")
+        if bad:
+            sys.exit(f"DEVKIT_REFRESH_AT: not a time of day (HH:MM): {', '.join(bad)}")
+        return sched
+    return Schedule(_env_int("DEVKIT_REFRESH_EVERY_MIN", 60) * 60, (), "default")
+
+
+def _slot(at: tuple[str, ...], now: dt.datetime, forward: bool) -> dt.datetime | None:
+    """The last scheduled time already passed (forward=False), or the next one to come (forward=True)."""
+    if not at:
+        return None
+    parts = [_at_parts(t) for t in at]
+    step = 1 if forward else -1
+    # a weekly or monthly time may be up to a month away: look day by day (63 days covers any month's 2nd and 5th)
+    for i in range(0, 63):
+        day = now.date() + dt.timedelta(days=step * i)
+        best = None
+        for d, h, m in parts:
+            if not _day_ok(d, day):
+                continue
+            when = dt.datetime.combine(day, dt.time(h, m)).astimezone()
+            if (when > now if forward else when <= now) and (best is None or (when < best if forward else when > best)):
+                best = when
+        if best is not None:
+            return best
+    return None
+
+
+def next_refresh(sched: Schedule, read_at: float, now: float) -> float | None:
+    if sched.at:
+        return _slot(sched.at, dt.datetime.fromtimestamp(now).astimezone(), forward=True).timestamp()
+    if sched.every:
+        return max(read_at + sched.every, now)
+    return None
+
+
+# ── replay: the devkit-refresh container ─────────────────────────────────────────────────────────────────────────
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def _log(msg: str) -> None:
+    print(f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  {msg}", flush=True)
+
+
+def _when(ts: float | None) -> str:
+    return dt.datetime.fromtimestamp(ts).strftime("%d/%m %H:%M") if ts else "—"
+
+
+class Refresher:
+    TICK = 60          # seconds between two passes
+    SCHEDULES_EVERY = 120  # seconds between two readings of the dashboards' tags
+    MARGIN = 900       # a stretched entry lives this long past its next refresh, in case that refresh is late
+
+    def __init__(self) -> None:
+        import redis
+        import requests
+
+        self.base = os.environ.get("DEVKIT_SUPERSET_URL", "http://superset-devkit:8088").rstrip("/")
+        self.store = redis.Redis.from_url(os.environ["SUPERSET_REDIS_URL"], decode_responses=True)
+        self.password = refresh_password(os.environ["SUPERSET_SECRET_KEY"])
+        self.default = default_schedule()
+        daily, bad = parse_schedule([DAILY_AT], "daily") if DAILY_AT and DAILY_AT.lower() != "off" else (None, [])
+        if bad or (daily and not daily.at):
+            sys.exit(f"DEVKIT_DAILY_REFRESH_AT: not a time of day (HH:MM): {DAILY_AT}")
+        self.daily = daily
+        self.daily_conn: dict[str, Schedule] = {}
+        for name, at in DAILY_CONNECTIONS.items():
+            sched, bad = parse_schedule([at], "daily")
+            if bad or not sched.at:
+                sys.exit(f"DEVKIT_DAILY_CONNECTIONS: {name}={at} is not a time of day (HH:MM)")
+            self.daily_conn[name] = sched
+        self.cutoff: tuple[int, int] | None = None
+        if DAILY_CUTOFF and DAILY_CUTOFF.lower() != "off":
+            try:
+                h, m = (int(x) for x in DAILY_CUTOFF.split(":"))
+                assert 0 <= h < 24 and 0 <= m < 60
+            except (ValueError, AssertionError):
+                sys.exit(f"DEVKIT_DAILY_CUTOFF: not a time of day (HH:MM): {DAILY_CUTOFF}")
+            self.cutoff = (h, m)
+        self.keep_days = _env_int("DEVKIT_REFRESH_KEEP_DAYS", 7)
+        self.keep_days_tagged = _env_int("DEVKIT_REFRESH_KEEP_DAYS_SCHEDULED", 30)
+        self.parallel = max(1, _env_int("DEVKIT_REFRESH_PARALLEL", 2))
+        self.max_entries = _env_int("DEVKIT_REFRESH_MAX", 2000)
+        self.keys_checked = 0.0
+        # How long one request is waited for. Superset does NOT stop a chart query when its caller hangs up: a
+        # refresher that gave up at 330 s left the query running in a Superset thread and sent the next one, and on
+        # 2026-12-08 59 Oracle queries piled up that way, filled 6 workers and held every page behind them. Waiting
+        # until the query ends keeps the refresher at DEVKIT_REFRESH_PARALLEL threads at most (3,600 s on .119).
+        self.timeout = _env_int("DEVKIT_REFRESH_TIMEOUT", _env_int("DEVKIT_SQLLAB_TIMEOUT", 300) + 30)
+        self.saved = os.environ.get("DEVKIT_REFRESH_FILE", "/app/superset_home/devkit-refresh/requests.json")
+        self.session = requests.Session()
+        self.session.headers[REFRESH_HEADER] = "1"
+        # per recorded request: its cache keys, when its data was read, when it last failed (kept in Redis too, so
+        # a restart of this container does not ask the database again for what is already in the cache)
+        self.state: dict[str, dict] = {}
+        for fp, v in self.store.hgetall(STATE_KEY).items():
+            try:
+                self.state[fp] = json.loads(v)
+            except ValueError:
+                pass
+        self.dashboards: dict[int, dict] = {}   # id -> {title, schedule}
+        self.schedules_read = 0.0
+
+    # ── signing in ──
+    def sign_in(self) -> None:
+        s = self.session
+        s.cookies.clear()
+        page = s.get(f"{self.base}/login/", timeout=30)
+        m = re.search(r'name="csrf_token"[^>]*value="([^"]+)"', page.text) or \
+            re.search(r'id="csrf_token"[^>]*value="([^"]+)"', page.text)
+        r = s.post(f"{self.base}/login/", timeout=30, allow_redirects=False,
+                   data={"username": REFRESH_USER, "password": self.password, "csrf_token": m.group(1) if m else ""})
+        me = s.get(f"{self.base}/api/v1/me/", timeout=30)
+        if me.status_code != 200:
+            raise RuntimeError(f"cannot sign in as {REFRESH_USER} (login {r.status_code}, /me {me.status_code}) — "
+                               "devkit-init creates the account: did it run with this DEVKIT_SECRET_KEY?")
+
+    # ── the dashboards and their tags ──
+    def read_schedules(self) -> None:
+        found, page = {}, 0
+        while True:
+            q = f"(columns:!(id,dashboard_title,tags.name),page:{page},page_size:100)"
+            r = self.session.get(f"{self.base}/api/v1/dashboard/", params={"q": q}, timeout=60)
+            if r.status_code in (401, 403):
+                raise PermissionError("signed out")
+            r.raise_for_status()
+            rows = r.json().get("result", [])
+            for d in rows:
+                values = [t["name"].split(":", 1)[1] for t in d.get("tags") or []
+                          if t.get("name", "").lower().replace(" ", "").startswith("refresh:")]
+                if values:
+                    sched, bad = parse_schedule(values, "tag")
+                    if bad:
+                        _log(f"dashboard {d['id']} « {d['dashboard_title']} »: tag(s) not understood, ignored: "
+                             + ", ".join(f"refresh:{b}" for b in bad) + " — write refresh:06:30, refresh:30m or refresh:off")
+                    if not sched.every and not sched.at and bad:
+                        sched = self.default
+                else:
+                    sched = self.default
+                found[d["id"]] = {"title": d["dashboard_title"], "schedule": sched}
+            if len(rows) < 100:
+                break
+            page += 1
+        changed = [i for i in found if i in self.dashboards and found[i]["schedule"] != self.dashboards[i]["schedule"]]
+        for i in changed:
+            _log(f"dashboard {i} « {found[i]['title']} »: schedule now {found[i]['schedule'].text()}")
+        self.dashboards = found
+        self.schedules_read = time.time()
+
+    def schedule_of(self, entry: dict) -> Schedule:
+        d = self.dashboards.get(entry.get("dash"))
+        own = self.daily_conn.get(entry.get("daily_conn") or "") if entry.get("daily") else None
+        tag = d["schedule"] if d else None
+        if entry.get("daily") and tag is not None and tag.source == "tag" and periodic(tag):
+            # weekly or monthly (owner, 2026-12-08): on its days, the CEM's and Oracle's charts included
+            return Schedule(0, tag.at, "daily")
+        if own:
+            # a connection with its own daily time (the CEM at 07:00): that time, whatever the dashboard's tags
+            return own
+        if entry.get("daily") and self.daily:
+            # A daily source (Oracle) is asked once a day: a dashboard may choose WHEN with a refresh:HH:MM tag (set
+            # in its properties, Tags), but an interval (refresh:30m, refresh:2h) or refresh:off is not honoured
+            # there — the global time applies (owner's rule, 2026-12-01).
+            tag = d["schedule"] if d else None
+            if tag is not None and tag.source == "tag" and tag.at:
+                return Schedule(0, tag.at, "daily")
+            return self.daily
+        return d["schedule"] if d else self.default
+
+    # ── the list ──
+    def load(self) -> dict[str, dict]:
+        raw = self.store.hgetall(REQUESTS_KEY)
+        if not raw and os.path.exists(self.saved):
+            with open(self.saved, encoding="utf-8") as f:
+                kept = json.load(f)
+            if kept:
+                self.store.hset(REQUESTS_KEY, mapping={k: json.dumps(v) for k, v in kept.items()})
+                _log(f"the cache was empty: {len(kept)} recorded request(s) put back from {self.saved}")
+                raw = self.store.hgetall(REQUESTS_KEY)
+        entries = {}
+        for fp, v in raw.items():
+            try:
+                e = json.loads(v)
+            except ValueError:
+                e = None
+            if not isinstance(e, dict) or e.get("dash") is None:
+                self.store.hdel(REQUESTS_KEY, fp)   # unreadable, or recorded before requests named their dashboard
+                continue
+            entries[fp] = e
+        self.merge_copies(entries)
+        self.mark_daily(entries)
+        # forget what nobody opened for a while (longer for a dashboard somebody scheduled), what belongs to a
+        # dashboard that no longer exists, and the oldest beyond MAX
+        now = time.time()
+        old = []
+        for fp, e in entries.items():
+            sched = self.schedule_of(e)
+            days = self.keep_days_tagged if sched.source == "tag" else self.keep_days
+            if e.get("seen", 0) < now - days * 86400 or (self.dashboards and e["dash"] not in self.dashboards):
+                old.append(fp)
+        ranked = sorted((fp for fp in entries if fp not in old), key=lambda fp: -entries[fp].get("seen", 0))
+        old += ranked[self.max_entries:]
+        if old:
+            self.store.hdel(REQUESTS_KEY, *old)
+            self.store.hdel(STATE_KEY, *old)
+            for fp in old:
+                entries.pop(fp, None)
+                self.state.pop(fp, None)
+        return entries
+
+    def merge_copies(self, entries: dict[str, dict]) -> None:
+        """Keep one recorded request per query (_same_query): the one whose cache keys are known (read most
+        recently), with the latest `seen` of the group so that it lives as long as its most recent copy. Superset
+        keeps recording a new copy at each browser session; this runs before every pass."""
+        groups: dict[str, list[str]] = {}
+        for fp, e in entries.items():
+            groups.setdefault(_same_query(e), []).append(fp)
+        drop = []
+        for fps in groups.values():
+            if len(fps) < 2:
+                continue
+            fps.sort(key=lambda fp: (bool((self.state.get(fp) or {}).get("keys")),
+                                     (self.state.get(fp) or {}).get("read_at") or 0,
+                                     entries[fp].get("seen", 0)), reverse=True)
+            keep, rest = fps[0], fps[1:]
+            seen = max(entries[fp].get("seen", 0) for fp in fps)
+            if entries[keep].get("seen", 0) < seen:
+                entries[keep]["seen"] = seen
+                self.store.hset(REQUESTS_KEY, keep, json.dumps(entries[keep]))
+            drop += rest
+        if drop:
+            self.store.hdel(REQUESTS_KEY, *drop)
+            self.store.hdel(STATE_KEY, *drop)
+            for fp in drop:
+                entries.pop(fp, None)
+                self.state.pop(fp, None)
+            _log(f"{len(drop)} recorded request(s) merged into the one asking the same query")
+
+    def mark_daily(self, entries: dict[str, dict]) -> None:
+        """A request recorded before the daily rule (or on another machine) does not say whether its source is a
+        daily one: ask Superset which connection its dataset uses, once per dataset, and write the answer back."""
+        if not (DAILY_BACKENDS or DAILY_CONNECTIONS):
+            return
+        backends: dict[int, tuple[str, str]] = getattr(self, "_backends", {})
+        self._backends = backends
+        for fp, e in entries.items():
+            if e.get("daily_v") == 2:
+                continue                  # v2 (2026-12-08) also knows the connection: earlier ones are asked again
+            fd = None
+            if e["kind"] == "legacy":
+                try:
+                    fd = json.loads((e.get("form") or {}).get("form_data") or "{}")
+                except ValueError:
+                    fd = {}
+            ds = _datasource_of(e.get("body"), fd if fd is not None else (e.get("body") or {}).get("form_data"))
+            if ds is None:
+                continue
+            if ds not in backends:
+                r = self.session.get(f"{self.base}/api/v1/dataset/{ds}",
+                                     params={"q": "(columns:!(database.backend,database.database_name))"}, timeout=30)
+                if r.status_code in (401, 403):
+                    raise PermissionError("signed out")
+                if not r.ok:
+                    continue                      # a dataset gone or unreadable: asked again at the next pass
+                db_ = (r.json().get("result") or {}).get("database") or {}
+                backends[ds] = ((db_.get("backend") or "").lower(), (db_.get("database_name") or "").lower())
+            backend, conn = backends[ds]
+            e["daily_conn"] = conn if conn in DAILY_CONNECTIONS else None
+            e["daily"] = backend in DAILY_BACKENDS or e["daily_conn"] is not None
+            e["daily_v"] = 2
+            self.store.hset(REQUESTS_KEY, fp, json.dumps(e))
+
+    def save(self, entries: dict[str, dict]) -> None:
+        os.makedirs(os.path.dirname(self.saved), exist_ok=True)
+        tmp = f"{self.saved}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(entries, f)
+        os.replace(tmp, self.saved)
+
+    # ── one request ──
+    def ask(self, entry: dict, force: bool) -> tuple[list[str], float]:
+        """Send the recorded request; return its cache keys and the age of the data it answered with (seconds)."""
+        url = f"{self.base}{entry['path']}"
+        params = dict(entry.get("args") or {})
+        if entry["kind"] == "data":
+            r = self.session.post(url, params=params, json=dict(entry["body"], force=force), timeout=self.timeout)
+        else:
+            if force:
+                params["force"] = "true"
+            r = self.session.post(url, params=params, data=entry["form"], timeout=self.timeout)
+        if r.status_code in (401, 403) and "login" in r.url:
+            raise PermissionError("signed out")
+        r.raise_for_status()
+        out = r.json()
+        results = out.get("result") if entry["kind"] == "data" else [out]
+        keys, ages = [], []
+        for res in results or []:
+            if res.get("error"):
+                raise RuntimeError(str(res["error"])[:200])
+            if res.get("cache_key"):
+                keys.append(res["cache_key"])
+            if res.get("cached_dttm"):
+                try:
+                    when = dt.datetime.fromisoformat(str(res["cached_dttm"]).replace("Z", "+00:00"))
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=dt.timezone.utc)
+                    ages.append((dt.datetime.now(dt.timezone.utc) - when).total_seconds())
+                except ValueError:
+                    pass
+        return keys, (max(ages) if ages else 0.0)
+
+    def ttl_left(self, keys: list[str]) -> int:
+        """Seconds the shortest-lived of these cache entries has left; -2 when one is gone, -1 when it never ends."""
+        lefts = [self.store.ttl(DATA_PREFIX + k) for k in keys]
+        if not lefts or any(t == -2 for t in lefts):
+            return -2
+        finite = [t for t in lefts if t >= 0]
+        return min(finite) if finite else -1
+
+    def stretch(self, fp: str, sched: Schedule, now: float) -> None:
+        """Keep the entry in the cache until its next refresh (and MARGIN beyond): no query in between."""
+        st = self.state.get(fp) or {}
+        nxt = next_refresh(sched, st.get("read_at", now), now)
+        if nxt is None:
+            return
+        # a refresh at a time of day (07:00 for all, owner 2026-12-08) keeps DAILY_MARGIN: dashboards are read from
+        # the cache only, so an entry must outlive a run that reaches it hours late
+        want = max(int(nxt - now + (DAILY_MARGIN if sched.at else self.MARGIN)), KEEP_DATA_S)
+        for k in st.get("keys", []):
+            left = self.store.ttl(DATA_PREFIX + k)
+            if 0 <= left < want - 3600:                   # more than an hour short (not every key at every pass)
+                self.store.expire(DATA_PREFIX + k, want)
+
+    # ── when is an entry due ──
+    def due(self, fp: str, sched: Schedule, now: float) -> str | None:
+        if sched.off:
+            return None                                   # refresh:off — the refresher leaves it entirely alone
+        st = self.state.get(fp)
+        if st is None:
+            if not sched.at:
+                return "first look"
+            # cache-only dashboards (owner, 2026-12-08): a request recorded during the day (a reader refused for want
+            # of a cached result) is filled by the next run at its time, not queried at once
+            self.state[fp] = st = {"new_at": now}
+            self.store.hset(STATE_KEY, fp, json.dumps(st))
+        if st.get("failed_at") and now - st["failed_at"] < 600:
+            return None                                   # failed less than ten minutes ago: leave it a while
+        if periodic(sched) and self.daily and not st.get("read_at"):
+            # a view never filled on a weekly or monthly dashboard (owner, 2026-12-08): the next morning run fills it
+            # once, instead of the reader waiting a week or a month; then it follows its dashboard's days
+            last_d = _slot(self.daily.at, dt.datetime.fromtimestamp(now).astimezone(), forward=False)
+            if last_d and st.get("new_at", 0) < last_d.timestamp() and st.get("fails", 0) < DAILY_TRIES:
+                return "catch-up"
+        if st.get("moved") and now - st.get("moved_done", 0) > MOVED_AGAIN:
+            # Superset's key is no longer the one kept (check_keys): every opening would query the database
+            # until the next run. One query now instead, whatever the time (not cut off: it saves the readers')
+            return "key moved"
+        if sched.source == "daily":
+            # the source is asked at its time and no other: an entry gone from the cache waits for the next run
+            last = _slot(sched.at, dt.datetime.fromtimestamp(now).astimezone(), forward=False)
+            if not last or st.get("read_at", st.get("new_at", 0)) >= last.timestamp():
+                return None
+            # failed_at may be stored as null (an adopted result clears it): `or 0`, not a .get default. On
+            # 2026-12-10 three such entries (dashboard 456) made every pass fail from 07:06 and the 07:00 run was lost
+            if st.get("fails", 0) >= DAILY_TRIES and (st.get("failed_at") or 0) >= last.timestamp():
+                return None                               # tried enough since this run's time: tomorrow
+            return "daily run"
+        if st.get("keys") and self.ttl_left(st["keys"]) == -2:
+            return "gone from the cache"
+        read_at = st.get("read_at", st.get("new_at", 0))
+        if sched.at:
+            last = _slot(sched.at, dt.datetime.fromtimestamp(now).astimezone(), forward=False)
+            return "scheduled time" if last and read_at < last.timestamp() else None
+        if sched.every and now - read_at >= sched.every:
+            return "schedule"
+        return None
+
+    # ── what a query costs: the night's order ──
+    @staticmethod
+    def dataset_of(entry: dict) -> int | None:
+        fd: object = (entry.get("body") or {}).get("form_data")
+        if entry.get("kind") == "legacy":
+            try:
+                fd = json.loads((entry.get("form") or {}).get("form_data") or "{}")
+            except ValueError:
+                fd = {}
+        return _datasource_of(entry.get("body"), fd)
+
+    def note_cost(self, entry: dict, took: float) -> None:
+        ds = self.dataset_of(entry)
+        if ds is None:
+            return
+        try:
+            old = float(self.store.hget(COST_KEY, str(ds)) or 0)
+            self.store.hset(COST_KEY, str(ds), round(old * 0.7 + took * 0.3 if old else took, 1))
+        except Exception:  # noqa: BLE001 — the order of the night is a convenience
+            pass
+
+    def order(self, todo: list) -> None:
+        """The daily sources first; among them the cheapest queries first (owner, 2026-12-08): every quick
+        dashboard is ready early, and the few heavy ones (dataset 3725's 7-minute view) close the night instead of
+        holding the rest back past 08:00. Other sources: one dashboard after another, as before."""
+        try:
+            cost = {k.decode() if isinstance(k, bytes) else k: float(v) for k, v in self.store.hgetall(COST_KEY).items()}
+        except Exception:  # noqa: BLE001
+            cost = {}
+
+        def key(t: tuple) -> tuple:
+            # every source at 07:00 since 2026-12-08: the cheapest queries first, whatever their source, so the
+            # quick dashboards are ready within minutes and the heavy Oracle views close the run
+            e = t[1]
+            # what readers opened first, then the other filter values (expand_filters)
+            return (e.get("made") == "filter", cost.get(str(self.dataset_of(e)), COST_UNKNOWN), e["dash"])
+        todo.sort(key=key)
+
+    def check_keys(self, entries: dict[str, dict]) -> None:
+        """Every KEYS_EVERY: ask Superset (/devkit/refresh-keys, nothing run) which cache keys the recorded requests
+        have NOW. A request whose key moved is either adopted (somebody already filled the new key) or marked
+        « moved » for due(). Added 2026-12-08: dashboards 429, 445 and 378 queried Oracle at every opening for
+        hours while the refresher kept their old keys alive."""
+        if time.time() - self.keys_checked < KEYS_EVERY:
+            return
+        self.keys_checked = time.time()
+        bodies = {fp: e["body"] for fp, e in entries.items()
+                  if e.get("kind") == "data" and (self.state.get(fp) or {}).get("keys")}
+        fps, moved, adopted = list(bodies), 0, 0
+        for i in range(0, len(fps), 50):
+            try:
+                r = self.session.post(f"{self.base}/devkit/refresh-keys",
+                                      json={"bodies": {fp: bodies[fp] for fp in fps[i:i + 50]}}, timeout=300)
+                if r.status_code in (401, 403) and "login" in r.url:
+                    raise PermissionError("signed out")
+                r.raise_for_status()
+                now_keys = r.json()
+            except PermissionError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — the check is a safeguard; the pass goes on without it
+                _log(f"cache keys not checked ({exc}); next try in {KEYS_EVERY // 60} min")
+                return
+            for fp, keys in now_keys.items():
+                st = self.state.setdefault(fp, {})
+                if not keys or set(keys) == set(st.get("keys") or []):
+                    continue
+                if all(self.store.exists(DATA_PREFIX + k) for k in keys):
+                    st["keys"] = keys                    # already filled under the new key: keep that one alive
+                    adopted += 1
+                else:
+                    st["moved"] = time.time()
+                    moved += 1
+                self.store.hset(STATE_KEY, fp, json.dumps(st))
+        if moved or adopted:
+            _log(f"cache keys checked: {moved} moved (re-queried once), {adopted} already filled under their new key")
+
+    # ── every filter value (owner, 2026-12-08: « the cache holds every chart for every filter value ») ──
+    def filter_values(self, entry: dict, force: bool) -> list | None:
+        """The values a dashboard's select filter offers today: its own recorded request, sent again (force at the
+        morning run, so « J-1 (08/12/2026) » replaces yesterday's labels). None when it cannot be read or the list
+        is cut by its row limit (then nothing of it can be called stale)."""
+        body = dict(entry["body"], force=force)
+        r = self.session.post(f"{self.base}{entry['path']}", params=dict(entry.get("args") or {}), json=body,
+                              timeout=self.timeout)
+        if r.status_code in (401, 403) and "login" in r.url:
+            raise PermissionError("signed out")
+        if not r.ok:
+            return None
+        res = (r.json().get("result") or [{}])[0]
+        col = ((body.get("form_data") or {}).get("groupby") or [None])[0]
+        rows = res.get("data") or []
+        limit = ((body.get("queries") or [{}])[0]).get("row_limit") or 1000
+        if res.get("error") or not col or len(rows) >= limit:
+            return None
+        return [row.get(col) for row in rows]
+
+    def dashboard_filters(self, dash: int) -> list[dict]:
+        r = self.session.get(f"{self.base}/api/v1/dashboard/{dash}", timeout=60)
+        if r.status_code in (401, 403) and "login" in r.url:
+            raise PermissionError("signed out")
+        if not r.ok:
+            return []
+        try:
+            md = json.loads((r.json().get("result") or {}).get("json_metadata") or "{}")
+        except ValueError:
+            return []
+        out = []
+        for f in md.get("native_filter_configuration") or []:
+            cv = f.get("controlValues") or {}
+            col = ((f.get("targets") or [{}])[0].get("column") or {}).get("name")
+            if f.get("filterType") != "filter_select" or not col or cv.get("inverseSelection"):
+                continue
+            sc = f.get("scope") or {}
+            out.append({"id": f.get("id"), "col": col, "first": bool(cv.get("defaultToFirstItem")),
+                        "default": ((f.get("defaultDataMask") or {}).get("filterState") or {}).get("value"),
+                        # the charts it reaches: chartsInScope when Superset wrote it; else the whole dashboard but
+                        # the excluded (a scope on one tab without that list cannot be read here: none)
+                        "scope": set(f["chartsInScope"]) if f.get("chartsInScope") else None,
+                        "all_but": set(sc.get("excluded") or []) if sc.get("rootPath") == ["ROOT_ID"] else None})
+        return out
+
+    def periodic_dash(self, dash: int) -> bool:
+        d = self.dashboards.get(dash)
+        return bool(d and periodic(d["schedule"]))
+
+    def expand_filters(self, entries: dict[str, dict], force: bool, dry: bool = False,
+                       only: set[int] | None = None) -> dict:
+        """Each recorded dashboard's charts, for every value of each of its select filters, the others left at their
+        default: one filter changed at a time (every combination of six filters would be millions of queries).
+        The values are the filter's own of today, so dated labels (« J-2 (06/12/2026) ») follow the calendar; a
+        recorded request on a value the filter no longer offers is put back on the filter's default, or dropped.
+        Charts never opened (no recorded request) are not invented: their request is built by the browser."""
+        stats: dict = {"dashboards": {}, "added": 0, "dropped": 0}
+        by_dash: dict[int, list[str]] = {}
+        for fp, e in entries.items():
+            if e.get("kind") != "data":
+                continue
+            # a weekly or monthly dashboard reads its filters' values on its own days (only=), not every morning
+            if (e["dash"] in only) if only is not None else not self.periodic_dash(e["dash"]):
+                by_dash.setdefault(e["dash"], []).append(fp)
+        add: dict[str, dict] = {}
+        drop: list[str] = []
+        try:
+            cost = {str(k): float(v) for k, v in self.store.hgetall(COST_KEY).items()}
+        except Exception:  # noqa: BLE001
+            cost = {}
+        for dash, fps in sorted(by_dash.items()):
+            fdefs = {f["id"]: f for f in self.dashboard_filters(dash)}
+            if not fdefs:
+                continue
+            charts = []
+            for fp in fps:
+                fd = (entries[fp]["body"].get("form_data") or {})
+                nid = fd.get("native_filter_id")
+                if nid in fdefs and "values" not in fdefs[nid]:
+                    vals = self.filter_values(entries[fp], force)
+                    if vals is not None:
+                        fdefs[nid]["values"] = vals
+                elif not nid and fd.get("slice_id"):
+                    charts.append(fp)
+            filters = [f for f in fdefs.values() if f.get("values") and len(f["values"]) <= FILTER_MAX_VALUES]
+            for f in fdefs.values():
+                f["dflt"] = ([f["values"][0]] if f.get("values") else "?") if f["first"] else (f["default"] or None)
+
+            def clause_of(q: dict, f: dict) -> dict | None:
+                hits = [c for c in q.get("filters") or [] if c.get("col") == f["col"] and c.get("op") == "IN"]
+                return hits[-1] if hits else None
+
+            def state(body: dict, f: dict) -> list | None:
+                c = clause_of((body.get("queries") or [{}])[0], f)
+                return list(c["val"]) if c and isinstance(c.get("val"), list) else None
+
+            def put(body: dict, f: dict, val: list | None) -> dict:
+                b = json.loads(json.dumps(body))
+                efd = (b.get("form_data") or {}).get("extra_form_data")
+                # the page sends the value twice: in each query, and in form_data's extra_form_data (kept identical
+                # so a generated request is the very one a browser sends)
+                for q in (b.get("queries") or []) + ([efd] if isinstance(efd, dict) else []):
+                    c = clause_of(q, f)
+                    if val is None:
+                        if c is not None:
+                            q["filters"].remove(c)
+                    elif c is not None:
+                        c["val"] = list(val)
+                    else:
+                        q.setdefault("filters", []).append({"col": f["col"], "op": "IN", "val": list(val)})
+                return b
+
+            want: dict[str, dict] = {}
+            stale: set[str] = set()
+            n_dash = 0
+            for fp in charts:
+                e = entries[fp]
+                body = e["body"]
+                # a value the filter no longer offers (yesterday's label): back to the default, or the clause goes
+                for f in filters:
+                    s = state(body, f)
+                    if s is not None and not set(map(str, s)) <= set(map(str, f["values"])):
+                        body = put(body, f, f["dflt"])
+                        stale.add(fp)
+                sid = (body.get("form_data") or {}).get("slice_id")
+                bodies = [body]
+                expand = not e.get("daily") or dash in EXPAND_DAILY_DASHBOARDS
+                for f in (filters if expand else []):
+                    # one filter changed at a time: only from a request whose OTHER filters are at their default
+                    # (every filter of the dashboard, the ones not expanded too: a reader's « site X » is no template)
+                    if any(state(body, g) not in (None, g["dflt"]) for g in fdefs.values() if g is not f):
+                        continue
+                    if state(body, f) is None:
+                        reach = sid in f["scope"] if f["scope"] is not None else (
+                            f["all_but"] is not None and sid not in f["all_but"])
+                        if not reach:
+                            continue      # the filter does not reach this chart
+                    bodies += [put(body, f, [v]) for v in f["values"]]
+                for b in bodies:
+                    # one per query Oracle is sent (_same_query): copies differing only in page details are one
+                    sq = _same_query(dict(e, body=b))
+                    if sq not in want:
+                        want[sq] = dict(e, body=b, seen=int(time.time()), made="filter" if b is not body else e.get("made"))
+            have = {_same_query(entries[fp]) for fp in charts if fp not in stale}
+            drop += list(stale)
+            for sq, e in want.items():
+                if sq not in have:
+                    add[_fingerprint("data", [e["path"], e["body"], None])] = e
+                    n_dash += 1
+            stats["dashboards"][dash] = {"recorded": len(charts), "after": len(want), "added": n_dash,
+                                         "daily": sum(bool(e.get("daily")) for e in want.values()),
+                                         "est_s": round(sum(cost.get(str(self.dataset_of(e)), COST_UNKNOWN)
+                                                            for e in want.values() if e.get("daily"))),
+                                         "filters": {f["col"]: len(f["values"]) for f in filters},
+                                         "skipped": {f["col"]: len(f.get("values") or []) or "unread"
+                                                     for f in fdefs.values() if f not in filters}}
+        stats["added"], stats["dropped"] = len(add), len(drop)
+        if dry:
+            return stats
+        if drop:
+            self.store.hdel(REQUESTS_KEY, *drop)
+            self.store.hdel(STATE_KEY, *drop)
+            for fp in drop:
+                entries.pop(fp, None)
+                self.state.pop(fp, None)
+        if add:
+            self.store.hset(REQUESTS_KEY, mapping={k: json.dumps(e) for k, e in add.items()})
+            for k in add:
+                # due in the run that made it (not « new during the day, tomorrow »): new_at before any slot
+                self.state.setdefault(k, {"new_at": 0})
+                self.store.hset(STATE_KEY, k, json.dumps(self.state[k]))
+            entries.update(add)
+        if only is None:
+            self.store.set(EXPANDED_KEY, int(time.time()))
+        else:
+            for d in only:
+                self.store.hset(EXPANDED_DASH_KEY, str(d), int(time.time()))
+        _log(f"filter values{' (dashboard ' + ', '.join(map(str, sorted(only))) + ')' if only else ''}: {len(add)} chart request(s) added, {len(drop)} on a value no longer offered dropped, "
+             f"{sum(d['after'] for d in stats['dashboards'].values())} in all on the dashboards with filters")
+        return stats
+
+    def expand_due(self) -> bool | None:
+        """None: not now. False: now, reading the cached filter values (first pass after a start). True: now, at the
+        morning run, re-querying them (today's labels)."""
+        if not self.daily:
+            return None
+        last_run = _slot(self.daily.at, dt.datetime.now().astimezone(), forward=False)
+        done = float(self.store.get(EXPANDED_KEY) or 0)
+        if last_run and done < last_run.timestamp():
+            # within the run's first hour: the filters' values are re-queried (today's labels); later (a restart in
+            # the evening) the cached ones are read: Oracle is not asked outside its run
+            return time.time() - last_run.timestamp() < 3600
+        if not getattr(self, "expanded_once", False):
+            return False
+        return None
+
+    def one_at_a_time(self, entry: dict) -> bool:
+        return bool(entry.get("daily") and entry.get("daily_conn") in self.daily_conn)
+
+    def past_cutoff(self, entry: dict, sched: Schedule, now: float) -> bool:
+        """The daily run this entry belongs to is over (DEVKIT_DAILY_CUTOFF): it waits for the next one."""
+        if not self.cutoff or sched.source != "daily" or not sched.at or self.one_at_a_time(entry):
+            return False
+        t = dt.datetime.fromtimestamp(now).astimezone()
+        last = _slot(sched.at, t, forward=False)
+        if not last:
+            return False
+        cut = last.replace(hour=self.cutoff[0], minute=self.cutoff[1], second=0, microsecond=0)
+        if cut <= last:
+            cut += dt.timedelta(days=1)            # a run at 10:00 with a cut-off at 08:00 ends the next morning
+        return t >= cut
+
+    def run_all(self, todo: list, call, handle) -> None:  # noqa: ANN001
+        """call(item) for every item, handle(item, result) here as each one ends. The requests of a connection read
+        one at a time (DEVKIT_DAILY_CONNECTIONS: the CEM) go one after another in a thread of their own; the others
+        share DEVKIT_REFRESH_PARALLEL threads, in the order given. Neither waits for the other."""
+        import queue
+        import threading
+
+        serial = [t for t in todo if self.one_at_a_time(t[1])]
+        rest = [t for t in todo if not self.one_at_a_time(t[1])]
+        done: queue.Queue = queue.Queue()
+
+        def safe(t):  # noqa: ANN001, ANN202
+            try:
+                return call(t)
+            except Exception as exc:  # noqa: BLE001 — handed back, raised below once all are counted
+                return exc
+
+        def chain() -> None:
+            for t in serial:
+                done.put((t, safe(t)))
+
+        th = threading.Thread(target=chain, daemon=True)
+        th.start()
+        signed_out = None
+        with concurrent.futures.ThreadPoolExecutor(self.parallel) as pool:
+            for t in rest:
+                pool.submit(lambda t=t: done.put((t, safe(t))))
+            for _ in range(len(todo)):
+                t, res = done.get()
+                if isinstance(res, Exception):
+                    signed_out = res
+                    continue
+                handle(t, res)
+        th.join()
+        if signed_out is not None:
+            raise signed_out
+
+    def run_one(self, fp: str, entry: dict, why: str, sched: Schedule) -> tuple[str, str, float]:
+        t0 = time.time()
+        if why == "daily run" and self.past_cutoff(entry, sched, t0):
+            return fp, "left for tonight", 0.0        # the pass reached the cut-off before this one: not now
+        if why == "catch-up" and entry.get("daily") and self.past_cutoff(entry, Schedule(0, self.daily.at, "daily"), t0):
+            return fp, "left for tonight", 0.0
+        st = self.state.setdefault(fp, {})
+        try:
+            if why == "first look":
+                # usually a reader has just filled it: look without forcing, refresh only if it is out of date
+                keys, age = self.ask(entry, force=False)
+                st.update(keys=keys, read_at=time.time() - age, failed_at=None, fails=0)
+                if not self.due(fp, sched, time.time()):
+                    return fp, "read", time.time() - t0
+            t1 = time.time()
+            keys, _ = self.ask(entry, force=True)
+            st.update(keys=keys, read_at=time.time(), failed_at=None, error=None, fails=0)
+            if st.pop("moved", None):
+                st["moved_done"] = time.time()
+            self.note_cost(entry, time.time() - t1)
+            return fp, "refreshed", time.time() - t0
+        except PermissionError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            st.update(failed_at=time.time(), error=str(exc)[:160], fails=st.get("fails", 0) + 1)
+            return fp, f"failed: {str(exc)[:160]}", time.time() - t0
+        finally:
+            self.store.hset(STATE_KEY, fp, json.dumps(st))
+            self.store.set(HEARTBEAT_KEY, int(time.time()))
+
+    def pass_once(self) -> None:
+        if time.time() - self.schedules_read > self.SCHEDULES_EVERY:
+            self.read_schedules()
+        entries = self.load()
+        how = self.expand_due()
+        if how is not None:
+            try:
+                self.expand_filters(entries, force=how)
+            except PermissionError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — the recorded requests still run without it
+                _log(f"filter values not expanded ({exc})")
+            self.expanded_once = True
+        # weekly and monthly dashboards: their filters' values at their own time (re-queried within its first hour)
+        now_dt = dt.datetime.now().astimezone()
+        for dash in sorted({e["dash"] for e in entries.values()}):
+            if not self.periodic_dash(dash):
+                continue
+            last = _slot(self.dashboards[dash]["schedule"].at, now_dt, forward=False)
+            done = float(self.store.hget(EXPANDED_DASH_KEY, str(dash)) or 0)
+            if (last and done < last.timestamp()) or not done:
+                try:
+                    self.expand_filters(entries, force=bool(last and time.time() - last.timestamp() < 3600),
+                                        only={dash})
+                except PermissionError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    _log(f"filter values of dashboard {dash} not expanded ({exc})")
+        self.check_keys(entries)
+        now = time.time()
+        # « re-query now » (the page's button, --now) is the now_worker's: it must not wait for this pass, which
+        # may take hours on the daily sources' night
+        asked: set[str] = set()
+        todo = []
+        cut = 0
+        for fp, e in entries.items():
+            sched = self.schedule_of(e)
+            now_asked = "all" in asked or str(e["dash"]) in asked or ("oracle" in asked and e.get("daily"))
+            why = "asked now" if now_asked else self.due(fp, sched, now)
+            if why == "daily run" and self.past_cutoff(e, sched, now):
+                cut += 1
+                continue
+            if why == "catch-up" and e.get("daily") and self.past_cutoff(e, Schedule(0, self.daily.at, "daily"), now):
+                cut += 1
+                continue
+            if why:
+                todo.append((fp, e, why, sched))
+        if cut and (time.time() - getattr(self, "cut_logged", 0)) > 3600:
+            self.cut_logged = time.time()
+            _log(f"{cut} daily request(s) not re-queried before the cut-off ({DAILY_CUTOFF}): yesterday's data kept, "
+                 f"next run at {DAILY_AT}")
+        # the daily sources first (their run has a time to keep), cheapest first; the others dashboard by dashboard
+        self.order(todo)
+        # a re-query asked from a dashboard's page: its progress, which the page reads
+        progress = {}
+        for _, e, why, _ in todo:
+            if why == "asked now" and str(e["dash"]) in asked:
+                p = progress.setdefault(e["dash"], {"state": "running", "total": 0, "done": 0, "failed": 0,
+                                                    "started": time.time()})
+                p["total"] += 1
+        for d, p in progress.items():
+            self.store.hset(PROGRESS_KEY, str(d), json.dumps(p))
+        if todo:
+            done, failed, slow, left = 0, [], 0.0, 0
+
+            def handle(item: tuple, result: tuple) -> None:
+                nonlocal done, slow, left
+                _, e, _, sched = item
+                fp, outcome, took = result
+                slow = max(slow, took)
+                left += outcome == "left for tonight"
+                # keep it until its next run NOW, not at the end of the pass: a long pass (the first one after
+                # a restore, a night of 1800 Oracle charts) would otherwise let the first ones expire meanwhile
+                self.stretch(fp, sched, time.time())
+                if outcome.startswith("failed"):
+                    failed.append(outcome)
+                elif outcome == "refreshed":
+                    done += 1
+                if (p := progress.get(e["dash"])) is not None:
+                    p["failed" if outcome.startswith("failed") else "done"] += 1
+                    if p["done"] + p["failed"] >= p["total"]:
+                        p.update(state="done", finished=time.time())
+                    self.store.hset(PROGRESS_KEY, str(e["dash"]), json.dumps(p))
+
+            self.run_all(todo, lambda a: self.run_one(*a), handle)
+            dashes = sorted({e["dash"] for _, e, _, _ in todo})
+            reasons = sorted({why for _, _, why, _ in todo})
+            _log(f"{len(todo)} chart request(s) of dashboard(s) {', '.join(map(str, dashes))} ({', '.join(reasons)}): "
+                 f"{done} re-queried, {len(todo) - done - len(failed) - left} already in the cache, {len(failed)} failed"
+                 + (f", {left} left for the next run (cut-off {DAILY_CUTOFF})" if left else "")
+                 + f"; slowest {slow:.1f} s")
+            for f in failed[:5]:
+                _log(f"  {f}")
+        now = time.time()
+        for fp, e in entries.items():
+            self.stretch(fp, self.schedule_of(e), now)
+        self.summarise(entries, now)
+        self.save(entries)
+
+    def summarise(self, entries: dict[str, dict], now: float) -> None:
+        per: dict[int, dict] = {}
+        for fp, e in entries.items():
+            st = self.state.get(fp, {})
+            d = per.setdefault(e["dash"], {"charts": 0, "cached": 0, "oldest": None, "failed": 0, "error": None})
+            if e.get("daily") and (self.daily or self.one_at_a_time(e)) and not d.get("daily"):
+                d["daily"], d["sched"] = True, self.schedule_of(e)
+            d["charts"] += 1
+            if self.ttl_left(st.get("keys", [])) != -2:
+                d["cached"] += 1
+            if st.get("read_at"):
+                d["oldest"] = min(d["oldest"] or st["read_at"], st["read_at"])
+            if st.get("failed_at"):
+                d["failed"] += 1
+                d["error"] = st.get("error")
+        rows = {}
+        for i, info in self.dashboards.items():
+            sched = per[i]["sched"] if per.get(i, {}).get("daily") else info["schedule"]
+            d = per.get(i, {"charts": 0, "cached": 0, "oldest": None, "failed": 0, "error": None})
+            nxt = next_refresh(sched, d["oldest"] or now, now) if d["charts"] else None
+            rows[str(i)] = json.dumps({"title": info["title"], "schedule": sched.text(), "source": sched.source,
+                                       "charts": d["charts"], "cached": d["cached"], "data_from": d["oldest"],
+                                       "next": nxt, "failed": d["failed"], "error": d["error"]})
+        pipe = self.store.pipeline()
+        pipe.delete(DASHBOARDS_KEY)
+        if rows:
+            pipe.hset(DASHBOARDS_KEY, mapping=rows)
+        pipe.hset(DASHBOARDS_KEY, "_at", json.dumps({"at": now, "default": self.default.text()}))
+        pipe.set(HEARTBEAT_KEY, int(time.time()))
+        pipe.execute()
+
+    def now_worker(self) -> None:
+        """A re-query asked from a dashboard's page or with --now, done AT ONCE, beside the scheduled pass: that pass
+        may be hours long (a night of Oracle charts), and a person who clicked is waiting for this one."""
+        while True:
+            try:
+                asked = set(self.store.smembers(NOW_KEY))
+                if not asked:
+                    time.sleep(3)
+                    continue
+                self.store.srem(NOW_KEY, *asked)
+                _log(f"asked to re-query now: {', '.join(sorted(asked))}")
+                # « new:<id> » (devkit_discover.py, a dashboard created today): filled, not re-queried — a chart
+                # already in the cache (admin opened it meanwhile) is read in a second instead of a 12-minute query
+                fill = {a.split(":", 1)[1] for a in asked if a.startswith("new:")}
+                asked = (asked - {f"new:{d}" for d in fill}) | fill
+                todo = []
+                for fp, v in self.store.hgetall(REQUESTS_KEY).items():
+                    try:
+                        e = json.loads(v)
+                    except ValueError:
+                        continue
+                    # « ds:<id> »: only the requests reading that dataset (oracle_landing.py after a load: the
+                    # dashboard's other datasets, still on Oracle, wait for their own night)
+                    if isinstance(e, dict) and e.get("dash") is not None and (
+                            "all" in asked or str(e["dash"]) in asked or ("oracle" in asked and e.get("daily"))
+                            or f"ds:{self.dataset_of(e)}" in asked):
+                        todo.append((fp, e))
+                todo.sort(key=lambda t: (not t[1].get("daily"), t[1]["dash"]))
+                progress: dict[int, dict] = {}
+                for _, e in todo:
+                    if str(e["dash"]) in asked:
+                        p = progress.setdefault(e["dash"], {"state": "running", "total": 0, "done": 0, "failed": 0,
+                                                            "started": time.time()})
+                        p["total"] += 1
+                for d in asked:
+                    if d.isdigit() and int(d) not in progress:     # nothing recorded for it: say so, do not hang
+                        self.store.hset(PROGRESS_KEY, d, json.dumps({"state": "done", "total": 0, "done": 0,
+                                                                     "failed": 0, "finished": time.time()}))
+                for d, p in progress.items():
+                    self.store.hset(PROGRESS_KEY, str(d), json.dumps(p))
+                done, failed = 0, 0
+
+                def handle_now(item: tuple, result: tuple) -> None:
+                    nonlocal done, failed
+                    _, e = item
+                    fp, outcome, _ = result
+                    self.stretch(fp, self.schedule_of(e), time.time())
+                    bad = outcome.startswith("failed")
+                    failed += bad
+                    done += not bad
+                    if (p := progress.get(e["dash"])) is not None:
+                        p["failed" if bad else "done"] += 1
+                        if p["done"] + p["failed"] >= p["total"]:
+                            p.update(state="done", finished=time.time())
+                        self.store.hset(PROGRESS_KEY, str(e["dash"]), json.dumps(p))
+
+                self.run_all(todo, lambda t: self.run_one(
+                    t[0], t[1], "first look" if str(t[1]["dash"]) in fill else "asked now", self.schedule_of(t[1])),
+                    handle_now)
+                _log(f"re-queried now ({', '.join(sorted(asked))}): {done} done, {failed} failed")
+            except PermissionError:
+                time.sleep(10)                                 # the main loop signs in again
+            except Exception as exc:  # noqa: BLE001
+                _log(f"re-query now failed: {exc}")
+                time.sleep(10)
+
+    def keep_alive(self) -> None:
+        """Every KEEP_EVERY seconds, put every recorded chart's cached result back to KEEP_DATA_S (never shorter).
+        Reads Redis only, never Superset nor a source; writes no heartbeat, so a refresher whose passes fail still
+        shows unhealthy. On its own thread: it goes on whatever the passes do."""
+        last_log = 0.0
+        while True:
+            try:
+                recorded = set(self.store.hkeys(REQUESTS_KEY))
+                keys = []
+                for fp, raw in self.store.hscan_iter(STATE_KEY):
+                    if fp in recorded:
+                        try:
+                            keys += json.loads(raw).get("keys") or []
+                        except ValueError:
+                            pass
+                renewed = 0
+                for i in range(0, len(keys), 500):
+                    chunk = [DATA_PREFIX + k for k in keys[i:i + 500]]
+                    p = self.store.pipeline(transaction=False)
+                    for k in chunk:
+                        p.ttl(k)
+                    ttls = p.execute()
+                    p = self.store.pipeline(transaction=False)
+                    for k, t in zip(chunk, ttls):
+                        if 0 <= t < KEEP_DATA_S - KEEP_EVERY:      # -2 gone (nothing to keep), -1 never expires
+                            p.expire(k, KEEP_DATA_S)
+                            renewed += 1
+                    p.execute()
+                if time.time() - last_log > 3600:
+                    _log(f"keep-alive: {len(keys)} cached result(s) of recorded charts kept for "
+                         f"{KEEP_DATA_S // 86400} days ({renewed} renewed now)")
+                    last_log = time.time()
+            except Exception as exc:  # noqa: BLE001 — try again at the next round
+                _log(f"keep-alive failed: {exc}")
+            time.sleep(KEEP_EVERY)
+
+    def run(self) -> None:
+        _log(f"devkit refresh: a dashboard follows its tag (refresh:06:30, refresh:30m, refresh:off), otherwise the "
+             f"default — {self.default.text()}; between two refreshes the cache is kept and the database is not "
+             f"asked; {self.parallel} queries at a time"
+             + "".join(f"; connection « {n} » at {s.at[0]}, one query at a time" for n, s in self.daily_conn.items())
+             + (f"; the daily run stops at {DAILY_CUTOFF}" if self.cutoff else ""))
+        while True:
+            try:
+                self.sign_in()
+                break
+            except Exception as exc:  # noqa: BLE001 — Superset may still be starting
+                _log(f"waiting for Superset: {exc}")
+                time.sleep(30)
+        import threading
+
+        threading.Thread(target=self.now_worker, name="now", daemon=True).start()
+        threading.Thread(target=self.keep_alive, name="keep-alive", daemon=True).start()
+        while True:
+            try:
+                self.pass_once()
+            except PermissionError:
+                self.sign_in()
+                continue
+            except Exception as exc:  # noqa: BLE001
+                _log(f"pass failed: {exc}")
+            time.sleep(self.TICK)
+
+
+# ── the two commands a person types ──────────────────────────────────────────────────────────────────────────────
+
+def status() -> None:
+    import redis
+
+    store = redis.Redis.from_url(os.environ["SUPERSET_REDIS_URL"], decode_responses=True)
+    raw = store.hgetall(DASHBOARDS_KEY)
+    meta = json.loads(raw.pop("_at", "{}") or "{}")
+    if not raw:
+        print("no status yet — the refresher writes it after its first pass (a minute after it starts)")
+        return
+    print(f"default schedule (.env): {meta.get('default', '?')}    status of {_when(meta.get('at'))}")
+    print(f"{'id':>4}  {'dashboard':<40} {'schedule':<22} {'charts':>6} {'cached':>6}  {'data from':<11} {'next':<11} problems")
+    for i, v in sorted(raw.items(), key=lambda kv: int(kv[0])):
+        d = json.loads(v)
+        sched = d["schedule"] + {"tag": " (tag)", "daily": " (daily)"}.get(d["source"], "")
+        charts = d["charts"] or "—"
+        problems = f"{d['failed']} failed: {d['error']}" if d["failed"] else ("open it once" if not d["charts"] else "")
+        print(f"{i:>4}  {d['title'][:40]:<40} {sched:<22} {charts!s:>6} {d['cached']:>6}  {_when(d['data_from']):<11} "
+              f"{_when(d['next']):<11} {problems}")
+
+
+def ask_now(which: str) -> None:
+    import redis
+
+    store = redis.Redis.from_url(os.environ["SUPERSET_REDIS_URL"], decode_responses=True)
+    if which not in ("all", "oracle") and not which.isdigit() and not re.fullmatch(r"ds:\d+", which):
+        sys.exit("--now takes a dashboard id (see --status), ds:<dataset id> (that dataset's charts only), "
+                 "« oracle » (every daily-source chart) or « all »")
+    store.sadd(NOW_KEY, which)
+    print(f"asked: {which} is re-queried within a few seconds — "
+          "docker compose -p sharpsight-superset-devkit logs -f devkit-refresh shows it")
+
+
+if __name__ == "__main__":
+    if "--status" in sys.argv:
+        status()
+    elif "--expand-dry" in sys.argv:
+        ref = Refresher()
+        ref.sign_in()
+        ref.read_schedules()
+        st = ref.expand_filters(ref.load(), force=False, dry=True)
+        for d, v in st["dashboards"].items():
+            print(d, json.dumps(v, ensure_ascii=False))
+        print("added", st["added"], "dropped", st["dropped"])
+    elif "--now" in sys.argv:
+        i = sys.argv.index("--now")
+        ask_now(sys.argv[i + 1] if len(sys.argv) > i + 1 else "all")
+    else:
+        Refresher().run()
