@@ -143,7 +143,7 @@ if [ -f "$KIT/db/server/postgresql.auto.conf" ]; then
   for i in $(seq 1 60); do
     [ "$(docker inspect -f '{{.State.Health.Status}}' "$($DC ps -q devkit-db)")" = healthy ] && break; sleep 5
   done
-  want=$(sed -n "s/^max_connections *= *'\{0,1\}\([0-9]*\)'\{0,1\}//p" "$KIT/db/server/postgresql.auto.conf")
+  want=$(grep -E '^max_connections' "$KIT/db/server/postgresql.auto.conf" | tr -dc '0-9')
   [ -n "$want" ] && check "server settings (max_connections)" "$(psql_ "-d postgres -Atc 'show max_connections'" </dev/null)" "$want"
 fi
 psql_ "-d postgres -q" < "$SEC/db-globals.sql" 2>&1 | grep -vE "already exists|^$" || true
