@@ -60,6 +60,12 @@ for db in $dbs; do
   echo "$db $owner" >> "$W/db/DATABASES.txt"
 done
 docker compose exec -T devkit-db sh -c 'pg_dumpall -U "$POSTGRES_USER" --globals-only' > "$W/.secrets/db-globals.sql" || fail "roles"
+# the server's own settings, which no dump holds: ALTER SYSTEM (postgresql.auto.conf: max_connections 600,
+# shared_buffers 16GB… — a drill without them refused Superset's connections), postgresql.conf, pg_hba.conf
+mkdir -p "$W/db/server"
+for f in postgresql.auto.conf postgresql.conf pg_hba.conf; do
+  docker compose exec -T devkit-db sh -c "cat \"\$PGDATA/$f\"" > "$W/db/server/$f" || fail "réglages du serveur ($f)"
+done
 # what RESTORE.sh compares after a restore
 docker compose exec -T devkit-db sh -c 'psql -U "$POSTGRES_USER" -d superset -At -F " "' > "$W/db/COUNTS.txt" <<'SQL'
 select 'dashboards', count(*) from dashboards union all select 'charts', count(*) from slices

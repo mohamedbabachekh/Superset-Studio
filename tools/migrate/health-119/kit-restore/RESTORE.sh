@@ -134,6 +134,18 @@ for i in $(seq 1 60); do
   [ "$(docker inspect -f '{{.State.Health.Status}}' "$($DC ps -q devkit-db)")" = healthy ] && break; sleep 5
 done
 psql_() { $DC exec -T devkit-db sh -c "psql -U \"\$POSTGRES_USER\" $*"; }
+# the server's own settings first (ALTER SYSTEM of .119: max_connections 600, shared_buffers 16GB…): with
+# PostgreSQL's defaults (100 connections) the three Superset services were refused and restarted in a loop
+if [ -f "$KIT/db/server/postgresql.auto.conf" ]; then
+  $DC cp "$KIT/db/server/postgresql.auto.conf" devkit-db:/tmp/postgresql.auto.conf >/dev/null
+  $DC exec -T -u 0 devkit-db sh -c 'install -o postgres -g postgres -m 600 /tmp/postgresql.auto.conf "$PGDATA/postgresql.auto.conf" && rm /tmp/postgresql.auto.conf' </dev/null
+  $DC restart devkit-db >/dev/null 2>&1
+  for i in $(seq 1 60); do
+    [ "$(docker inspect -f '{{.State.Health.Status}}' "$($DC ps -q devkit-db)")" = healthy ] && break; sleep 5
+  done
+  want=$(sed -n "s/^max_connections *= *'\{0,1\}\([0-9]*\)'\{0,1\}//p" "$KIT/db/server/postgresql.auto.conf")
+  [ -n "$want" ] && check "server settings (max_connections)" "$(psql_ "-d postgres -Atc 'show max_connections'" </dev/null)" "$want"
+fi
 psql_ "-d postgres -q" < "$SEC/db-globals.sql" 2>&1 | grep -vE "already exists|^$" || true
 echo "  roles: $(psql_ "-d postgres -Atc \"select count(*) from pg_roles where rolname !~ '^pg_'\"")"
 # fd 3, not stdin: docker compose exec reads stdin, and swallowed the rest of the list (a drill restored only the
