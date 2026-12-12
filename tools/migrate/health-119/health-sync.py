@@ -58,7 +58,7 @@ for k, v in dashes.items():
     if not k.isdigit():
         continue
     d = json.loads(v)
-    rows.append((int(k), d.get("title"), d.get("schedule"), d.get("source"), d.get("charts"), d.get("cached"),
+    rows.append((int(k), d.get("title"), d.get("label") or d.get("schedule"), d.get("source"), d.get("charts"), d.get("cached"),
                  ts(d.get("data_from")), ts(d.get("next")), d.get("failed"), d.get("error")))
 cur.execute("delete from health.refresh_dashboard")
 psycopg2.extras.execute_values(cur, "insert into health.refresh_dashboard values %s", rows)

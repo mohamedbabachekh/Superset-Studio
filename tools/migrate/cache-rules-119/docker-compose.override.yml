@@ -74,6 +74,10 @@ services:
       DEVKIT_REFRESH_TIMEOUT: "7200"
       # 2026-12-08, owner: the Oracle run (07:00) stops at 12:00; what is not re-queried by then keeps yesterday's data
       DEVKIT_DAILY_CUTOFF: "12:00"
+      # 2026-12-12, owner: a dashboard tagged refresh:weekly is re-queried each Monday at 13:00, refresh:monthly each
+      # 1st of the month at 19:00, Oracle and the CEM included, instead of every morning (devkit_refresh.py explains)
+      DEVKIT_WEEKLY_AT: "mon@13:00"
+      DEVKIT_MONTHLY_AT: "1@19:00"
       # 2026-12-08, owner: dashboards read from the cache only; EVERY source refilled at 07:00, requests kept while
       # their dashboard exists (a forgotten one would leave readers an empty chart)
       DEVKIT_REFRESH_AT: "07:00"

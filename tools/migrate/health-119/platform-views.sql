@@ -133,7 +133,10 @@ select d.id as dashboard_id, d.dashboard_title as dashboard,
             when coalesce(rf.failing, 0) > 0 then '🔴 Requêtes en échec'
             when rd.next_at < now() - interval '1 hour' then '🟠 En retard'
             else '🟢 À jour' end as refresh_state,
-       case when rd.source = 'daily' then 'Chaque jour ' || replace(rd.schedule, 'at ', 'à ') || ' (Oracle)'
+       -- the refresher writes the schedule in words since 2026-12-12 (« Chaque lundi à 13:00 (Oracle/CEM) »); the
+       -- older English text (« at 07:00 », « every 1 h ») is still read
+       case when rd.schedule !~ '^(at|every) ' then rd.schedule
+            when rd.source = 'daily' then 'Chaque jour ' || replace(rd.schedule, 'at ', 'à ') || ' (Oracle)'
             when rd.source = 'tag' then replace(replace(rd.schedule, 'every', 'toutes les'), 'at ', 'chaque jour à ') || ' (tag)'
             when rd.schedule is not null then replace(rd.schedule, 'every', 'toutes les')
             else '' end as schedule,
@@ -222,7 +225,8 @@ select case when r.failed_at is not null and (r.read_at is null or r.failed_at >
        r.dashboard_id, coalesce(d.dashboard_title, '') as dashboard, health.dash_link(d.id, d.slug, d.dashboard_title) as dashboard_link,
        r.slice_id as chart_id, health.chart_link(s.id, s.slice_name) as chart_link,
        coalesce(t.table_name, '') as dataset, coalesce(db.database_name, '') as connection,
-       case when r.daily then 'Chaque jour (Oracle)' else coalesce(replace(rd.schedule, 'every', 'toutes les'), '') end as schedule,
+       case when rd.schedule !~ '^(at|every) ' then rd.schedule
+            when r.daily then 'Chaque jour (Oracle)' else coalesce(replace(rd.schedule, 'every', 'toutes les'), '') end as schedule,
        health.local(r.read_at) as last_read_at, health.local(r.failed_at) as failed_at, coalesce(r.fails, 0) as fails,
        health.refresh_error_kind(r.error) as error_type, coalesce(r.error, '') as error, health.local(r.seen_at) as seen_at
   from health.refresh_request r

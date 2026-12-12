@@ -21,13 +21,26 @@ HOW. Two halves in one file:
         refresh:06:30     re-query at 06:30 every day (one tag per time: add refresh:13:00 for a second one;
                           06h30 is understood too); the times are in DEVKIT_TZ
         refresh:30m       re-query every 30 minutes (refresh:2h — every two hours)
-        refresh:weekly    every Monday and Tuesday at 13:00 (DEVKIT_WEEKLY_AT; owner, 2026-12-08)
-        refresh:monthly   the 2nd and the 5th of each month at 13:00 (DEVKIT_MONTHLY_AT; owner, 2026-12-08)
+        refresh:weekly    every Monday at 13:00 (DEVKIT_WEEKLY_AT; owner, 2026-12-12)
+        refresh:monthly   the 1st of each month at 19:00 (DEVKIT_MONTHLY_AT; owner, 2026-12-12)
         refresh:mon@13:00 a day of the week (mon tue wed thu fri sat sun, or lun mar mer jeu ven sam dim;
                           mon,thu@07:00 for two), refresh:2@13:00 a day of the month (2,5@13:00 for two)
         refresh:off       never re-query this one on a schedule
 
     A dashboard without such a tag follows the kit's default, DEVKIT_REFRESH_EVERY_MIN / DEVKIT_REFRESH_AT in .env.
+
+    WEEKLY AND MONTHLY (owner, 2026-12-12: « beside the daily 07:00, weekly each Monday at 13:00 and monthly each 1st
+    at 19:00 »). A dashboard tagged refresh:weekly or refresh:monthly is re-queried on ITS days only, Oracle and the
+    CEM included — not at 07:00 every day: that is what saves the sources. In between its results are kept (a month
+    and DAILY_MARGIN for a monthly one), and:
+      · a view never filled yet (a new filter value) is filled by the next 07:00 run, once (« catch-up »);
+      · a result Redis lost (memory full, restart) is filled again by the next 07:00 run, not a month later;
+      · every request recorded on it is re-queried at its run if it was opened within two of its periods (14 days,
+        62 days): B3's « opened in the last 7 days » would have left a monthly dashboard on last month's data;
+      · its requests are the last ones dropped when the list reaches DEVKIT_REFRESH_MAX.
+    An interval (refresh:1h, refresh:30m) is honoured on the local sources only (PostgreSQL, SQL Server): on Oracle
+    and the CEM it is ignored and the daily time applies (owner's rule, 2026-12-01). SharpSight ▸ Santé shows each
+    dashboard's schedule in words, and a tag it could not read.
 
     BETWEEN TWO REFRESHES THE DATABASE IS NOT ASKED. A cached result would expire on its own after the cache
     timeout (the kit's hour, or a dataset's own — the product's datasets carry 900 s); the refresher instead
@@ -615,8 +628,9 @@ _TIME = re.compile(r"([01]?\d|2[0-3])\s*[:hH]\s*([0-5]\d)")
 _DOW = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6,
         "lun": 0, "mar": 1, "mer": 2, "jeu": 3, "ven": 4, "sam": 5, "dim": 6}
 _DOW_NAME = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-WEEKLY_AT = os.environ.get("DEVKIT_WEEKLY_AT", "mon,tue@13:00").strip()     # owner, 2026-12-08
-MONTHLY_AT = os.environ.get("DEVKIT_MONTHLY_AT", "2,5@13:00").strip()       # owner, 2026-12-08
+WEEKLY_AT = os.environ.get("DEVKIT_WEEKLY_AT", "mon@13:00").strip()     # owner, 2026-12-12 (was mon,tue@13:00)
+MONTHLY_AT = os.environ.get("DEVKIT_MONTHLY_AT", "1@19:00").strip()     # owner, 2026-12-12 (was 2,5@13:00)
+_DOW_FR = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
 
 
 def _days_at(v: str) -> list[str] | None:
@@ -657,6 +671,45 @@ def _day_ok(day: str | None, d: dt.date) -> bool:
 def periodic(sched: Schedule) -> bool:
     """Weekly or monthly: a schedule whose times fall on given days only."""
     return any("@" in t for t in sched.at)
+
+
+def period_days(sched: Schedule) -> int:
+    """The longest gap a periodic schedule leaves between two runs, in days: 31 with a day of the month, else 7."""
+    return 31 if any(t.split("@", 1)[0].startswith("d") for t in sched.at if "@" in t) else 7
+
+
+def _and(xs: list[str]) -> str:
+    return xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + " et " + xs[-1]
+
+
+def fr_label(sched: Schedule) -> str:
+    """The schedule in words, for SharpSight ▸ Santé: « Chaque jour à 07:00 », « Chaque lundi à 13:00 »,
+    « Le 1er du mois à 19:00 », « Toutes les heures », « Jamais (refresh:off) »."""
+    if sched.off:
+        return "Jamais (refresh:off)"
+    if not sched.at:
+        if sched.every % 3600 == 0:
+            return "Toutes les heures" if sched.every == 3600 else f"Toutes les {sched.every // 3600} h"
+        return f"Toutes les {sched.every // 60} min"
+    daily, weekly, monthly = [], {}, {}
+    for t in sched.at:
+        day, h, m = _at_parts(t)
+        hm = f"{h:02d}:{m:02d}"
+        if day is None:
+            daily.append(hm)
+        elif day.startswith("d"):
+            monthly.setdefault(hm, []).append(int(day[1:]))
+        else:
+            weekly.setdefault(hm, []).append(_DOW_NAME.index(day))
+    parts = []
+    if daily:
+        parts.append(f"chaque jour à {_and(sorted(daily))}")
+    for hm, days in sorted(weekly.items()):
+        parts.append(f"chaque {_and([_DOW_FR[d] for d in sorted(days)])} à {hm}")
+    for hm, days in sorted(monthly.items()):
+        parts.append(f"le {_and(['1er' if d == 1 else str(d) for d in sorted(days)])} du mois à {hm}")
+    out = " ; ".join(parts)
+    return out[0].upper() + out[1:]
 _EVERY = re.compile(r"(\d+)\s*(m|min|mn|minutes?|h|hours?|heures?)")
 
 
@@ -831,8 +884,9 @@ class Refresher:
                     if not sched.every and not sched.at and bad:
                         sched = self.default
                 else:
-                    sched = self.default
-                found[d["id"]] = {"title": d["dashboard_title"], "schedule": sched}
+                    sched, bad = self.default, []
+                found[d["id"]] = {"title": d["dashboard_title"], "schedule": sched,
+                                  "bad": [f"refresh:{b}" for b in bad]}
             if len(rows) < 100:
                 break
             page += 1
@@ -893,7 +947,10 @@ class Refresher:
             days = self.keep_days_tagged if sched.source == "tag" else self.keep_days
             if e.get("seen", 0) < now - days * 86400 or (self.dashboards and e["dash"] not in self.dashboards):
                 old.append(fp)
-        ranked = sorted((fp for fp in entries if fp not in old), key=lambda fp: -entries[fp].get("seen", 0))
+        # beyond MAX the least recently opened go first, but a weekly or monthly dashboard's requests last: they are
+        # opened once a week or a month by design, and dropping them would leave that dashboard empty until reopened
+        ranked = sorted((fp for fp in entries if fp not in old),
+                        key=lambda fp: (not periodic(self.schedule_of(entries[fp])), -entries[fp].get("seen", 0)))
         old += ranked[self.max_entries:]
         if old:
             self.store.hdel(REQUESTS_KEY, *old)
@@ -1045,6 +1102,14 @@ class Refresher:
             # once, instead of the reader waiting a week or a month; then it follows its dashboard's days
             last_d = _slot(self.daily.at, dt.datetime.fromtimestamp(now).astimezone(), forward=False)
             if last_d and st.get("new_at", 0) < last_d.timestamp() and st.get("fails", 0) < DAILY_TRIES:
+                return "catch-up"
+        if (periodic(sched) and sched.source == "daily" and self.daily and st.get("read_at") and st.get("keys")
+                and self.ttl_left(st["keys"]) == -2):
+            # a weekly or monthly result Redis lost (memory full, restart without its copy, owner 2026-12-12): the
+            # next morning run fills it again, instead of the readers waiting up to a month for its own day
+            last_d = _slot(self.daily.at, dt.datetime.fromtimestamp(now).astimezone(), forward=False)
+            tried = st.get("fails", 0) >= DAILY_TRIES and (st.get("failed_at") or 0) >= (last_d.timestamp() if last_d else 0)
+            if last_d and st["read_at"] < last_d.timestamp() and not tried:
                 return "catch-up"
         if st.get("moved") and now - st.get("moved_done", 0) > MOVED_AGAIN:
             # Superset's key is no longer the one kept (check_keys): every opening would query the database
@@ -1219,7 +1284,7 @@ class Refresher:
         self.days, self.days_read = counts, time.time()
         return counts
 
-    def wanted(self, fp: str, e: dict) -> bool:
+    def wanted(self, fp: str, e: dict, sched: Schedule | None = None) -> bool:
         """B3 (owner, 2026-12-10: « reduce and master the queries on Oracle and CEM »): a daily source's request is
         re-queried at its run when it is a filter value the refresher expands, was opened in the last RECENT_DAYS
         days, or was asked on REGULAR_DAYS days of the last SEEN_DAYS (a dashboard read once a week or so). A one-off
@@ -1230,7 +1295,10 @@ class Refresher:
         st = self.state.get(fp) or {}
         if not st.get("read_at") or st.get("keys") and self.ttl_left(st["keys"]) == -2:
             return True                                  # never filled, or gone from the cache: fill it once
-        if e.get("seen", 0) >= time.time() - RECENT_DAYS * 86400:
+        # a weekly or monthly dashboard is opened once a week or a month by design: « recent » is two of its periods
+        # (14 or 62 days), else its monthly run would skip what was opened 3 weeks ago (owner, 2026-12-12)
+        recent = max(RECENT_DAYS, 2 * period_days(sched)) if sched is not None and periodic(sched) else RECENT_DAYS
+        if e.get("seen", 0) >= time.time() - recent * 86400:
             # opened in the last RECENT_DAYS days. « asked since its last refresh » alone (first version, 12-10 20:38)
             # would have left dashboards 365, 53, 393, 410 on yesterday's data on 12-11 (nobody opened them that
             # evening) and every Monday after a quiet weekend: the simulation of that night showed it before 07:00
@@ -1614,7 +1682,7 @@ class Refresher:
             if why == "catch-up" and e.get("daily") and self.past_cutoff(e, Schedule(0, self.daily.at, "daily"), now):
                 cut += 1
                 continue
-            if why == "daily run" and e.get("daily") and not self.wanted(fp, e):
+            if why == "daily run" and e.get("daily") and not self.wanted(fp, e, sched):
                 on_demand += 1
                 continue
             if why:
@@ -1703,7 +1771,11 @@ class Refresher:
             sched = per[i]["sched"] if per.get(i, {}).get("daily") else info["schedule"]
             d = per.get(i, {"charts": 0, "cached": 0, "oldest": None, "failed": 0, "error": None})
             nxt = next_refresh(sched, d["oldest"] or now, now) if d["charts"] else None
-            rows[str(i)] = json.dumps({"title": info["title"], "schedule": sched.text(), "source": sched.source,
+            label = fr_label(sched) + {"daily": " (Oracle/CEM)", "tag": " (étiquette)"}.get(sched.source, "")
+            if info.get("bad"):
+                label += " — étiquette ignorée : " + ", ".join(info["bad"])
+            rows[str(i)] = json.dumps({"title": info["title"], "schedule": sched.text(), "label": label,
+                                       "source": sched.source,
                                        "charts": d["charts"], "cached": d["cached"], "data_from": d["oldest"],
                                        "next": nxt, "failed": d["failed"], "error": d["error"]})
         pipe = self.store.pipeline()
