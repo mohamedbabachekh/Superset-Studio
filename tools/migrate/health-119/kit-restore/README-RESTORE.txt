@@ -1,6 +1,6 @@
 SHARPSIGHT SUPERSET — REBUILDING .119 FROM A KIT
 
-The kit is one file, sharpsight-119-kit-<date>.tar.gz, made every night at 05:00 on .119 by backup-full.sh and
+The kit is one file, sharpsight-119-kit-<date>.tar.gz, made every night at 03:00 UTC (04:00 in Morocco) on .119 by backup-full.sh and
 copied to .70 (D:\BACKUPS\Superset, the last 14). It holds everything the platform needs: the Docker images, every
 database (dashboards, charts, datasets, connections, users, roles, tags, the Santé journal), the chart cache, the
 compose files and code, the cron jobs, the certificate, and — encrypted — the passwords and keys.
