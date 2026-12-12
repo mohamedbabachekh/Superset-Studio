@@ -1,4 +1,10 @@
 # superset-srv only (2026-11-01, cache rules 2026-12-01).
+# TIME ZONE (owner, 2026-12-12: « fix the clock, refresh at 07:00 real time »). Morocco is on GMT (UTC+0) for good
+# since 2026-09-20; the images' own time zone data predate it and put Africa/Casablanca at UTC+1, so the « 07:00 »
+# refresh ran at 06:00, the 12:00 cut-off at 11:00 and SharpSight ▸ Santé showed every time an hour ahead. Every
+# container that turns a time into Moroccan time (PostgreSQL's AT TIME ZONE, the refresher's TZ, Python's zoneinfo)
+# reads the HOST's /usr/share/zoneinfo instead, read-only: keep the host's tzdata package up to date
+# (2026e on 2026-12-12) and the next change of law is followed without touching the kit.
 services:
   # The database gets 80 GB, but Docker gives every container a 64 MB /dev/shm, which PostgreSQL uses for
   # parallel queries: too small for a database that size.
@@ -8,6 +14,8 @@ services:
     cgroup_parent: sharpsight.slice
     deploy: !reset null
     shm_size: 8g
+    volumes:
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro   # the host's time zones (see the note at the top)
   # HTTPS ONLY from the network: people come in through the kit nginx on 8443. Plain HTTP stays on loopback, for
   # install.sh (it waits on 127.0.0.1:3002) and for a look from the server itself. Not DEVKIT_BIND: the nginx
   # port follows that variable too, and must stay on every interface.
@@ -27,6 +35,7 @@ services:
     # « Refresh dashboard » serves the cache there; an Admin re-reads with the « Recharger depuis la source »
     # button. Mounted over the image's own files: removing these lines gives the image's behaviour back.
     volumes:
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro   # the host's time zones (see the note at the top)
       - ./cache-rules/devkit_refresh.py:/app/pythonpath/devkit_refresh.py:ro
       # (the « Recharger depuis la source » header button was taken out on 2026-12-01, owner's choice: an Admin
       # re-reads with Superset's own « Actualiser le tableau de bord », which the force rule lets through for them)
@@ -52,6 +61,7 @@ services:
     cgroup_parent: sharpsight.slice
     deploy: !reset null
     volumes:
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro   # the host's time zones (see the note at the top)
       - ./cache-rules/devkit_refresh.py:/app/pythonpath/devkit_refresh.py:ro
     # The image's own check asks localhost:8088, where nothing listens in this container: it always read
     # « unhealthy ». This one reads the heartbeat the refresher writes after every request and every pass; a
@@ -106,6 +116,7 @@ services:
       DEVKIT_SUPERSET_URL: "http://superset-refresh-api:8088"
       TZ: "${DEVKIT_TZ:-Africa/Casablanca}"
     volumes:
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro   # the host's time zones (see the note at the top)
       - ./cache-rules/devkit_refresh.py:/app/pythonpath/devkit_refresh.py:ro
       - ./cache-rules/devkit_discover.py:/app/pythonpath/devkit_discover.py:ro
     init: true
@@ -129,6 +140,7 @@ services:
       service: superset-devkit
     ports: !reset []
     volumes:
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro   # the host's time zones (see the note at the top)
       # 2026-12-08: Oracle data landed once a night in the Dev kit store (dataset 3725 → oracle_landing.*)
       - ./cache-rules/oracle_landing.py:/app/pythonpath/oracle_landing.py:ro
       - ./cache-rules/landing:/app/landing:ro
@@ -166,6 +178,7 @@ services:
       service: superset-devkit
     ports: !reset []
     volumes:
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro   # the host's time zones (see the note at the top)
       - ./cache-rules/devkit_refresh.py:/app/pythonpath/devkit_refresh.py:ro
       - ./overrides/superset_config.py:/app/pythonpath/superset_config.py:ro
       - ./health-app:/app/sharpsight-health:ro
@@ -211,6 +224,8 @@ services:
 
   devkit-init:
     cgroup_parent: sharpsight.slice
+    volumes:
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro   # the host's time zones (see the note at the top)
   devkit-cem-sync:
     cgroup_parent: sharpsight.slice
   devkit-cert:

@@ -29,6 +29,7 @@ import re
 import socket
 import ssl
 import time
+from zoneinfo import ZoneInfo
 
 log = logging.getLogger(__name__)
 
@@ -396,7 +397,7 @@ def health_extras(app, conn) -> dict:  # noqa: ANN001,C901
         if on and lim > 0:
             last = ""
             if stopped:
-                t = dt.datetime.fromtimestamp(stopped[-1]["at"], dt.timezone(dt.timedelta(hours=1))).strftime("%H:%M")
+                t = dt.datetime.fromtimestamp(stopped[-1]["at"], ZoneInfo("Africa/Casablanca")).strftime("%H:%M")
                 last = f" Dernière à {t} : {stopped[-1].get('sql', '')[:120]}…"
             check("oracle_timeout", f"Durée maximale d’une requête Oracle : {lim // 60} min", "warn" if stopped else "good",
                   (f"Chaque requête Oracle est arrêtée par le pilote après {lim // 60} min (call_timeout), sur les trois Superset. "

@@ -219,7 +219,8 @@ def install(app) -> None:  # noqa: ANN001
         except Exception:  # noqa: BLE001
             log.exception("sharpsight_health: refresh progress not read")
         # the offset of Moroccan time now, as Postgres knows it: the page formats every zoned time with it rather than
-        # trusting the browser's own zone data (Chrome put Africa/Casablanca at UTC+0 on 2026-12-05, Postgres at +1)
+        # trusting the browser's own zone data. (On 2026-12-05 Chrome said UTC+0 and Postgres +1: Chrome was right,
+        # Morocco is on GMT since 2026-09-20; Postgres reads the host's time zone data since 2026-12-12)
         out["tz_offset_min"] = rows("select round(extract(epoch from (now() at time zone 'Africa/Casablanca') - (now() at time zone 'UTC')) / 60) as m")[0]["m"]
         out["at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         # the platform's rules, services, sources, cache, night pass, backups, growth and server errors

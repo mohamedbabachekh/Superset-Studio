@@ -44,7 +44,7 @@ function localStamp(v, withYear) {
   return `${m[3]}/${m[2]}${withYear ? '/' + m[1] : ''}${m[4] ? ' ' + m[4] + ':' + m[5] : ''}`;
 }
 // Moroccan time from an instant, with the offset the server sends (the browser's zone data may disagree)
-function fmtZ(ms, opts) { return new Date(ms + ((DATA && DATA.tz_offset_min) || 60) * 60000).toLocaleString('fr-FR', { timeZone: 'UTC', ...opts }); }
+function fmtZ(ms, opts) { return new Date(ms + ((DATA && DATA.tz_offset_min) || 0) * 60000).toLocaleString('fr-FR', { timeZone: 'UTC', ...opts }); }
 const DM_HM = { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' };
 function zonedStamp(v) {
   if (!v) return '—';
@@ -175,7 +175,7 @@ function lineChart(rows, series, opts = {}) {
   });
   // a label per day
   const day = 86400000;
-  const off = ((DATA && DATA.tz_offset_min) || 60) * 60000;
+  const off = ((DATA && DATA.tz_offset_min) || 0) * 60000;
   for (let d = Math.ceil((t0 + off) / day) * day - off; d <= t1; d += day) {
     box.append(h('span', { class: 'xlab', style: `left:${(X(d) / W) * 100}%` }, fmtZ(d, { day: '2-digit', month: '2-digit' })));
   }

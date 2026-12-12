@@ -23,12 +23,14 @@ import json
 import os
 import sys
 import time
+from zoneinfo import ZoneInfo
 
 import psycopg2
 import psycopg2.extras
 import redis
 
 t0 = time.time()
+MOROCCO = ZoneInfo("Africa/Casablanca")   # Moroccan days: the time zone data, not a fixed +1 h (GMT since 2026-09-20)
 r = redis.Redis.from_url(os.environ["SUPERSET_REDIS_URL"], decode_responses=True)
 uri = os.environ["SUPERSET_META_URI"].replace("postgresql+psycopg2://", "postgresql://")
 pg = psycopg2.connect(uri, application_name="health-sync")
@@ -100,9 +102,10 @@ pg.commit()
 cur.execute("select count(*) from health.query_daily")
 if cur.fetchone()[0] == 0:
     cur.execute("select min(dttm) from logs")
-    since = ((cur.fetchone()[0] or dt.datetime.utcnow()) + dt.timedelta(hours=1)).date()
+    first = cur.fetchone()[0] or dt.datetime.utcnow()                  # logs.dttm: UTC, without zone
+    since = first.replace(tzinfo=dt.timezone.utc).astimezone(MOROCCO).date()
 else:
-    since = (dt.datetime.utcnow() + dt.timedelta(hours=1)).date() - dt.timedelta(days=1)
+    since = dt.datetime.now(MOROCCO).date() - dt.timedelta(days=1)
 cur.execute("delete from health.query_daily where day >= %s", (since,))
 cur.execute(r"""
 insert into health.query_daily
