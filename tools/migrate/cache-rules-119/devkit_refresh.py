@@ -34,7 +34,8 @@ HOW. Two halves in one file:
     CEM included — not at 07:00 every day: that is what saves the sources. In between its results are kept (a month
     and DAILY_MARGIN for a monthly one), and:
       · a view never filled yet (a new filter value) is filled by the next 07:00 run, once (« catch-up »);
-      · a result Redis lost (memory full, restart) is filled again by the next 07:00 run, not a month later;
+      · a result Redis lost (memory full, restart) is filled again in the morning window (07:00 to the 12:00
+        cut-off: at once when it is still open, else the next morning), not a week or a month later;
       · every request recorded on it is re-queried at its run if it was opened within two of its periods (14 days,
         62 days): B3's « opened in the last 7 days » would have left a monthly dashboard on last month's data;
       · its requests are the last ones dropped when the list reaches DEVKIT_REFRESH_MAX.
@@ -1105,8 +1106,8 @@ class Refresher:
                 return "catch-up"
         if (periodic(sched) and sched.source == "daily" and self.daily and st.get("read_at") and st.get("keys")
                 and self.ttl_left(st["keys"]) == -2):
-            # a weekly or monthly result Redis lost (memory full, restart without its copy, owner 2026-12-12): the
-            # next morning run fills it again, instead of the readers waiting up to a month for its own day
+            # a weekly or monthly result Redis lost (memory full, restart without its copy, owner 2026-12-12): filled
+            # again in the morning window (at once before the cut-off, else the next morning), not on its own day
             last_d = _slot(self.daily.at, dt.datetime.fromtimestamp(now).astimezone(), forward=False)
             tried = st.get("fails", 0) >= DAILY_TRIES and (st.get("failed_at") or 0) >= (last_d.timestamp() if last_d else 0)
             if last_d and st["read_at"] < last_d.timestamp() and not tried:
@@ -1728,7 +1729,7 @@ class Refresher:
                         p.update(state="done", finished=time.time())
                     self.store.hset(PROGRESS_KEY, str(e["dash"]), json.dumps(p))
 
-            if self.daily and any(why == "daily run" for _, _, why, _ in todo):
+            if self.daily and any(why == "daily run" and not periodic(s) for _, _, why, s in todo):
                 last = _slot(self.daily.at, dt.datetime.now().astimezone(), forward=False)
                 if last and getattr(self, "start_logged", 0) < last.timestamp():
                     self.start_logged = time.time()
