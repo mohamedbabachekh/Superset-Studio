@@ -6,7 +6,7 @@
 #   ./RESTORE.sh --drill         prove the kit beside a running platform: project ss-restore-drill, no published port,
 #                                an internal network (no Oracle, no CEM, no .59), no refresher, no cron, nothing in
 #                                ~; checked, then removed (--keep to look at it)
-#   Options: --target DIR  --project NAME  --keep  --yes
+#   Options: --target DIR  --project NAME  --keep  --yes  --kit DIR (an unpacked kit; default: this script's folder)
 #   The passphrase of the secrets: KIT_PASSPHRASE in the environment, or asked.
 #
 # Every step says what it did; the end compares the rebuilt platform with what the kit recorded (dashboards, charts,
@@ -19,7 +19,7 @@ DRILL=0 KEEP=0 YES=0 TARGET="" PROJECT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --drill) DRILL=1 ;; --keep) KEEP=1 ;; --yes) YES=1 ;;
-    --target) TARGET=$2; shift ;; --project) PROJECT=$2; shift ;;
+    --target) TARGET=$2; shift ;; --project) PROJECT=$2; shift ;; --kit) KIT=$(cd "$2" && pwd); shift ;;
     -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -85,12 +85,12 @@ KIT_PASSPHRASE="$KIT_PASSPHRASE" openssl enc -d -aes-256-cbc -pbkdf2 -iter 20000
 echo "  $(find "$SEC" -type f | wc -l) secret files (.env, cem.env, roles, certificates, keys, backup-70.conf)"
 
 step "2. images"
-while read -r img id; do
+while read -r img id <&3; do
   f="$KIT/images/$(echo "$img" | tr '/:' '__').tar.gz"
   if [ "$(docker image inspect -f '{{.Id}}' "$img" 2>/dev/null)" = "$id" ]; then echo "  $img already here"; continue; fi
   $Z -dc "$f" | docker load -q
   check "image $img" "$(docker image inspect -f '{{.Id}}' "$img")" "$id"
-done < "$KIT/images/IMAGES.txt"
+done 3< "$KIT/images/IMAGES.txt"
 
 step "3. the kit's folder"
 mkdir -p "$TARGET"
@@ -136,7 +136,9 @@ done
 psql_() { $DC exec -T devkit-db sh -c "psql -U \"\$POSTGRES_USER\" $*"; }
 psql_ "-d postgres -q" < "$SEC/db-globals.sql" 2>&1 | grep -vE "already exists|^$" || true
 echo "  roles: $(psql_ "-d postgres -Atc \"select count(*) from pg_roles where rolname !~ '^pg_'\"")"
-while read -r db owner; do
+# fd 3, not stdin: docker compose exec reads stdin, and swallowed the rest of the list (a drill restored only the
+# first database)
+while read -r db owner <&3; do
   $DC cp "$KIT/db/$db.dump" "devkit-db:/tmp/$db.dump" >/dev/null
   psql_ "-d template1 -qc 'drop database if exists \"$db\" with (force)'"
   psql_ "-d template1 -qc 'create database \"$db\" owner \"$owner\"'"
@@ -145,7 +147,7 @@ while read -r db owner; do
   check "database $db restored (pg_restore exit)" "$rc" 0
   [ $rc = 0 ] || tail -5 "$SEC/restore-$db.err" | sed 's/^/        /'
   $DC exec -T devkit-db rm -f "/tmp/$db.dump"
-done < "$KIT/db/DATABASES.txt"
+done 3< "$KIT/db/DATABASES.txt"
 
 step "6. the platform"
 services=$($DC config --services)
@@ -192,16 +194,18 @@ table_of() {
   case "$1" in dashboards) echo dashboards ;; charts) echo slices ;; datasets) echo tables ;; connections) echo dbs ;;
     users) echo ab_user ;; roles) echo ab_role ;; tags) echo tag ;; tagged) echo tagged_object ;; saved_queries) echo saved_query ;; esac
 }
-while read -r what n; do
+while read -r what n <&3; do
   got=$(psql_ "-d superset -Atc 'select count(*) from $(table_of "$what")'")
   check "$what" "$got" "$n"
-done < "$KIT/db/COUNTS.txt"
+done 3< "$KIT/db/COUNTS.txt"
 want=$(cat "$KIT/volumes/REDIS_KEYS.txt"); got=$($DC exec -T devkit-redis redis-cli DBSIZE | tr -d '\r')
 check "cached results (Redis keys, ≥ 98 % of the kit's)" "$([ "$got" -ge $((want * 98 / 100)) ] && echo yes || echo "$got of $want")" yes
-check "Superset answers" "$($DC exec -T superset-devkit python -c "import urllib.request as u; print(u.urlopen('http://localhost:8088/health').read().decode())" 2>/dev/null || echo no)" OK
+hc=$($DC exec -T superset-devkit python -c "import urllib.request as u; print(u.urlopen('http://localhost:8088/health').read().decode())" 2>&1 </dev/null) || true
+check "Superset answers" "$(echo "$hc" | tail -1 | cut -c1-160)" OK
 if [ -f "$KIT/host/mapcheck.py" ]; then
   docker cp "$KIT/host/mapcheck.py" "$($DC ps -q superset-devkit):/tmp/mapcheck.py"
-  mc=$($DC exec -T superset-devkit python /tmp/mapcheck.py 2>/dev/null || true)
+  mc=$($DC exec -T superset-devkit python /tmp/mapcheck.py 2>&1 </dev/null || true)
+  echo "$mc" | grep -q "SANTE maps" || echo "$mc" | tail -3 | sed 's/^/        /'
   check "maps (Santé check)" "$(echo "$mc" | grep -o 'SANTE maps: [a-z]*')" "SANTE maps: good"
   check "maps on a localhost tile server" "$(echo "$mc" | sed -n 's/.*localhost tile server: //p')" "none"
   echo "  $(echo "$mc" | grep 'in cache')"
