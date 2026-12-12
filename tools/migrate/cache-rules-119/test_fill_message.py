@@ -78,3 +78,21 @@ def test_weekly_dashboard_new_oracle_view_on_monday_morning_waits_for_1300_not_t
     r = refresher({1: d.parse_schedule(["weekly"], "tag")[0]})
     assert d.fill_words(r.fill_time(1, True, None, at(2026, 12, 14, 8)), at(2026, 12, 14, 8)) == "aujourd'hui à 13:00"
     assert d.fill_words(r.fill_time(1, True, None, at(2026, 12, 12, 10)), at(2026, 12, 12, 10)) == "demain à 07:00"
+
+
+def test_every_request_hook_takes_no_argument():
+    """2026-12-12: a helper slipped between `@app.before_request` and the function it decorated, so Flask ran the
+    helper on every request and Superset answered 500 to all. Every hook install() registers must take no argument."""
+    import ast
+    src = (Path(__file__).resolve().parent / "devkit_refresh.py").read_text(encoding="utf-8")
+    hooks = []
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.FunctionDef):
+            for dec in node.decorator_list:
+                name = ast.unparse(dec)
+                if name.startswith("app.before_request") or name.startswith("app.after_request"):
+                    hooks.append((node.name, name, len(node.args.args)))
+    assert hooks, "no request hook found"
+    for fn, dec, nargs in hooks:
+        want = 1 if dec.startswith("app.after_request") else 0
+        assert nargs == want, f"{fn} under @{dec} takes {nargs} argument(s)"

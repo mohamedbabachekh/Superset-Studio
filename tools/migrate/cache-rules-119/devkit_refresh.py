@@ -398,7 +398,6 @@ def install(app) -> None:  # noqa: ANN001
         except Exception:  # noqa: BLE001 — counting is a convenience
             pass
 
-    @app.before_request
     def _not_cached_message(dash: int, dataset_id: int | None, daily: bool) -> str:
         """The refusal's words, with WHEN this view will be filled: the refresher writes, per dashboard, the next
         fill of a new Oracle view, of a new view on each one-at-a-time connection (the CEM) and of the others."""
@@ -422,6 +421,7 @@ def install(app) -> None:  # noqa: ANN001
         return (f"Données pas encore en cache : ce graphique sera rempli {when}. Les tableaux de bord sont lus "
                 "uniquement depuis le cache.")
 
+    @app.before_request
     def _cache_only():  # noqa: ANN202
         """Dashboards are read from the cache only (owner, 2026-12-08): for anyone but DEVKIT_FORCE_USERS, a
         dashboard's chart request never reaches a database. Its « force » is dropped, whatever the source; a result
