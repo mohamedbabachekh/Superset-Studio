@@ -48,6 +48,15 @@ cv=$(docker compose version --short 2>/dev/null) || die "docker compose (v2) is 
 (cd "$KIT" && sha256sum --quiet -c SHA256SUMS) || die "the kit is damaged (SHA256SUMS)"
 echo "  kit $(awk '$1 == "kit" {print $2}' "$KIT/MANIFEST.txt"), made $(awk '$1 == "made" {print $2, $3, $4}' "$KIT/MANIFEST.txt"), checksums ok"
 echo "  → project $PROJECT in $TARGET$([ $DRILL = 1 ] && echo ' (DRILL: isolated, removed at the end)')"
+# the compose files run the containers in a systemd slice of the host (cgroup_parent), which no kit can create
+for sl in "$KIT"/host/*.slice; do
+  [ -f "$sl" ] || continue
+  if ! systemctl cat "$(basename "$sl")" >/dev/null 2>&1; then
+    die "this server has no $(basename "$sl") (the containers run in it). As root:
+      sudo cp $sl /etc/systemd/system/ && sudo systemctl daemon-reload
+    (it caps the platform at 80 % of .119: CPUQuota=4480%, MemoryMax=402G — lower them for a smaller server), then run RESTORE.sh again"
+  fi
+done
 if docker volume inspect "${PROJECT}_devkit-db" >/dev/null 2>&1; then
   die "a platform named $PROJECT already exists here (volume ${PROJECT}_devkit-db): refusing to overwrite it"
 fi
@@ -85,7 +94,9 @@ done < "$KIT/images/IMAGES.txt"
 
 step "3. the kit's folder"
 mkdir -p "$TARGET"
-tar -xzf "$KIT/project/project.tar.gz" -C "$TARGET"
+# -p: the modes of the archive, not this script's umask 077 (a drill found initdb/*.sql at 600: postgres could not
+# read it and the database restarted in a loop)
+tar -xpzf "$KIT/project/project.tar.gz" -C "$TARGET"
 cp -a "$SEC/project/." "$TARGET/"          # with the dot files: .env first of all (a drill found it missing)
 [ -s "$TARGET/.env" ] || die "the secrets hold no .env"
 chmod 600 "$TARGET"/.env* "$TARGET"/cem.env* 2>/dev/null || true

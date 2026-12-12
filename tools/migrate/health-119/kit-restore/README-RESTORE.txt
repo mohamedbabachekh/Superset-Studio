@@ -7,6 +7,7 @@ compose files and code, the cron jobs, the certificate, and — encrypted — th
 
 YOU NEED
   · a Linux server with Docker and docker compose 2.24 or later, ~40 GB free, access to Oracle and the CEM;
+  · root once, for the systemd slice the containers run in (host/sharpsight.slice; RESTORE.sh prints the command);
   · the kit (from .70) and its .sha256 file;
   · THE PASSPHRASE of the secrets (BACKUP_KIT_PASSPHRASE): it is kept outside .119 by the owner. Without it the
     passwords (.env, cem.env, database roles, keys) cannot be read, and they would have to be set again by hand.

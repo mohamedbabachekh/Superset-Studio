@@ -93,6 +93,11 @@ echo "$(basename "$PWD")" > "$W/project/DIRNAME.txt"
 
 # 5. the host: what the containers do not hold
 crontab -l > "$W/host/crontab.txt" 2>/dev/null || true
+# host files the platform depends on: the systemd slice the containers run in (compose: cgroup_parent), Docker's
+# own settings (data-root, log rotation)
+for sl in $(grep -ho 'cgroup_parent: *[A-Za-z0-9_.-]*' docker-compose*.y*ml | awk '{print $2}' | sort -u); do
+  [ -f "/etc/systemd/system/$sl" ] && cp -p "/etc/systemd/system/$sl" "$W/host/"
+done
 for f in ~/mapcheck.py ~/maps-baseline-20261210.txt ~/superset-119.crt ~/.ssh/known_hosts /etc/docker/daemon.json; do
   [ -f "$f" ] && cp -p "$f" "$W/host/"
 done
