@@ -21,7 +21,7 @@
 # The database volume itself is not copied (7 GB, inconsistent while running): its dumps are, and RESTORE.sh loads
 # them into a fresh one.
 #
-# Cron (user-set, 03:00 UTC = 04:00 in Morocco; owner 2026-12-12):
+# Cron (user-set, 03:00 Morocco time = UTC: Morocco is on GMT since 2026-09-20; owner 2026-12-12):
 #   0 3 * * * ~/sharpsight-superset-devkit-20261016/backup-full.sh >> ~/backup-full.log 2>&1
 # Make one without copying it:  backup-full.sh --local
 set -eu
