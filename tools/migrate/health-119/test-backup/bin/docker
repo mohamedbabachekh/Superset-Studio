@@ -1,0 +1,3 @@
+#!/bin/sh
+# fake docker: pg_dump prints a small dump; psql (note) records the health line
+case "$*" in *pg_dump*) head -c 2048 /dev/urandom ;; *psql*) echo "$*" | grep -o "values ('[a-z_0-9]*', now(), '[^']*')" >> "$FAKE_NOTES" ;; esac

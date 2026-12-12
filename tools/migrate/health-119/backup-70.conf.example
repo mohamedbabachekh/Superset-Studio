@@ -1,0 +1,12 @@
+# SharpSight: where backup-superset-db.sh copies the nightly dumps (owner, 2026-12-12: SFTP, port 22, password).
+# On .119:  mkdir -p ~/.config/sharpsight && chmod 700 ~/.config/sharpsight
+#           cp backup-70.conf.example ~/.config/sharpsight/backup-70.conf && chmod 600 ~/.config/sharpsight/backup-70.conf
+# then fill in the user and password, and test:  ~/sharpsight-superset-devkit-20261016/backup-superset-db.sh --test
+# One KEY=value per line. The value is taken as written (one pair of surrounding quotes is removed); nothing in this
+# file is run as a shell command, so any character may be in the password. Never commit the filled-in file.
+BACKUP_70_HOST=10.99.177.70
+BACKUP_70_PORT=22
+BACKUP_70_USER=
+BACKUP_70_PASSWORD=
+# D:\BACKUPS\Superset as Windows OpenSSH names it
+BACKUP_70_DIR=/D:/BACKUPS/Superset

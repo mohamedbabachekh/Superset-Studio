@@ -1,0 +1,22 @@
+#!/bin/sh
+# fake sftp: .70's folder is $FAKE_ROOT; the password must come from SSH_ASKPASS, never from the arguments
+for a in "$@"; do case "$a" in *"$EXPECT_PW"*) [ -n "$EXPECT_PW" ] && { echo "PASSWORD ON THE COMMAND LINE" >&2; exit 99; } ;; esac; done
+echo "$*" >> "$FAKE_LOG"
+case " $* " in *" -b "*) mode=key ;; *) mode=pw ;; esac
+if [ $mode = pw ]; then
+  case " $* " in *"StrictHostKeyChecking=yes"*) ;; *) echo "no strict host key" >&2; exit 98 ;; esac
+  got=$("$SSH_ASKPASS")
+  [ "$got" = "$EXPECT_PW" ] || { echo "user@10.99.177.70: Permission denied (password)." >&2; exit 255; }
+fi
+cwd=/
+while IFS= read -r line; do
+  [ $mode = pw ] && echo "sftp> $line"
+  set -- $line
+  case "$1" in
+    cd) cwd=$2; mkdir -p "$FAKE_ROOT$cwd" ;;
+    put) cp "$2" "$FAKE_ROOT$cwd/$3" ;;
+    rename) mv "$FAKE_ROOT$cwd/$2" "$FAKE_ROOT$cwd/$3" ;;
+    rm) rm -f "$FAKE_ROOT$cwd/$2" ;;
+    ls) if [ "$2" = "-l" ]; then (cd "$FAKE_ROOT$cwd" && ls -l "$3" 2>/dev/null | awk '{print $1,$2,"u","g",$5,"Dec 12 12:00",$NF}'); else (cd "$FAKE_ROOT$cwd" && ls -1 $3 2>/dev/null); fi ;;
+  esac
+done

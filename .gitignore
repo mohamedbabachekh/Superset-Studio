@@ -48,3 +48,6 @@ exports/*
 # Python leftovers, when the engine's tests are run from a checkout.
 __pycache__/
 .pytest_cache/
+
+# the filled-in copy of tools/migrate/health-119/backup-70.conf.example holds a password: never committed
+backup-70.conf
