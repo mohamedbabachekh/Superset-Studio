@@ -7,10 +7,21 @@
 
 Runs inside the Superset container (it has SUPERSET_META_URI and SUPERSET_REDIS_URL), every 10 minutes from the host:
   */10 * * * * docker exec sharpsight-superset-devkit-superset-devkit-1 python /app/superset_home/health-sync.py >> ~/health-sync.log 2>&1
+
+NEVER LOCK THE PAGE OUT (2026-12-12). The Santé page reads these tables while this script writes them; until then
+it emptied two of them with TRUNCATE and rebuilt the snapshots with a plain REFRESH, and both take an ACCESS
+EXCLUSIVE lock held until commit. A page read that had one table and waited on the other closed a circle with this
+script, Postgres cancelled the read, and the page said « le serveur a répondu 500 » (14 times from 9 to 12 Dec,
+mostly at the first visit of the morning). The rules, held by test_no_lock_out.py:
+  · empty a table with DELETE (ROW EXCLUSIVE), never TRUNCATE; no LOCK TABLE, no DDL here;
+  · REFRESH MATERIALIZED VIEW CONCURRENTLY only (EXCLUSIVE, which lets readers through), each committed alone;
+  · one sync at a time on the whole server (the cron and the page both start it): a Postgres advisory lock;
+  · lock_timeout: a sync that has to wait for a lock gives up this round instead of queueing in front of readers.
 """
 import datetime as dt
 import json
 import os
+import sys
 import time
 
 import psycopg2
@@ -20,9 +31,15 @@ import redis
 t0 = time.time()
 r = redis.Redis.from_url(os.environ["SUPERSET_REDIS_URL"], decode_responses=True)
 uri = os.environ["SUPERSET_META_URI"].replace("postgresql+psycopg2://", "postgresql://")
-pg = psycopg2.connect(uri)
+pg = psycopg2.connect(uri, application_name="health-sync")
 pg.autocommit = False
 cur = pg.cursor()
+cur.execute("set lock_timeout = '10s'")
+cur.execute("select pg_try_advisory_lock(hashtext('sharpsight-health-sync'))")   # held until this process ends
+if not cur.fetchone()[0]:
+    print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} health-sync: another sync is running, nothing to do")
+    sys.exit(0)
+pg.commit()
 
 
 def ts(v):
@@ -118,9 +135,33 @@ n_o = cur.rowcount
 mark("opens", f"+{n_o}")
 pg.commit()
 # ── the error snapshots (platform-views.sql): the views behind them read 90 days of browser events ──
-for mv in ("health.chart_status_m", "health.dashboard_status_m"):
-    cur.execute(f"refresh materialized view {mv}")
-mark("errors", "snapshots refreshed")
+# CONCURRENTLY: the page keeps reading the previous snapshot while the new one is computed. It needs a unique index
+# (platform-views.sql creates it; made here too, so a snapshot rebuilt without it is not refreshed the old way).
+# Each snapshot is committed alone; one that fails keeps its previous content and the sync goes on.
+refreshed = []
+for mv, key in (("health.chart_status_m", "chart_id"), ("health.dashboard_status_m", "dashboard_id")):
+    try:
+        cur.execute("select 1 from pg_index where indrelid = %s::regclass and indisunique", (mv,))
+        if cur.fetchone() is None:
+            cur.execute(f"create unique index {mv.split('.')[1]}_key on {mv} ({key})")
+        cur.execute(f"refresh materialized view concurrently {mv}")
+        pg.commit()
+        refreshed.append(mv.split(".")[1])
+    except psycopg2.Error as e:
+        pg.rollback()
+        print(f"health-sync: {mv} kept as it was ({e.pgcode}: {str(e).strip()[:200]})", file=sys.stderr)
+mark("errors", f"snapshots refreshed: {', '.join(refreshed) or 'none'}")
+pg.commit()
+
+# ── Postgres deadlocks: the counter, and when it last went up (platform_checks.py turns it red for 24 h) ──
+cur.execute("select deadlocks from pg_stat_database where datname = current_database()")
+n_dl = int(cur.fetchone()[0] or 0)
+cur.execute("select info from health.sync_state where part = 'pg_deadlocks'")
+prev = cur.fetchone()
+prev_n, prev_at = (prev[0].split("|", 1) + [""])[:2] if prev and prev[0] else ("", "")
+if prev_n and prev_n.isdigit() and n_dl > int(prev_n):
+    prev_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")   # it went up since the last run
+mark("pg_deadlocks", f"{n_dl}|{prev_at}")
 pg.commit()
 
 # ── the server: one sample per run (the container shares the host's kernel: /proc shows the whole machine) ──

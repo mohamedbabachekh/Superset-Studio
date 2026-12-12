@@ -1139,7 +1139,14 @@ async function load() {
     followProgress();
     render();
     if (DATA.sync === 'started' && !load.again) { load.again = true; setTimeout(load, 9000); } else load.again = false;
+    load.fails = 0;
   } catch (err) {
+    // A passing server error must not blank the page: it asks again twice (3 s, then 9 s) and, when it already
+    // shows a reading, keeps it with a short note. Only a page with nothing to show says « Lecture impossible ».
+    load.fails = (load.fails || 0) + 1;
+    if (load.fails <= 2) { setTimeout(load, load.fails === 1 ? 3000 : 9000); }
+    if (DATA) { flash(`Mise à jour impossible (${err.message}) : la page garde la lecture précédente.`, true); return; }
+    if (load.fails <= 2) { root.replaceChildren(h('p', { class: 'ssh-loading' }, 'Lecture en cours…')); return; }
     root.replaceChildren(h('p', { class: 'ssh-loading' }, `Lecture impossible : ${err.message}.`));
   }
 }

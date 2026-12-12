@@ -58,11 +58,28 @@ def install(app) -> None:  # noqa: ANN001
     app.jinja_loader = jinja2.ChoiceLoader([app.jinja_loader, jinja2.FileSystemLoader(str(HERE / "templates"))])
     bp = Blueprint("sharpsight_health", __name__, url_prefix="/sharpsight/sante")
 
+    # Postgres errors that say « try again », not « this is wrong »: deadlock, lock wait cut short, serialization.
+    # health-sync.py takes no lock that can close a circle with a read (2026-12-12), but a read must never turn a
+    # passing lock into a 500 for whoever opened the page: it waits a moment and reads again, three times at most.
+    RETRY = {"40P01", "55P03", "40001"}
+
     def rows(sql: str, **params) -> list[dict]:
-        res = db.session.execute(text(sql), params)
-        out = [{k: _json(v) for k, v in r._mapping.items()} for r in res]
-        db.session.rollback()          # read-only: end the transaction, keep no lock
-        return out
+        import time as _time
+        from sqlalchemy.exc import DBAPIError
+        for attempt in range(3):
+            try:
+                res = db.session.execute(text(sql), params)
+                out = [{k: _json(v) for k, v in r._mapping.items()} for r in res]
+                db.session.rollback()          # read-only: end the transaction, keep no lock
+                return out
+            except DBAPIError as e:
+                db.session.rollback()
+                code = getattr(getattr(e, "orig", None), "pgcode", None)
+                if code not in RETRY or attempt == 2:
+                    raise
+                log.warning("sharpsight_health: read %s (%s), reading again", code, sql.split()[0:6])
+                _time.sleep(0.5 * (attempt + 1))
+        return []
 
     def guard():
         if not getattr(current_user, "is_authenticated", False):

@@ -45,6 +45,10 @@ drop view if exists health.platform_kpi, health.platform_dashboard, health.platf
 drop materialized view if exists health.dashboard_status_m, health.chart_status_m cascade;
 create materialized view health.chart_status_m as select * from health.chart_status;
 create materialized view health.dashboard_status_m as select * from health.dashboard_status;
+-- one row per chart / per dashboard: the unique keys let health-sync.py refresh them CONCURRENTLY, so the page is
+-- never locked out while a snapshot is rebuilt (2026-12-12, « deadlock detected » → 500 on the Santé page)
+create unique index chart_status_m_key on health.chart_status_m (chart_id);
+create unique index dashboard_status_m_key on health.dashboard_status_m (dashboard_id);
 grant select on health.chart_status_m, health.dashboard_status_m to superset_health;
 
 -- UTC (logs) → Moroccan time

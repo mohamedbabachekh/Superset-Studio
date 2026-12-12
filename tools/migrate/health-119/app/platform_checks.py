@@ -442,6 +442,26 @@ def health_extras(app, conn) -> dict:  # noqa: ANN001,C901
     check("sync", "Relevés du serveur toutes les 10 minutes", "good" if not gaps else "warn",
           "Historique continu sur 24 h." if not gaps else f"{gaps} trou(s) de plus de 25 min sur 24 h : les relevés ne se font que quand quelqu’un ouvre la page.",
           None if not gaps else "Ajouter la tâche cron de health-sync sur .119 (toutes les 10 minutes).")
+    # 5b. Postgres deadlocks (health-sync.py keeps the counter and when it last went up). 14 from 9 to 12 Dec 2026, all
+    # the same one: the sync's TRUNCATE against the page's read, the page answered 500. Red for 24 h after a new one.
+    dl = rows(conn, "select info from health.sync_state where part = 'pg_deadlocks'")
+    if dl and dl[0]["info"]:
+        n, _, last = dl[0]["info"].partition("|")
+        hours = None
+        if last:
+            hours = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(last)).total_seconds() / 3600
+        recent = hours is not None and hours < 24
+        check("deadlocks", "Base Superset sans blocage mutuel (deadlock)", "crit" if recent else "good",
+              (f"Postgres a annulé une requête pour blocage mutuel il y a {hours:.0f} h ({n} depuis le dernier redémarrage de la base). "
+               "La requête annulée répond 500 à son auteur (page, graphique ou rafraîchissement)." if recent else
+               f"Aucun nouveau blocage mutuel{f' depuis {hours / 24:.0f} j' if hours is not None else ''} "
+               f"({n} au compteur de Postgres, tous antérieurs)."),
+              ("docker compose logs devkit-db | grep -A8 'deadlock detected' : les deux requêtes en cause y sont nommées. "
+               "Une écriture qui prend un verrou exclusif (vidage de table, instantané rafraîchi sans CONCURRENTLY, verrou explicite, DDL) sur une table "
+               "que la page lit en est la cause habituelle." if recent else None))
+    else:
+        check("deadlocks", "Base Superset sans blocage mutuel (deadlock)", "warn",
+              "Compteur pas encore relevé : health-sync.py (version du 2026-12-12) ne tourne pas encore.")
     # 6. the request journal
     jl = rows(conn, "select extract(epoch from now() - max(at)) as s from health.audit_event")[0]["s"]
     check("journal", "Journal des connexions et des requêtes", "good" if jl is not None and jl < 1800 else "warn",
