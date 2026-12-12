@@ -7,7 +7,7 @@ D=$(cd "$(dirname "$0")" && pwd); PATH="$D/bin:$PATH"; export PATH
 chmod +x "$D/bin/"*
 pass=0; fail=0
 check() { if [ "$1" = "$2" ]; then pass=$((pass+1)); echo "PASS  $3"; else fail=$((fail+1)); echo "FAIL  $3 (got: $1, want: $2)"; fi; }
-setup() { rm -rf "$D/w"; mkdir -p "$D/w/root" "$D/w/kit"; cp "$D/../backup-superset-db.sh" "$D/w/kit/"; export FAKE_ROOT="$D/w/root" FAKE_LOG="$D/w/sftp.log" FAKE_NOTES="$D/w/notes"; : > "$FAKE_LOG"; : > "$FAKE_NOTES"; }
+setup() { rm -rf "$D/w"; mkdir -p "$D/w/root" "$D/w/kit"; cp "$D/../backup-superset-db.sh" "$D/../backup-lib.sh" "$D/w/kit/"; export FAKE_ROOT="$D/w/root" FAKE_LOG="$D/w/sftp.log" FAKE_NOTES="$D/w/notes"; : > "$FAKE_LOG"; : > "$FAKE_NOTES"; }
 conf() { printf '%s\n' "$@" > "$D/w/conf"; chmod 600 "$D/w/conf"; export BACKUP_CONF="$D/w/conf"; }
 
 # 1. a password with every awkward character, in double quotes in the file
