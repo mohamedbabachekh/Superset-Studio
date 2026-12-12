@@ -26,6 +26,7 @@
 # Make one without copying it:  backup-full.sh --local
 set -eu
 cd "$(dirname "$0")"
+export P="${P:-}"     # the compose files read $P; empty unless set
 . ./backup-lib.sh
 KEEP_REMOTE=${KIT_KEEP_REMOTE:-14}
 KEEP_LOCAL=1
@@ -111,7 +112,7 @@ tar -C "$W/.secrets" -czf - . | KIT_PASS="$KIT_PASS" openssl enc -aes-256-cbc -p
 KIT_PASS="$KIT_PASS" openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:KIT_PASS -in "$W/secrets.tar.gz.enc" |
   tar -tzf - > "$W/secrets.list" || fail "relecture des secrets"
 rm -rf "$W/.secrets"
-sed 's#^\./##' "$W/secrets.list" | grep -v '/$' | grep -v '^\.$' > "$W/SECRETS-CONTENTS.txt"; rm -f "$W/secrets.list"
+sed 's#^\./##' "$W/secrets.list" | grep -v '/$' | grep -v '^\.\{0,1\}$' > "$W/SECRETS-CONTENTS.txt"; rm -f "$W/secrets.list"
 
 # 7. how to rebuild, and what is inside
 cp kit-restore/RESTORE.sh kit-restore/README-RESTORE.txt "$W/"; chmod 755 "$W/RESTORE.sh"

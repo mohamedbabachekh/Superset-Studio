@@ -13,6 +13,7 @@
 # datasets, connections, users, roles, tags, saved queries, cached results, the maps) and exits 1 on any difference.
 set -euo pipefail
 umask 077
+export P="${P:-}"     # the compose files read $P; empty unless set
 KIT=$(cd "$(dirname "$0")" && pwd)
 DRILL=0 KEEP=0 YES=0 TARGET="" PROJECT=""
 while [ $# -gt 0 ]; do
@@ -58,7 +59,17 @@ fi
 step "1. secrets"
 if [ -z "${KIT_PASSPHRASE:-}" ]; then read -r -s -p "  passphrase of the secrets: " KIT_PASSPHRASE; echo; fi
 SEC=$(mktemp -d); chmod 700 "$SEC"
-cleanup() { rm -rf "$SEC"; }
+cleanup() {
+  rc=$?
+  rm -rf "$SEC"
+  # a drill that stops half-way removes what it made too (unless --keep): never a stray copy beside the platform
+  if [ $DRILL = 1 ] && [ $KEEP = 0 ] && [ $rc != 0 ] && [ -d "$TARGET" ]; then
+    (cd "$TARGET" && $DC down -v --remove-orphans >/dev/null 2>&1) || true
+    for v in $(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT"); do docker volume rm "$v" >/dev/null 2>&1 || true; done
+    rm -rf "$TARGET"; rmdir "$(dirname "$TARGET")" 2>/dev/null || true
+    echo "  drill stopped: what it made is removed"
+  fi
+}
 trap cleanup EXIT
 KIT_PASSPHRASE="$KIT_PASSPHRASE" openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:KIT_PASSPHRASE \
   -in "$KIT/secrets.tar.gz.enc" | tar -xzf - -C "$SEC" || die "wrong passphrase, or secrets damaged"
@@ -75,7 +86,8 @@ done < "$KIT/images/IMAGES.txt"
 step "3. the kit's folder"
 mkdir -p "$TARGET"
 tar -xzf "$KIT/project/project.tar.gz" -C "$TARGET"
-cp -p "$SEC/project/"* "$TARGET/"
+cp -a "$SEC/project/." "$TARGET/"          # with the dot files: .env first of all (a drill found it missing)
+[ -s "$TARGET/.env" ] || die "the secrets hold no .env"
 chmod 600 "$TARGET"/.env* "$TARGET"/cem.env* 2>/dev/null || true
 mkdir -p "$TARGET/backups"
 cd "$TARGET"
