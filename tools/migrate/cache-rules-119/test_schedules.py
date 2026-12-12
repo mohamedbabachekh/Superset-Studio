@@ -170,3 +170,28 @@ def test_weekly_and_monthly_requests_are_dropped_last():
     r.max_entries = 2
     kept = r.load()
     assert "monthly" in kept and len(kept) == 2
+
+
+# ── the tag removed: back to the daily 07:00 (owner, 2026-12-12) ──
+def test_removing_the_weekly_tag_brings_back_the_daily_0700_run():
+    r = refresher({1: WEEKLY})
+    _read(r, "fp", at(2026, 12, 14, 13, 5))                              # Monday's weekly run
+    r.dashboards[1]["schedule"] = r.default                              # the tag is removed on Wednesday 15:00
+    sched = r.schedule_of(ORACLE)
+    assert sched == r.daily
+    assert r.due("fp", sched, at(2026, 12, 16, 15)) == "daily run"
+    assert r.past_cutoff(ORACLE, sched, at(2026, 12, 16, 15))           # after 12:00: it waits for the morning
+    assert r.due("fp", sched, at(2026, 12, 17, 7, 1)) == "daily run"
+    assert not r.past_cutoff(ORACLE, sched, at(2026, 12, 17, 7, 1))     # Thursday 07:00: re-queried
+    _read(r, "fp", at(2026, 12, 17, 7, 5))
+    assert r.due("fp", sched, at(2026, 12, 17, 15)) is None
+    assert r.due("fp", sched, at(2026, 12, 18, 7, 1)) == "daily run"    # and every morning after
+
+
+def test_removing_the_tag_in_the_morning_requeries_at_once():
+    r = refresher({1: WEEKLY})
+    _read(r, "fp", at(2026, 12, 14, 13, 5))
+    r.dashboards[1]["schedule"] = r.default                              # removed Wednesday 09:00
+    sched = r.schedule_of(ORACLE)
+    assert r.due("fp", sched, at(2026, 12, 16, 9)) == "daily run"
+    assert not r.past_cutoff(ORACLE, sched, at(2026, 12, 16, 9))

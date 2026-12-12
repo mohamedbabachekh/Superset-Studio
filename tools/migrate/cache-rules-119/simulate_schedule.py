@@ -93,6 +93,8 @@ def main() -> int:  # noqa: C901
     ap.add_argument("--days", type=float, default=11)
     ap.add_argument("--step-min", type=int, default=30)
     ap.add_argument("--evict", action="append", default=[], help="« YYYY-MM-DD HH:MM »: Redis loses the results")
+    ap.add_argument("--tag-change", action="append", default=[],
+                    help="« YYYY-MM-DD HH:MM=monthly »: the tag changes then; « …=» removes it (the default 07:00)")
     ap.add_argument("--readers", default="mon,tue,wed,thu,fri@09:30", help="when someone opens the dashboard")
     ap.add_argument("--superset-ttl", type=int, default=900)
     ap.add_argument("--verbose", action="store_true", help="print the refresher's log too")
@@ -164,8 +166,10 @@ def main() -> int:  # noqa: C901
         sys.exit(f"tag not understood: refresh:{a.tag}")
     title = f"dashboard {dash}"
 
+    current = {"sched": sched_tag}
+
     def read_schedules():
-        r.dashboards = {dash: {"title": title, "schedule": sched_tag, "bad": []}}
+        r.dashboards = {dash: {"title": title, "schedule": current["sched"], "bad": []}}
         r.schedules_read = SIM["now"]
 
     # the same request gives Superset the same key: the keys a request already has, else one derived from its query
@@ -201,6 +205,7 @@ def main() -> int:  # noqa: C901
     reader_dows = {d._DOW[x.strip()[:3]] for x in reader_days.split(",")}
     rh, rm = map(int, reader_at.split(":"))
     evicts = sorted(when(x) for x in a.evict)
+    changes = sorted((when(x.split("=", 1)[0]), x.split("=", 1)[1].strip()) for x in a.tag_change)
     step = a.step_min * 60
     end = SIM["now"] + a.days * 86400
     day = lambda t: _dt.datetime.fromtimestamp(t).astimezone().strftime("%a %d %b")  # noqa: E731
@@ -226,6 +231,12 @@ def main() -> int:  # noqa: C901
             n = sum(store.delete(k) for k in list(store.scan_iter(d.DATA_PREFIX + "*")))
             row["readers"] += f" [Redis lost {n} results]"
             evicts.remove(ev)
+        for ch in [c for c in changes if c[0] <= t]:
+            new, bad = d.parse_schedule([ch[1]], "tag") if ch[1] else (r.default, [])
+            current["sched"] = new
+            r.schedules_read = 0                     # the refresher reads the tags again at its next pass (≤ 2 min)
+            row["readers"] += f" [tag now refresh:{ch[1] or '(removed)'} → {d.fr_label(new)}]"
+            changes.remove(ch)
         before = len(queries)
         r.pass_once()
         try:
