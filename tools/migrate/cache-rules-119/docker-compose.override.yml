@@ -205,15 +205,26 @@ services:
   # of the server must not empty it. A snapshot every 15 minutes when something changed.
   devkit-redis:
     cgroup_parent: sharpsight.slice
-    command: !override ["redis-server", "--save", "900 1", "--appendonly", "no", "--dir", "/data",
-                        "--maxmemory", "${DEVKIT_REDIS_MAXMEMORY:-1gb}", "--maxmemory-policy", "allkeys-lru",
-                        "--requirepass", "${DEVKIT_REDIS_PASSWORD:?set DEVKIT_REDIS_PASSWORD in .env}"]
     # A6 (2026-12-10): a password (Superset keeps Python objects here: writing to Redis = running code in Superset).
-    # REDISCLI_AUTH lets redis-cli inside this container authenticate by itself (healthcheck, operators).
-    environment:
-      REDISCLI_AUTH: "${DEVKIT_REDIS_PASSWORD}"
+    # 2026-12-12 (owner): the password is no longer on the command line nor in this container's environment (both
+    # showed in `docker inspect` and `ps`). It comes from .env as a Compose secret (/run/secrets/redis_password),
+    # is written at start into a file only the redis user can read (mode 600), and Redis reads it from there.
+    # `rcli` = redis-cli with the password, for the health check, the backup and operators:
+    #   docker compose exec devkit-redis rcli INFO memory
+    secrets: [redis_password]
+    command: !override
+      - sh
+      - -c
+      - |
+        umask 077
+        printf 'requirepass %s\n' "$$(cat /run/secrets/redis_password)" > /tmp/redis-auth.conf
+        chown redis:redis /tmp/redis-auth.conf
+        printf '#!/bin/sh\nREDISCLI_AUTH="$$(cat /run/secrets/redis_password)" exec redis-cli "$$@"\n' > /usr/local/bin/rcli
+        chmod 755 /usr/local/bin/rcli
+        exec docker-entrypoint.sh redis-server /tmp/redis-auth.conf --save "900 1" --appendonly no --dir /data --maxmemory "${DEVKIT_REDIS_MAXMEMORY:-1gb}" --maxmemory-policy allkeys-lru
+    environment: !reset {}
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      test: ["CMD-SHELL", "rcli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 30
@@ -233,3 +244,7 @@ services:
 
 volumes:
   devkit-redis-data:
+
+secrets:
+  redis_password:
+    environment: DEVKIT_REDIS_PASSWORD     # from .env, as before

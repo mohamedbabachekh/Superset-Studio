@@ -77,9 +77,10 @@ SQL
 log "databases: $(echo $dbs | wc -w) ($(du -sh "$W/db" | cut -f1)); $(tr '\n' ' ' < "$W/db/COUNTS.txt")"
 
 # 3. volumes (not the database's: its dumps are above). Redis is saved to its file first: the cache comes back whole
-docker compose exec -T devkit-redis sh -c 'before=$(redis-cli LASTSAVE); redis-cli BGSAVE >/dev/null; i=0
-  while [ "$(redis-cli LASTSAVE)" = "$before" ] && [ $i -lt 120 ]; do sleep 1; i=$((i+1)); done; [ $i -lt 120 ]' || fail "redis BGSAVE"
-echo "$(docker compose exec -T devkit-redis redis-cli DBSIZE | tr -d '\r')" > "$W/volumes/REDIS_KEYS.txt"
+# (rcli = redis-cli with the password from /run/secrets, since 2026-12-12)
+docker compose exec -T devkit-redis sh -c 'before=$(rcli LASTSAVE); rcli BGSAVE >/dev/null; i=0
+  while [ "$(rcli LASTSAVE)" = "$before" ] && [ $i -lt 120 ]; do sleep 1; i=$((i+1)); done; [ $i -lt 120 ]' || fail "redis BGSAVE"
+echo "$(docker compose exec -T devkit-redis rcli DBSIZE | tr -d '\r')" > "$W/volumes/REDIS_KEYS.txt"
 for v in $(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT"); do
   short=$(docker volume inspect -f '{{index .Labels "com.docker.compose.volume"}}' "$v")
   case "$short" in

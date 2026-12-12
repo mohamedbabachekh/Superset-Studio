@@ -212,6 +212,51 @@ def is_daily(dataset_id: int | None) -> bool:
     return daily
 
 
+_CONN_CACHE: dict[int, tuple[str, float]] = {}
+
+
+def conn_name(dataset_id: int | None) -> str:
+    """The lower-case name of this dataset's connection (« cem », « oracle new »…), '' when unknown. Kept five minutes."""
+    if dataset_id is None:
+        return ""
+    hit = _CONN_CACHE.get(dataset_id)
+    if hit and time.time() - hit[1] < 300:
+        return hit[0]
+    try:
+        from superset.connectors.sqla.models import SqlaTable
+        from superset.extensions import db
+        ds = db.session.get(SqlaTable, dataset_id)
+        name = ((ds.database.database_name if ds and ds.database else "") or "").lower()
+    except Exception:  # noqa: BLE001 — the message falls back to the default time
+        name = ""
+    _CONN_CACHE[dataset_id] = (name, time.time())
+    return name
+
+
+_JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+
+
+def fill_words(value: object, now: float | None = None) -> str | None:
+    """When a view not yet in the cache will be filled, in French, from the refresher's « fill » of its dashboard
+    (owner, 2026-12-12: the message said 07:00 even when a tag fills the view at another time):
+    a timestamp → « aujourd'hui à 18:00 », « demain à 07:00 », « lundi 14/12 à 13:00 »;
+    « soon » → « dans quelques minutes »; « off » → None (not filled by the schedule)."""
+    if value == "soon":
+        return "dans quelques minutes"
+    if value == "off" or not isinstance(value, (int, float)):
+        return None
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(os.environ.get("DEVKIT_TZ", "Africa/Casablanca"))
+    when = dt.datetime.fromtimestamp(value, tz)
+    today = dt.datetime.fromtimestamp(now if now is not None else time.time(), tz).date()
+    hm = when.strftime("%H:%M")
+    if when.date() == today:
+        return f"aujourd'hui à {hm}"
+    if when.date() == today + dt.timedelta(days=1):
+        return f"demain à {hm}"
+    return f"{_JOURS[when.weekday()]} {when:%d/%m} à {hm}"
+
+
 # D1 (owner, 2026-12-10): a chart on one of these backends that is not in the cache is answered from its source at
 # once (its queries take seconds) instead of « pas encore en cache » until 07:00; the result is then kept like the
 # others (KEEP_DATA_S) and refreshed by the 07:00 run. Oracle and the CEM (« yacht », CEM live included) never.
@@ -354,6 +399,29 @@ def install(app) -> None:  # noqa: ANN001
             pass
 
     @app.before_request
+    def _not_cached_message(dash: int, dataset_id: int | None, daily: bool) -> str:
+        """The refusal's words, with WHEN this view will be filled: the refresher writes, per dashboard, the next
+        fill of a new Oracle view, of a new view on each one-at-a-time connection (the CEM) and of the others."""
+        when = None
+        try:
+            row = json.loads(store.hget(DASHBOARDS_KEY, str(dash)) or "{}")
+            fill = row.get("fill") or {}
+            conn = conn_name(dataset_id)
+            if daily and conn in DAILY_CONNECTIONS:
+                value = (fill.get("conn") or {}).get(conn)
+            else:
+                value = fill.get("daily") if daily else fill.get("other")
+            if value == "off":
+                return ("Données pas encore en cache : ce tableau de bord n'est pas rafraîchi automatiquement "
+                        "(refresh:off). Demandez à un administrateur de le rafraîchir. Les tableaux de bord sont lus "
+                        "uniquement depuis le cache.")
+            when = fill_words(value)
+        except Exception:  # noqa: BLE001 — the words fall back to the default time
+            when = None
+        when = when or f"au prochain rafraîchissement ({os.environ.get('DEVKIT_REFRESH_AT', '07:00')})"
+        return (f"Données pas encore en cache : ce graphique sera rempli {when}. Les tableaux de bord sont lus "
+                "uniquement depuis le cache.")
+
     def _cache_only():  # noqa: ANN202
         """Dashboards are read from the cache only (owner, 2026-12-08): for anyone but DEVKIT_FORCE_USERS, a
         dashboard's chart request never reaches a database. Its « force » is dropped, whatever the source; a result
@@ -389,9 +457,7 @@ def install(app) -> None:  # noqa: ANN001
                 entry = {"kind": "data", "path": request.path, "args": args, "body": rec,
                          "daily": is_daily(_datasource_of(rec, rec.get("form_data"))), "seen": int(time.time()), "dash": dash}
                 store.hset(REQUESTS_KEY, _fingerprint("data", [entry["path"], rec, None]), json.dumps(entry))
-                msg = ("Données pas encore en cache : ce graphique sera rempli au rafraîchissement de "
-                       f"{os.environ.get('DEVKIT_REFRESH_AT', '07:00')}. Les tableaux de bord sont lus uniquement "
-                       "depuis le cache.")
+                msg = _not_cached_message(dash, _datasource_of(rec, rec.get("form_data")), entry["daily"])
                 return jsonify({"message": msg, "errors": [{"message": msg, "error_type": "GENERIC_BACKEND_ERROR",
                                                             "level": "warning", "extra": {}}]}), 422
             if path.startswith("/superset/explore_json") and request.args.get("force") == "true":
@@ -1752,6 +1818,25 @@ class Refresher:
         # B6: the hourly key check after the pass, not before: at 07:00 it held the first query back
         self.check_keys(entries)
 
+    def fill_time(self, dash: int, daily: bool, conn: str | None, now: float) -> object:
+        """When a request NEVER filled yet, on this dashboard and this kind of source, will be filled by the
+        scheduled pass (what Superset's refusal message says): a timestamp, « soon » (an interval: the next pass,
+        within a minute) or « off ». Mirrors due(): a new daily-source view on a weekly/monthly dashboard is filled
+        by the next morning run (catch-up), otherwise at the next time of its schedule."""
+        sched = self.schedule_of({"dash": dash, "daily": daily, "daily_conn": conn})
+        if sched.off:
+            return "off"
+        t = dt.datetime.fromtimestamp(now).astimezone()
+        if periodic(sched) and self.daily:      # due()'s catch-up applies to every source of such a dashboard
+            # whichever comes first: the next morning run (catch-up) or the dashboard's own day (its daily run)
+            options = [s for s in (_slot(self.daily.at, t, forward=True), _slot(sched.at, t, forward=True)) if s]
+            nxt = min(options) if options else None
+        elif sched.at:
+            nxt = _slot(sched.at, t, forward=True)
+        else:
+            return "soon"
+        return nxt.timestamp() if nxt else None
+
     def summarise(self, entries: dict[str, dict], now: float) -> None:
         per: dict[int, dict] = {}
         for fp, e in entries.items():
@@ -1778,7 +1863,10 @@ class Refresher:
             rows[str(i)] = json.dumps({"title": info["title"], "schedule": sched.text(), "label": label,
                                        "source": sched.source,
                                        "charts": d["charts"], "cached": d["cached"], "data_from": d["oldest"],
-                                       "next": nxt, "failed": d["failed"], "error": d["error"]})
+                                       "next": nxt, "failed": d["failed"], "error": d["error"],
+                                       "fill": {"daily": self.fill_time(i, True, None, now),
+                                                "conn": {c: self.fill_time(i, True, c, now) for c in self.daily_conn},
+                                                "other": self.fill_time(i, False, None, now)}})
         pipe = self.store.pipeline()
         pipe.delete(DASHBOARDS_KEY)
         if rows:

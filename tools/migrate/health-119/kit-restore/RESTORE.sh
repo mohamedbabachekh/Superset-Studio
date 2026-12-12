@@ -210,7 +210,7 @@ while read -r what n <&3; do
   got=$(psql_ "-d superset -Atc 'select count(*) from $(table_of "$what")'")
   check "$what" "$got" "$n"
 done 3< "$KIT/db/COUNTS.txt"
-want=$(cat "$KIT/volumes/REDIS_KEYS.txt"); got=$($DC exec -T devkit-redis redis-cli DBSIZE | tr -d '\r')
+want=$(cat "$KIT/volumes/REDIS_KEYS.txt"); got=$($DC exec -T devkit-redis sh -c 'if command -v rcli >/dev/null; then exec rcli DBSIZE; else exec redis-cli DBSIZE; fi' </dev/null | tr -d '\r')   # rcli since 2026-12-12; older kits: redis-cli
 check "cached results (Redis keys, ≥ 98 % of the kit's)" "$([ "$got" -ge $((want * 98 / 100)) ] && echo yes || echo "$got of $want")" yes
 hc=$($DC exec -T superset-devkit python -c "import urllib.request as u; print(u.urlopen('http://localhost:8088/health').read().decode())" 2>&1 </dev/null) || true
 check "Superset answers" "$(echo "$hc" | tail -1 | cut -c1-160)" OK
