@@ -43,7 +43,7 @@ for k, v in dashes.items():
     d = json.loads(v)
     rows.append((int(k), d.get("title"), d.get("schedule"), d.get("source"), d.get("charts"), d.get("cached"),
                  ts(d.get("data_from")), ts(d.get("next")), d.get("failed"), d.get("error")))
-cur.execute("truncate health.refresh_dashboard")
+cur.execute("delete from health.refresh_dashboard")
 psycopg2.extras.execute_values(cur, "insert into health.refresh_dashboard values %s", rows)
 
 reqs = r.hgetall("devkit_refresh:requests")
@@ -74,7 +74,7 @@ for fp, v in reqs.items():
         sid = dsid = None
     rows.append((fp, e.get("dash"), sid, dsid, bool(e.get("daily")), ts(e.get("seen")), ts(st.get("read_at")),
                  ts(st.get("failed_at")), st.get("fails") or 0, (st.get("error") or None) and str(st["error"])[:1000]))
-cur.execute("truncate health.refresh_request")
+cur.execute("delete from health.refresh_request")
 psycopg2.extras.execute_values(cur, "insert into health.refresh_request values %s", rows)
 mark("refresher", f"{len(dashes) - 1} dashboards, {len(rows)} requests")
 pg.commit()
