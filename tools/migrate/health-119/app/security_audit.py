@@ -198,7 +198,9 @@ def _purge() -> None:
 
 _blocks: set[str] = set()
 _blocks_at = 0.0
-IDLE_S = float(os.environ.get("SHARPSIGHT_IDLE_HOURS", "12")) * 3600
+# Idle sign-out = the login's own life (owner, 2026-12-12: « 7 days »; DEVKIT_SESSION_DAYS in superset_config.py).
+# It was 12 h: every morning it closed the session the 7-day cookie kept, and people signed in again each day.
+IDLE_S = float(os.environ.get("SHARPSIGHT_IDLE_HOURS", str(24 * float(os.environ.get("DEVKIT_SESSION_DAYS", "7"))))) * 3600
 EXEMPT_ACCOUNTS = set(os.environ.get("SHARPSIGHT_SERVICE_ACCOUNTS",
                                      "devkit-refresh,cloud-export,sharpsight-reader,sharpsight-prod-reader").split(","))
 

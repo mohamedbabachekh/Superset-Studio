@@ -334,6 +334,8 @@ select (select count(*) from health.platform_open where in_7d) as opens_7d,
        (select count(*) from health.refresh_request) as refresh_requests,
        (select round(extract(epoch from now() - min(data_from)) / 3600) from health.refresh_dashboard where source = 'daily') as oracle_data_age_h,
        (select count(*) from health.dashboard_status_m where state_rank = 1) as dashboards_to_fix,
-       (select health.local(min(at)) from health.sync_state) as synced_at;
+       -- the parts health-sync.py writes (not the backup's or the Oracle landing's lines: 2026-12-13)
+       (select health.local(min(at)) from health.sync_state
+         where part in ('refresher', 'queries', 'opens', 'errors', 'server')) as synced_at;
 
 commit;

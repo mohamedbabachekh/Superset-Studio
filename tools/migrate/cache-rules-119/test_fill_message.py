@@ -96,3 +96,28 @@ def test_every_request_hook_takes_no_argument():
     for fn, dec, nargs in hooks:
         want = 1 if dec.startswith("app.after_request") else 0
         assert nargs == want, f"{fn} under @{dec} takes {nargs} argument(s)"
+
+
+# ── « En retard » on SharpSight ▸ Santé (2026-12-13) ──
+def test_pending_only_while_the_run_still_owes_it():
+    from test_schedules import ORACLE, _read
+    r = refresher({})
+    r.default = d.Schedule(0, ("07:00",), "default")
+    e = dict(ORACLE, dash=1, seen=at(2026, 12, 13, 9))
+    _read(r, "fp", at(2026, 12, 12, 7, 30))                         # yesterday's data
+    assert r.pending_since("fp", e, at(2026, 12, 13, 9, 30)) == at(2026, 12, 13, 7)   # owed since 07:00 today
+    _read(r, "fp", at(2026, 12, 13, 7, 20))                         # read this morning
+    assert r.pending_since("fp", e, at(2026, 12, 13, 9, 30)) is None
+    old = dict(e, seen=at(2026, 11, 1))                             # B3: not opened for 6 weeks: left on its data
+    _read(r, "fp", at(2026, 12, 12, 7, 30))
+    assert r.pending_since("fp", old, at(2026, 12, 13, 9, 30)) is None
+    new = dict(e, seen=at(2026, 12, 13, 10))                        # recorded after 07:00: owed by tomorrow's run
+    r.state.pop("fp")
+    assert r.pending_since("fp", new, at(2026, 12, 13, 10, 5)) is None
+
+
+def test_request_hooks_and_summary_call_compile():
+    import ast
+    src = (Path(__file__).resolve().parent / "devkit_refresh.py").read_text(encoding="utf-8")
+    ast.parse(src)
+    assert "self.summarise(entries, time.time())" in src

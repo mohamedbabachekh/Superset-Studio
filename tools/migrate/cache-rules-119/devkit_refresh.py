@@ -1794,6 +1794,13 @@ class Refresher:
                     if p["done"] + p["failed"] >= p["total"]:
                         p.update(state="done", finished=time.time())
                     self.store.hset(PROGRESS_KEY, str(e["dash"]), json.dumps(p))
+                # Santé reads the summary: refreshed during a long run too, not only at its end (a morning run
+                # waits for the CEM's one-at-a-time queries until noon; 2026-12-13 every dashboard looked late)
+                if time.time() - getattr(self, "summarised_at", 0) > 120:
+                    try:
+                        self.summarise(entries, time.time())
+                    except Exception as exc:  # noqa: BLE001 — the run goes on; the summary is written at its end
+                        _log(f"summary during the run failed: {exc}")
 
             if self.daily and any(why == "daily run" and not periodic(s) for _, _, why, s in todo):
                 last = _slot(self.daily.at, dt.datetime.now().astimezone(), forward=False)
@@ -1837,11 +1844,36 @@ class Refresher:
             return "soon"
         return nxt.timestamp() if nxt else None
 
+    def pending_since(self, fp: str, e: dict, now: float) -> float | None:
+        """When this request's current run began, if the run still owes it a read (else None): its schedule's last
+        time has passed, it was recorded before that time and not read since, it has not failed for good, and B3
+        does not leave it on its last result. SharpSight ▸ Santé calls a dashboard « En retard » one hour after
+        that time (2026-12-13: during a long morning run every dashboard showed late, done or not)."""
+        sched = self.schedule_of(e)
+        if sched.off or not sched.at:
+            return None
+        last = _slot(sched.at, dt.datetime.fromtimestamp(now).astimezone(), forward=False)
+        if not last:
+            return None
+        st = self.state.get(fp) or {}
+        ref = st.get("read_at") or st.get("new_at") or e.get("seen") or 0
+        if ref >= last.timestamp():
+            return None
+        if st.get("fails", 0) >= DAILY_TRIES and (st.get("failed_at") or 0) >= last.timestamp():
+            return None
+        if e.get("daily") and st.get("read_at") and not self.wanted(fp, e, sched):
+            return None
+        return last.timestamp()
+
     def summarise(self, entries: dict[str, dict], now: float) -> None:
+        self.summarised_at = time.time()
         per: dict[int, dict] = {}
         for fp, e in entries.items():
             st = self.state.get(fp, {})
             d = per.setdefault(e["dash"], {"charts": 0, "cached": 0, "oldest": None, "failed": 0, "error": None})
+            owed = self.pending_since(fp, e, now)
+            if owed is not None:
+                d["owed"] = min(d.get("owed") or owed, owed)
             if e.get("daily") and (self.daily or self.one_at_a_time(e)) and not d.get("daily"):
                 d["daily"], d["sched"] = True, self.schedule_of(e)
             d["charts"] += 1
@@ -1856,7 +1888,8 @@ class Refresher:
         for i, info in self.dashboards.items():
             sched = per[i]["sched"] if per.get(i, {}).get("daily") else info["schedule"]
             d = per.get(i, {"charts": 0, "cached": 0, "oldest": None, "failed": 0, "error": None})
-            nxt = next_refresh(sched, d["oldest"] or now, now) if d["charts"] else None
+            # still owed by the current run: « next » stays that run's time (late one hour after it); else the next run
+            nxt = d.get("owed") or (next_refresh(sched, d["oldest"] or now, now) if d["charts"] else None)
             label = fr_label(sched) + {"daily": " (Oracle/CEM)", "tag": " (étiquette)"}.get(sched.source, "")
             if info.get("bad"):
                 label += " — étiquette ignorée : " + ", ".join(info["bad"])

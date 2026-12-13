@@ -23,6 +23,7 @@ SYNC = os.environ.get("SHARPSIGHT_HEALTH_SYNC", "/app/superset_home/health-sync.
 NAME, LABEL, HREF, CATEGORY = "Platform health", "Santé de la plateforme", "/sharpsight/sante/", "SharpSight"
 SEC_NAME, SEC_LABEL, SEC_HREF = "Platform security", "Sécurité et connexions", "/sharpsight/sante/securite/"
 ASSETS = {"health.js": "text/javascript", "health.css": "text/css"}
+SYNC_PARTS = "('refresher', 'queries', 'opens', 'errors', 'server')"   # what health-sync.py writes each run
 
 
 def _json(v):
@@ -105,7 +106,9 @@ def install(app) -> None:  # noqa: ANN001
     def fresh_copy() -> str:
         """When the copy is older than 5 minutes, start health-sync.py beside the request (it takes ~6 s): the
         page shows what it has at once and asks again a few seconds later."""
-        age = rows("select extract(epoch from now() - min(at)) as s from health.sync_state")[0]["s"]
+        # the parts health-sync.py writes, not the others the table also holds (backup at 03:00, Oracle landing at
+        # 06:00, checks): with them the copy looked hours old all day and every visit started a new sync (2026-12-13)
+        age = rows(f"select extract(epoch from now() - min(at)) as s from health.sync_state where part in {SYNC_PARTS}")[0]["s"]
         if age is not None and age < 300:
             return "fresh"
         import threading
