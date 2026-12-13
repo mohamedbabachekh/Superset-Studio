@@ -121,3 +121,34 @@ def test_request_hooks_and_summary_call_compile():
     src = (Path(__file__).resolve().parent / "devkit_refresh.py").read_text(encoding="utf-8")
     ast.parse(src)
     assert "self.summarise(entries, time.time())" in src
+
+
+def test_cem_query_stopped_at_the_limit_is_not_retried_this_run(monkeypatch):
+    """Owner, 2026-12-13: « CEM: 15 min, et passe ». superset_config.py cancels the statement at the limit; the
+    refresher then counts the request as tried for this run (no 2nd and 3rd 15-minute attempt) and goes on."""
+    from test_schedules import ORACLE
+    r = refresher({})
+    r.daily_conn = {"cem": d.Schedule(0, ("07:00",), "daily")}
+    e = dict(ORACLE, dash=1, daily_conn="cem", seen=at(2026, 12, 13, 6))
+    r.state["fp"] = {"keys": ["k"], "read_at": at(2026, 12, 12, 7, 20)}
+
+    class Clock:
+        now = at(2026, 12, 13, 7, 1)
+
+        def time(self):
+            return self.now
+
+    clock = Clock()
+    monkeypatch.setattr(d, "time", clock)
+    r.store.set = lambda *a, **k: None
+
+    def ask(entry, force):
+        clock.now += d.CEM_TIMEOUT_S + 2
+        raise RuntimeError("java.sql.SQLException: statement cancelled")
+    r.ask, r.lock, r.unlock = ask, (lambda keys: "token"), (lambda keys, token: None)
+    sched = r.schedule_of(e)
+    fp, outcome, took = r.run_one("fp", e, "daily run", sched)
+    assert "CEM limit" in outcome
+    assert r.state["fp"]["fails"] == d.DAILY_TRIES
+    assert r.due("fp", sched, clock.now + 900) is None          # not again this morning
+    assert r.due("fp", sched, at(2026, 12, 14, 7, 1)) == "daily run"   # tomorrow, as usual

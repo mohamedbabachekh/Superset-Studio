@@ -122,7 +122,8 @@ KEEP_DATA_S = int(float(os.environ.get("DEVKIT_KEEP_DATA_DAYS", "7") or 7) * 864
 KEEP_EVERY = 600
 MOVED_AGAIN = 6 * 3600                       # a key that moves again this soon after its re-query waits this long
 DAILY_MARGIN = 12 * 3600                   # a daily entry outlives its next run by this much, should that run be late
-DAILY_TRIES = 3                              # a daily request that fails is tried again this many times, ten minutes apart
+CEM_TIMEOUT_S = int(os.environ.get("DEVKIT_CEM_TIMEOUT", "900") or 0)   # superset_config.py stops a CEM query there
+DAILY_TRIES = 3                             # a daily request that fails is tried again this many times, ten minutes apart
 COST_KEY = "devkit_refresh:cost"             # hash: dataset id -> seconds one of its queries takes (moving average)
 COST_UNKNOWN = 300                           # a dataset never timed yet ranks in the middle of the night
 EXPANDED_KEY = "devkit_refresh:expanded"     # when the filter values were last turned into chart requests
@@ -1697,6 +1698,11 @@ class Refresher:
             raise
         except Exception as exc:  # noqa: BLE001
             st.update(failed_at=time.time(), error=str(exc)[:160], fails=st.get("fails", 0) + 1)
+            if CEM_TIMEOUT_S and self.one_at_a_time(entry) and time.time() - t0 >= CEM_TIMEOUT_S - 10:
+                # stopped at the CEM's limit (superset_config.py): not tried again this run, its last result stays
+                # in the cache, and the CEM line goes on (owner, 2026-12-13: « 15 min, et passe »)
+                st.update(fails=DAILY_TRIES, error=f"arrêtée à {CEM_TIMEOUT_S // 60} min (limite CEM) : {str(exc)[:110]}")
+                return fp, f"failed: stopped at the CEM limit ({CEM_TIMEOUT_S // 60} min)", time.time() - t0
             return fp, f"failed: {str(exc)[:160]}", time.time() - t0
         finally:
             self.store.hset(STATE_KEY, fp, json.dumps(st))

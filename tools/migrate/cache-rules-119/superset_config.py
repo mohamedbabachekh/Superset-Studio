@@ -315,6 +315,93 @@ def _install_oracle_timeout() -> bool:
 ORACLE_TIMEOUT_ON = _install_oracle_timeout()
 
 
+# ── 2026-12-13 (owner: « pour les requêtes CEM, un timeout aussi, 15 min, et passe ») ──────────────────────────────
+# The CEM's JDBC driver (yacht, through JayDeBeApi) has no call timeout like Oracle's. A timer starts with each CEM
+# statement; at DEVKIT_CEM_TIMEOUT seconds (900) it cancels the JDBC statement (Statement.cancel), and if the driver
+# ignores that, closes the connection 30 s later. The chart shows an error and keeps its last result in the cache;
+# the refresher records the request as tried for this run and goes on to the next CEM query (« et passe »).
+# Before: up to 61 min for one query (2026-12-13, core_mobile_ggsn_15min_v7), the CEM line held the morning run.
+# Each query stopped is counted with the Oracle ones (devkit_oracle_timeout:stopped, db « cem »): Santé shows them.
+CEM_TIMEOUT_S = int(os.environ.get("DEVKIT_CEM_TIMEOUT", "900") or 0)
+
+
+def _install_cem_timeout() -> bool:
+    if CEM_TIMEOUT_S <= 0:
+        return False
+    import threading
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    def _stop(cursor, flag) -> None:  # noqa: ANN001
+        flag["fired"] = True
+        try:
+            prep = getattr(cursor, "_prep", None)
+            if prep is not None:
+                prep.cancel()
+        except Exception:  # noqa: BLE001  (a driver without cancel: the connection is closed below)
+            pass
+
+        def _close():
+            if flag.get("done"):
+                return
+            try:
+                conn = getattr(cursor, "_connection", None)
+                if conn is not None:
+                    conn.jconn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        t = threading.Timer(30, _close)
+        t.daemon = True
+        t.start()
+
+    def _count(statement) -> None:  # noqa: ANN001
+        try:
+            import json
+            import time
+            import redis
+            r = redis.Redis.from_url(_REDIS, socket_timeout=2)
+            now = int(time.time())
+            sql = " ".join(str(statement or "").split())[:300]
+            p = r.pipeline()
+            p.zadd(f"{ORACLE_TIMEOUT_KEY}:stopped", {json.dumps({"at": now, "db": "cem", "sql": sql, "pid": os.getpid()}): now})
+            p.zremrangebyscore(f"{ORACLE_TIMEOUT_KEY}:stopped", 0, now - 7 * 86400)
+            p.execute()
+        except Exception:  # noqa: BLE001  (counting must never hide the query's own error)
+            pass
+
+    @event.listens_for(Engine, "before_cursor_execute")
+    def _cem_start(conn, cursor, statement, parameters, context, executemany):  # noqa: ANN001,ANN202
+        if conn.dialect.name != "yacht" or context is None:
+            return
+        flag = {"fired": False, "done": False}
+        timer = threading.Timer(CEM_TIMEOUT_S, _stop, args=(cursor, flag))
+        timer.daemon = True
+        timer.start()
+        context._cem_timeout = (timer, flag)
+
+    @event.listens_for(Engine, "after_cursor_execute")
+    def _cem_end(conn, cursor, statement, parameters, context, executemany):  # noqa: ANN001,ANN202
+        held = getattr(context, "_cem_timeout", None)
+        if held:
+            held[1]["done"] = True
+            held[0].cancel()
+
+    @event.listens_for(Engine, "handle_error")
+    def _cem_failed(ctx):  # noqa: ANN001,ANN202
+        held = getattr(ctx.execution_context, "_cem_timeout", None)
+        if not held:
+            return
+        held[1]["done"] = True
+        held[0].cancel()
+        if held[1].get("fired"):
+            _count(ctx.statement)
+
+    return True
+
+
+CEM_TIMEOUT_ON = _install_cem_timeout()
+
+
 # ── 2026-12-12 (owner: « apply both, 7 days ») ────────────────────────────────────────────────────────────────
 # FAB signs in with remember=False and nothing marked the Flask session permanent: the cookie had no Expires, so a
 # login ended when the browser closed and everyone signed in again each morning. Now the session is permanent and
