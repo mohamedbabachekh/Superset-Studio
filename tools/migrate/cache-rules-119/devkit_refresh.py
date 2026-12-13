@@ -1882,6 +1882,18 @@ class Refresher:
             return None
         return last.timestamp()
 
+    def kept_on_purpose(self, fp: str, e: dict, now: float) -> bool:
+        """A daily-source view B3 leaves on its last result: read before its schedule's last time, and not wanted
+        (not opened for RECENT_DAYS days, asked on fewer than REGULAR_DAYS of SEEN_DAYS)."""
+        if not e.get("daily"):
+            return False
+        sched = self.schedule_of(e)
+        if not sched.at:
+            return False
+        last = _slot(sched.at, dt.datetime.fromtimestamp(now).astimezone(), forward=False)
+        st = self.state.get(fp) or {}
+        return bool(last and (st.get("read_at") or 0) < last.timestamp() and not self.wanted(fp, e, sched))
+
     def summarise(self, entries: dict[str, dict], now: float) -> None:
         self.summarised_at = time.time()
         per: dict[int, dict] = {}
@@ -1897,7 +1909,13 @@ class Refresher:
             if self.ttl_left(st.get("keys", [])) != -2:
                 d["cached"] += 1
             if st.get("read_at"):
-                d["oldest"] = min(d["oldest"] or st["read_at"], st["read_at"])
+                if owed is None and self.kept_on_purpose(fp, e, now):
+                    # a rare view B3 left on its last result (2026-12-13): it no longer sets the dashboard's date,
+                    # it is counted and named beside it
+                    d["rare"] = d.get("rare", 0) + 1
+                    d["rare_from"] = min(d.get("rare_from") or st["read_at"], st["read_at"])
+                else:
+                    d["oldest"] = min(d["oldest"] or st["read_at"], st["read_at"])
             if st.get("failed_at"):
                 d["failed"] += 1
                 d["error"] = st.get("error")
@@ -1910,6 +1928,11 @@ class Refresher:
             label = fr_label(sched) + {"daily": " (Oracle/CEM)", "tag": " (étiquette)"}.get(sched.source, "")
             if info.get("bad"):
                 label += " — étiquette ignorée : " + ", ".join(info["bad"])
+            if d.get("rare"):
+                label += (f" · {d['rare']} vue(s) rare(s) gardée(s) du "
+                          f"{dt.datetime.fromtimestamp(d['rare_from']).astimezone():%d/%m} (non ouvertes depuis 7 jours)")
+            if d["oldest"] is None and d.get("rare_from"):
+                d["oldest"] = d["rare_from"]          # only rare views: their date, rather than none
             rows[str(i)] = json.dumps({"title": info["title"], "schedule": sched.text(), "label": label,
                                        "source": sched.source,
                                        "charts": d["charts"], "cached": d["cached"], "data_from": d["oldest"],

@@ -158,3 +158,15 @@ def test_cem_line_moves_on_after_the_limit_never_more_than_two_at_once(monkeypat
     assert peak[0] == 2                                                 # never more than two at once
     assert order.index(("start", "fp1")) < order.index(("end", "fp0"))   # the line moved on past the slow one
     assert took < sum(durations)                                        # less than waiting for each in turn
+
+
+def test_rare_views_do_not_set_the_dashboard_date():
+    from test_schedules import ORACLE, _read
+    r = refresher({})
+    r.default = d.Schedule(0, ("07:00",), "default")
+    rare = dict(ORACLE, dash=1, seen=at(2026, 11, 20))           # not opened for 3 weeks
+    used = dict(ORACLE, dash=1, seen=at(2026, 12, 13, 9))
+    _read(r, "rare", at(2026, 12, 10, 18))
+    assert r.kept_on_purpose("rare", rare, at(2026, 12, 13, 12))
+    _read(r, "used", at(2026, 12, 12, 7, 20))
+    assert not r.kept_on_purpose("used", used, at(2026, 12, 13, 12))   # owed by today's run, not kept
