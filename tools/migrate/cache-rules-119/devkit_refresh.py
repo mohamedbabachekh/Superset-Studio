@@ -122,7 +122,7 @@ KEEP_DATA_S = int(float(os.environ.get("DEVKIT_KEEP_DATA_DAYS", "7") or 7) * 864
 KEEP_EVERY = 600
 MOVED_AGAIN = 6 * 3600                       # a key that moves again this soon after its re-query waits this long
 DAILY_MARGIN = 12 * 3600                   # a daily entry outlives its next run by this much, should that run be late
-CEM_TIMEOUT_S = int(os.environ.get("DEVKIT_CEM_TIMEOUT", "900") or 0)   # superset_config.py stops a CEM query there
+CEM_TIMEOUT_S = int(os.environ.get("DEVKIT_CEM_TIMEOUT", "900") or 0)   # the CEM line waits this long, then moves on
 DAILY_TRIES = 3                             # a daily request that fails is tried again this many times, ten minutes apart
 COST_KEY = "devkit_refresh:cost"             # hash: dataset id -> seconds one of its queries takes (moving average)
 COST_UNKNOWN = 300                           # a dataset never timed yet ranks in the middle of the night
@@ -1642,8 +1642,24 @@ class Refresher:
                 return exc
 
         def chain() -> None:
+            # 2026-12-13 (owner: « CEM : 15 min, et passe »): the CEM's driver ignores every way to stop a query
+            # (cancel, setQueryTimeout, closing the connection: tested), so after CEM_TIMEOUT_S the line no longer
+            # waits: the slow query goes on in the background (its result is handled and cached when it ends) and the
+            # next CEM query starts. Never more than two at once: a second slow one waits for the first to end.
+            slow = None
             for t in serial:
-                done.put((t, safe(t)))
+                worker = threading.Thread(target=lambda t=t: done.put((t, safe(t))), daemon=True)
+                worker.start()
+                worker.join(CEM_TIMEOUT_S or None)
+                if worker.is_alive():
+                    if slow is not None and slow.is_alive():
+                        _log("CEM: a second query passes 15 min while another still runs: waiting for the first")
+                        slow.join()
+                    _log(f"CEM: query of dashboard {t[1].get('dash')} still running after {CEM_TIMEOUT_S // 60} min: "
+                         "it finishes in the background, the next CEM query starts")
+                    slow = worker
+            if slow is not None:
+                slow.join()
 
         th = threading.Thread(target=chain, daemon=True)
         th.start()
@@ -1698,11 +1714,6 @@ class Refresher:
             raise
         except Exception as exc:  # noqa: BLE001
             st.update(failed_at=time.time(), error=str(exc)[:160], fails=st.get("fails", 0) + 1)
-            if CEM_TIMEOUT_S and self.one_at_a_time(entry) and time.time() - t0 >= CEM_TIMEOUT_S - 10:
-                # stopped at the CEM's limit (superset_config.py): not tried again this run, its last result stays
-                # in the cache, and the CEM line goes on (owner, 2026-12-13: « 15 min, et passe »)
-                st.update(fails=DAILY_TRIES, error=f"arrêtée à {CEM_TIMEOUT_S // 60} min (limite CEM) : {str(exc)[:110]}")
-                return fp, f"failed: stopped at the CEM limit ({CEM_TIMEOUT_S // 60} min)", time.time() - t0
             return fp, f"failed: {str(exc)[:160]}", time.time() - t0
         finally:
             self.store.hset(STATE_KEY, fp, json.dumps(st))

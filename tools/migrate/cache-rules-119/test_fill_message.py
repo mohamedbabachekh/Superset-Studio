@@ -123,32 +123,38 @@ def test_request_hooks_and_summary_call_compile():
     assert "self.summarise(entries, time.time())" in src
 
 
-def test_cem_query_stopped_at_the_limit_is_not_retried_this_run(monkeypatch):
-    """Owner, 2026-12-13: « CEM: 15 min, et passe ». superset_config.py cancels the statement at the limit; the
-    refresher then counts the request as tried for this run (no 2nd and 3rd 15-minute attempt) and goes on."""
+
+def test_cem_line_moves_on_after_the_limit_never_more_than_two_at_once(monkeypatch):
+    """Owner, 2026-12-13: « CEM: 15 min, et passe ». The driver cannot stop a query, so the line stops WAITING:
+    after the limit the next CEM query starts while the slow one finishes in the background; a second slow one
+    waits for the first, so at most two CEM queries run at once; every result is still handled."""
+    import threading
+    import time as real_time
     from test_schedules import ORACLE
+    monkeypatch.setattr(d, "CEM_TIMEOUT_S", 0.2)
     r = refresher({})
     r.daily_conn = {"cem": d.Schedule(0, ("07:00",), "daily")}
-    e = dict(ORACLE, dash=1, daily_conn="cem", seen=at(2026, 12, 13, 6))
-    r.state["fp"] = {"keys": ["k"], "read_at": at(2026, 12, 12, 7, 20)}
+    r.parallel = 4
+    durations = [0.7, 0.05, 0.7, 0.05, 0.05]            # 2 slow (beyond the limit), 3 quick
+    todo = [(f"fp{i}", dict(ORACLE, dash=i, daily_conn="cem"), "daily run", None) for i in range(len(durations))]
+    running, peak, order, lock = [0], [0], [], threading.Lock()
 
-    class Clock:
-        now = at(2026, 12, 13, 7, 1)
+    def call(t):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+            order.append(("start", t[0]))
+        real_time.sleep(durations[int(t[0][2:])])
+        with lock:
+            running[0] -= 1
+            order.append(("end", t[0]))
+        return (t[0], "refreshed", 0.0)
 
-        def time(self):
-            return self.now
-
-    clock = Clock()
-    monkeypatch.setattr(d, "time", clock)
-    r.store.set = lambda *a, **k: None
-
-    def ask(entry, force):
-        clock.now += d.CEM_TIMEOUT_S + 2
-        raise RuntimeError("java.sql.SQLException: statement cancelled")
-    r.ask, r.lock, r.unlock = ask, (lambda keys: "token"), (lambda keys, token: None)
-    sched = r.schedule_of(e)
-    fp, outcome, took = r.run_one("fp", e, "daily run", sched)
-    assert "CEM limit" in outcome
-    assert r.state["fp"]["fails"] == d.DAILY_TRIES
-    assert r.due("fp", sched, clock.now + 900) is None          # not again this morning
-    assert r.due("fp", sched, at(2026, 12, 14, 7, 1)) == "daily run"   # tomorrow, as usual
+    handled = []
+    t0 = real_time.time()
+    r.run_all(todo, call, lambda item, res: handled.append(item[0]))
+    took = real_time.time() - t0
+    assert sorted(handled) == [f"fp{i}" for i in range(5)]               # every result handled
+    assert peak[0] == 2                                                 # never more than two at once
+    assert order.index(("start", "fp1")) < order.index(("end", "fp0"))   # the line moved on past the slow one
+    assert took < sum(durations)                                        # less than waiting for each in turn
