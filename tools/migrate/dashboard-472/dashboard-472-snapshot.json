@@ -1,0 +1,2692 @@
+{
+ "dashboard": {
+  "id": 472,
+  "slug": "planification-ml-user-tp",
+  "title": "Planification ML · User Throughput",
+  "css": "@import url(\"https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap\");\n:root { --p: #0972BC; --onp: #FFFFFF; --pc: #D6E8F8; --onpc: #04294A; --sc: #E2EEF9; --onsc: #0B2A47; --bg: #F5F6F9;\n  --c0: #F5F6F9; --c1: #FFFFFF; --c2: #F5F6F9; --c3: #EBEFF5; --c4: #E3E6EC; --ink: #1F2430; --ink2: #5B6472; --ol: #8A93A3;\n  --olv: #E3E6EC; --md-font: Inter, \"Segoe UI\", system-ui, sans-serif; color-scheme: light; }\nbody, #app, .ant-layout, .dashboard, .dashboard-content, .grid-container, [data-test=\"dashboard-content-wrapper\"],\n.dashboard-component-tabs, .dashboard-component-tabs .ant-tabs-content { background: var(--bg) !important; }\n.dashboard, .dashboard-content, .dashboard-markdown, .chart-header, .ant-tabs, .ant-select, .ant-btn,\n.superset-legacy-chart-big-number, .handlebars { font-family: var(--md-font) !important; }\n.dashboard-header-container { background: var(--bg) !important; border-bottom: 1px solid var(--olv) !important; box-shadow: none !important; }\n.header-title, .header-title span { color: var(--ink) !important; font-weight: 600 !important; font-size: 22px !important; }\n\n/* Filtres : barre en surface-container, champs arrondis à 8 px, boutons en pilules */\n[data-test=\"filter-bar\"], [data-test=\"filter-bar-horizontal\"], .filter-bar-horizontal {\n  background: var(--c1) !important; border: 1px solid var(--olv) !important; border-radius: 16px; margin: 12px 18px 0 292px; box-shadow: none; }\n[data-test=\"filter-bar\"] .ant-select-selector, [data-test=\"filter-bar-horizontal\"] .ant-select-selector,\n[data-test=\"filter-bar-horizontal\"] .ant-picker, [data-test=\"filter-bar-horizontal\"] [data-test=\"time-range-trigger\"] {\n  border-radius: 8px !important; border-color: var(--ol) !important; background: transparent !important; }\n[data-test=\"filter-bar\"] button, [data-test=\"filter-bar-horizontal\"] button { border-radius: 20px !important; }\n[data-test=\"filter-bar-horizontal\"] .ant-btn-primary { background: var(--p) !important; border-color: var(--p) !important; color: var(--onp) !important; }\n\n/* Tiroir de navigation : les onglets du tableau, en colonne, dans une marge réservée à gauche */\n.dashboard-content > .grid-container, [data-test=\"dashboard-content-wrapper\"] .grid-container { margin-left: 292px !important; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs { display: grid !important; grid-template-columns: minmax(0, 1fr); overflow: visible !important; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav { grid-area: 1 / 1; align-self: start; position: sticky !important; top: 64px; z-index: 20;\n  width: 272px; display: flex !important; flex-direction: column !important; align-items: stretch !important;\n  justify-content: flex-start !important; gap: 4px; padding: 12px !important; margin: 0 0 0 -292px !important;\n  background: var(--c1) !important; border: 1px solid var(--olv) !important; border-left: 0 !important;\n  border-radius: 0 16px 16px 0; height: calc(100vh - 224px);\n  min-height: 600px; overflow: visible !important; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav::before { content: \"\"; position: static !important; display: block; border: none !important;\n  height: 48px; margin: 4px 4px 14px; flex: none; background: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMzIgNDgiPjxyZWN0IHdpZHRoPSI0MCIgaGVpZ2h0PSI0MCIgeT0iNCIgcng9IjEyIiBmaWxsPSIjMDk3MkJDIi8+PHBhdGggZD0iTTkgMzJsNy04IDYgNCA2LTkgNSAzIiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iMi40IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz48cGF0aCBkPSJNMzMgMjJsMy0yIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iMi40IiBzdHJva2UtZGFzaGFycmF5PSIyIDMiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjx0ZXh0IHg9IjUyIiB5PSIyMiIgZm9udC1mYW1pbHk9IkludGVyLFNlZ29lIFVJLHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMTciIGZvbnQtd2VpZ2h0PSI2MDAiIGZpbGw9IiMxRjI0MzAiPlBsYW5pZmljYXRpb24gTUw8L3RleHQ+PHRleHQgeD0iNTIiIHk9IjQwIiBmb250LWZhbWlseT0iSW50ZXIsU2Vnb2UgVUksc2Fucy1zZXJpZiIgZm9udC1zaXplPSIxMi41IiBmaWxsPSIjNUI2NDcyIj5pbndpIERJUkRJPC90ZXh0Pjwvc3ZnPg==\") left center/contain no-repeat; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav::after { content: \"Source CNU2020_ML\\A Chargée à 02:30, prévision à 03:00\\A DAG user_tp_forecast_daily\"; white-space: pre-line; display: block; margin-top: auto; flex: none;\n  background: var(--c2); border-radius: 16px; padding: 14px 16px 14px 34px; font: 13px/1.5 var(--md-font);\n  color: var(--ink2); background-image: radial-gradient(circle at 18px 23px, var(--p) 4px, transparent 5px); }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-nav-wrap { flex: none !important; display: block !important; overflow: visible !important; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-nav-wrap::before, .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-nav-wrap::after,\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-ink-bar, .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-nav-operations { display: none !important; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-nav-list { display: flex !important; flex-direction: column !important; transform: none !important;\n  gap: 2px; width: 100%; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab { position: relative; display: flex !important; align-items: center;\n  justify-content: flex-start !important; gap: 12px; margin: 0 !important; padding: 0 16px !important; min-height: 52px;\n  border-radius: 26px !important; border: none !important; background: transparent !important; color: var(--ink2);\n  width: 100%; transition: background .15s ease, color .15s ease; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab::before { content: \"\"; flex: none; width: 22px; height: 22px; background: currentColor;\n  -webkit-mask: var(--ic) center/contain no-repeat; mask: var(--ic) center/contain no-repeat; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:hover { background: var(--c3) !important; color: var(--ink); }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab-btn { color: inherit !important; font: 500 14px/1.3 var(--md-font) !important;\n  text-align: left !important; flex: 1; display: flex !important; justify-content: flex-start !important; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab-btn * { color: inherit !important; font: inherit !important; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab-btn :is(svg, .anticon, .anchor-link-container) { display: none !important; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-nav-list .ant-tabs-tab.ant-tabs-tab-active { background: var(--sc) !important; color: var(--onsc); }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-nav-list .ant-tabs-tab.ant-tabs-tab-active .ant-tabs-tab-btn { color: var(--onsc) !important;\n  font-weight: 600 !important; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:first-child::after { content: \"Prévision\"; position: absolute; left: 16px; top: -26px;\n  font: 500 13px var(--md-font); color: var(--ink2); }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:first-child { margin-top: 26px !important; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:nth-child(4) { margin-top: 30px !important; }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:nth-child(4)::after { content: \"Capacité\"; position: absolute; left: 16px; top: -26px;\n  font: 500 13px var(--md-font); color: var(--ink2); }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-content-holder { grid-area: 1 / 1; min-width: 0; }\n.dashboard, .dashboard-content, .grid-container, .dashboard-grid, .grid-content, .dashboard-component-tabs,\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-content-holder { overflow: visible !important; }\n\n/* Cartes : blanches, bordure #E3E6EC, 16 px, pas d'ombre au repos, ombre légère au survol */\n.dashboard-component-chart-holder { position: relative; background: var(--c1) !important; border-radius: 16px !important;\n  border: 1px solid var(--olv) !important; box-shadow: none; padding: 16px 18px !important; transition: box-shadow .2s ease; }\n.dashboard-component-chart-holder:hover { box-shadow: 0 1px 2px rgba(31,36,48,.08), 0 2px 6px rgba(31,36,48,.08); }\n[data-test=\"slice-header\"] .header-title, [data-test=\"slice-header\"] .header-title * { font: 500 16px/1.5 var(--md-font) !important;\n  color: var(--ink) !important; }\n[data-test=\"slice-header\"] .ant-dropdown-trigger { display: inline-flex !important; align-items: center; justify-content: center;\n  width: 40px; height: 40px; border-radius: 50%; }\n[data-test=\"slice-header\"] .ant-dropdown-trigger:hover { background: var(--c3); }\n.superset-legacy-chart-big-number .header-line, .big_number .header-line { color: var(--ink) !important;\n  font-weight: 600 !important; letter-spacing: -.01em; }\n.superset-legacy-chart-big-number .subheader-line, .big_number .subheader-line { color: var(--ink2) !important; font-weight: 400; }\n.dashboard-component-chart-holder table th { color: var(--ink2) !important; font-weight: 500 !important; border-bottom: 1px solid var(--olv) !important; background: transparent !important; }\n.dashboard-component-chart-holder table td { border-bottom: 1px solid var(--olv) !important; background: transparent !important; }\n\n/* En-tête de page : fil d'Ariane, titre en headline-small, texte en body-medium */\n.dashboard-markdown .dashboard-component-chart-holder { background: transparent !important; border: 0 !important;\n  padding: 4px 2px 0 !important; }\n.dashboard-markdown .dashboard-component-chart-holder:hover { box-shadow: none; }\n.dashboard-markdown p:first-child { margin: 0 0 6px; font: 500 13px var(--md-font); color: var(--p); letter-spacing: .01em; }\n.dashboard-markdown h2 { margin: 0 0 6px; font: 400 24px/1.3 var(--md-font); color: var(--ink); border: 0; }\n.dashboard-markdown h3 { margin: 22px 0 8px; font: 500 16px/1.4 var(--md-font); color: var(--ink); }\n.dashboard-markdown p, .dashboard-markdown li { margin: 0 0 6px; font: 400 14px/1.55 var(--md-font); color: var(--ink2); max-width: 1100px; }\n.dashboard-markdown code { background: var(--c3); border-radius: 6px; padding: 1px 6px; color: var(--ink); font-size: .9em; }\n.dashboard-markdown table { border-collapse: collapse; margin: 4px 0 10px; font: 400 14px/1.45 var(--md-font); max-width: 1100px; width: 100%; }\n.dashboard-markdown th { text-align: left; color: var(--ink2); font-weight: 500; padding: 8px 10px; border-bottom: 1px solid var(--olv); }\n.dashboard-markdown td { padding: 8px 10px; border-bottom: 1px solid var(--olv); color: var(--ink); vertical-align: top; }\n.dashboard-markdown th:empty { display: none; }\n/* Carte « Modèle en production » de la vue d'ensemble : carte tonale primary-container */\n.dashboard-markdown:has([itemprop=\"kicker\"]) .dashboard-component-chart-holder { background: var(--pc) !important;\n  padding: 20px 22px !important; border-radius: 16px !important; border: 1px solid #BFD8EE !important; }\n.dashboard-markdown [itemprop=\"kicker\"] { color: var(--onpc) !important; font: 600 16px var(--md-font) !important; margin-bottom: 12px !important; }\n.dashboard-markdown:has([itemprop=\"kicker\"]) p { color: var(--onpc) !important; font-size: 14px !important; margin-bottom: 10px; }\n.dashboard-markdown:has([itemprop=\"kicker\"]) code { background: rgba(255,255,255,.55); color: var(--onpc); }\n\n/* Statistiques (Handlebars) : panneau gris clair comme celui de la maquette et du rapport, titre de mesure en bleu,\n   lignes Min / Moyenne / Max ; en pleine largeur, les mesures passent côte à côte. */\n[itemprop=\"stats\"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px 24px;\n  background: var(--c2); border-radius: 14px; padding: 14px 16px; font-family: var(--md-font); }\n[itemprop=\"st\"] { display: grid; gap: 4px; align-content: start; }\n[itemprop=\"st-n\"] { font: 600 14px/1.3 var(--md-font); color: var(--p); }\n[itemprop=\"st-v\"] { display: grid; gap: 1px; }\n[itemprop=\"st-v\"] span { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }\n[itemprop=\"st-v\"] i { font: 400 13.5px var(--md-font); color: var(--ink2); font-style: normal; }\n[itemprop=\"st-v\"] b { font: 600 13.5px/1.5 var(--md-font); color: var(--ink); white-space: nowrap;\n  font-variant-numeric: tabular-nums; }\n.dashboard-component-chart-holder:has([itemprop=\"stats\"]) { padding: 14px !important; }\n\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:nth-child(1) { --ic: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDAwIiBzdHJva2Utd2lkdGg9IjEuOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cmVjdCB3aWR0aD0iNyIgaGVpZ2h0PSI5IiB4PSIzIiB5PSIzIiByeD0iMSIvPjxyZWN0IHdpZHRoPSI3IiBoZWlnaHQ9IjUiIHg9IjE0IiB5PSIzIiByeD0iMSIvPjxyZWN0IHdpZHRoPSI3IiBoZWlnaHQ9IjkiIHg9IjE0IiB5PSIxMiIgcng9IjEiLz48cmVjdCB3aWR0aD0iNyIgaGVpZ2h0PSI1IiB4PSIzIiB5PSIxNiIgcng9IjEiLz48L3N2Zz4=\"); }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:nth-child(2) { --ic: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDAwIiBzdHJva2Utd2lkdGg9IjEuOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNMjIgMTJoLTIuNDhhMiAyIDAgMCAwLTEuOTMgMS40NmwtMi4zNSA4LjM2YS4yNS4yNSAwIDAgMS0uNDggMEw5LjI0IDIuMThhLjI1LjI1IDAgMCAwLS40OCAwbC0yLjM1IDguMzZBMiAyIDAgMCAxIDQuNDkgMTJIMiIvPjwvc3ZnPg==\"); }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:nth-child(3) { --ic: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDAwIiBzdHJva2Utd2lkdGg9IjEuOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNOCAydjQiLz48cGF0aCBkPSJNMTYgMnY0Ii8+PHJlY3Qgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiB4PSIzIiB5PSI0IiByeD0iMiIvPjxwYXRoIGQ9Ik0zIDEwaDE4Ii8+PHBhdGggZD0iTTggMTRoLjAxIi8+PHBhdGggZD0iTTEyIDE0aC4wMSIvPjxwYXRoIGQ9Ik0xNiAxNGguMDEiLz48cGF0aCBkPSJNOCAxOGguMDEiLz48cGF0aCBkPSJNMTIgMThoLjAxIi8+PC9zdmc+\"); }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:nth-child(4) { --ic: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDAwIiBzdHJva2Utd2lkdGg9IjEuOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJtMTIgMTQgNC00Ii8+PHBhdGggZD0iTTMuMzQgMTlhMTAgMTAgMCAxIDEgMTcuMzIgMCIvPjwvc3ZnPg==\"); }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:nth-child(5) { --ic: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDAwIiBzdHJva2Utd2lkdGg9IjEuOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNNC45IDE2LjFDMSAxMi4yIDEgNS44IDQuOSAxLjkiLz48cGF0aCBkPSJNNy44IDQuN2E2LjE0IDYuMTQgMCAwIDAtLjggNy41Ii8+PGNpcmNsZSBjeD0iMTIiIGN5PSI5IiByPSIyIi8+PHBhdGggZD0iTTE2LjIgNC44YzIgMiAyLjI2IDUuMTEuOCA3LjQ3Ii8+PHBhdGggZD0iTTE5LjEgMS45YTkuOTYgOS45NiAwIDAgMSAwIDE0LjEiLz48cGF0aCBkPSJNOS41IDE4aDUiLz48cGF0aCBkPSJtOCAyMiA0LTExIDQgMTEiLz48L3N2Zz4=\"); }\n.dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:nth-child(6) { --ic: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDAwIiBzdHJva2Utd2lkdGg9IjEuOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cmVjdCB3aWR0aD0iMTYiIGhlaWdodD0iMTYiIHg9IjQiIHk9IjQiIHJ4PSIyIi8+PHJlY3Qgd2lkdGg9IjYiIGhlaWdodD0iNiIgeD0iOSIgeT0iOSIgcng9IjEiLz48cGF0aCBkPSJNMTUgMnYyIi8+PHBhdGggZD0iTTE1IDIwdjIiLz48cGF0aCBkPSJNMiAxNWgyIi8+PHBhdGggZD0iTTIgOWgyIi8+PHBhdGggZD0iTTIwIDE1aDIiLz48cGF0aCBkPSJNMjAgOWgyIi8+PHBhdGggZD0iTTkgMnYyIi8+PHBhdGggZD0iTTkgMjB2MiIvPjwvc3ZnPg==\"); }\n\n/* Tuiles d'indicateurs (Handlebars) comme la maquette : titre du graphique en libellé 13 px, valeur 30 px,\n   unité et légende en dessous ; la première tuile en primary-container. */\n.dashboard-component-chart-holder:has([itemprop~=\"tile\"]) { padding: 12px 16px 10px !important; }\n.dashboard-component-chart-holder:has([itemprop~=\"tile\"]) [data-test=\"slice-header\"] { margin-bottom: 0 !important; }\n.dashboard-component-chart-holder:has([itemprop~=\"tile\"]) [data-test=\"slice-header\"] .header-title,\n.dashboard-component-chart-holder:has([itemprop~=\"tile\"]) [data-test=\"slice-header\"] .header-title * { font: 400 13px/1.25 var(--md-font) !important;\n  color: var(--ink2) !important; }\n[itemprop~=\"tile\"] { display: grid; gap: 2px; font-family: var(--md-font); color: var(--ink); }\n[itemprop=\"t-v\"] { font: 600 30px/1.15 var(--md-font); letter-spacing: -.01em; font-variant-numeric: tabular-nums; white-space: nowrap; }\n[itemprop=\"t-v\"] small { font: 500 14px var(--md-font); opacity: .8; margin-left: 4px; }\n[itemprop=\"t-s\"] { font: 400 13px/1.4 var(--md-font); color: var(--ink2); }\n.dashboard-component-chart-holder:has([itemprop~=\"hi\"]) { background: var(--pc) !important; border-color: transparent !important; }\n.dashboard-component-chart-holder:has([itemprop~=\"hi\"]) [data-test=\"slice-header\"] .header-title,\n.dashboard-component-chart-holder:has([itemprop~=\"hi\"]) [data-test=\"slice-header\"] .header-title *,\n.dashboard-component-chart-holder:has([itemprop~=\"hi\"]) [itemprop] { color: var(--onpc) !important; }\n\n/* Tableaux : une cellule vide affiche « – » au lieu de N/A */\n.dashboard-component-chart-holder .dt-is-null { font-size: 0 !important; }\n.dashboard-component-chart-holder .dt-is-null::after { content: \"–\"; font-size: 14px; color: var(--ink2); }\n\n/* Barre de filtres masquée : les valeurs par défaut s'appliquent toujours (Fenêtre 5 min = ±7 jours). */\n[data-test=\"dashboard-header-wrapper\"] [data-test=\"filter-bar\"] { display: none !important; }\n/* Tuiles : la boîte du plugin Handlebars sans marge interne ni défilement */\n.dashboard-component-chart-holder:has([itemprop~=\"tile\"]) .dashboard-chart div:has([itemprop~=\"tile\"]) { padding: 0 !important; overflow: hidden !important; }\n\n/* Tableaux MD3 : pas de lignes zébrées ni de trait vertical, seulement les séparateurs de lignes */\n.dashboard-component-chart-holder table.table-striped tbody tr { background: transparent !important; }\n.dashboard-component-chart-holder table th, .dashboard-component-chart-holder table td { border-right: 0 !important; }\n\n/* Sous 1200 px : le tiroir devient un rail d'icônes de 88 px, libellé court sous l'icône, comme la maquette */\n@media (max-width: 1199px) {\n  .dashboard-content > .grid-container, [data-test=\"dashboard-content-wrapper\"] .grid-container { margin-left: 108px !important; }\n  .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav { width: 88px; margin: 0 0 0 -108px !important; padding: 12px 6px !important; }\n  .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav::before { width: 40px; height: 40px; margin: 4px auto 14px; background-size: auto 40px; background-position: left center; }\n  .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav::after { display: none; }\n  .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:first-child::after, .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:nth-child(4)::after { display: none; }\n  .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:first-child { margin-top: 0 !important; }\n  .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab:nth-child(4) { margin-top: 12px !important; }\n  .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab { flex-direction: column; justify-content: center !important; gap: 2px; min-height: 60px;\n    padding: 6px 2px !important; border-radius: 16px !important; }\n  .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab-btn { flex: none; justify-content: center !important; text-align: center !important;\n    font: 500 11.5px/1.2 var(--md-font) !important; }\n  .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab-btn .dragdroppable, .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab-btn .dragdroppable-tab { justify-content: center; }\n  .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab .anchor-link-container { display: none !important; }\n  .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab-btn { width: 100%; }\n  .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab-btn, .dashboard-component-tabs:not(.dashboard-component-tabs .dashboard-component-tabs) > .ant-tabs > .ant-tabs-nav .ant-tabs-tab-btn * { white-space: normal !important; overflow-wrap: normal; }\n}\n\n/* Bascule « Calendrier Maroc » (Pic journalier) : onglets imbriqués présentés en bouton segmenté MD3, 40 px, contour --ol,\n   segment choisi en secondary-container avec une coche. Le premier onglet (sans calendrier) est celui par défaut. */\n.dashboard-component-tabs .dashboard-component-tabs > .ant-tabs > .ant-tabs-nav { margin: 0 0 12px !important; }\n.dashboard-component-tabs .dashboard-component-tabs > .ant-tabs > .ant-tabs-nav::before, .dashboard-component-tabs .dashboard-component-tabs > .ant-tabs .ant-tabs-ink-bar, .dashboard-component-tabs .dashboard-component-tabs > .ant-tabs .ant-tabs-nav-operations, .dashboard-component-tabs .dashboard-component-tabs > .ant-tabs .anchor-link-container { display: none !important; }\n.dashboard-component-tabs .dashboard-component-tabs > .ant-tabs .ant-tabs-nav-list { border: 1px solid var(--ol); border-radius: 20px; overflow: hidden; }\n.dashboard-component-tabs .dashboard-component-tabs > .ant-tabs .ant-tabs-tab { margin: 0 !important; padding: 0 16px !important; height: 40px; border-left: 1px solid var(--ol) !important;\n  background: transparent !important; transition: background .15s; }\n.dashboard-component-tabs .dashboard-component-tabs > .ant-tabs .ant-tabs-tab:first-child { border-left: 0 !important; }\n.dashboard-component-tabs .dashboard-component-tabs > .ant-tabs .ant-tabs-tab:hover { background: var(--c3) !important; }\n.dashboard-component-tabs .dashboard-component-tabs > .ant-tabs .ant-tabs-tab.ant-tabs-tab-active { background: var(--sc) !important; }\n.dashboard-component-tabs .dashboard-component-tabs > .ant-tabs .ant-tabs-tab-btn, .dashboard-component-tabs .dashboard-component-tabs > .ant-tabs .ant-tabs-tab-btn * { font: 500 14px/1 var(--md-font) !important; color: var(--ink) !important; }\n.dashboard-component-tabs .dashboard-component-tabs > .ant-tabs .ant-tabs-tab.ant-tabs-tab-active .ant-tabs-tab-btn { color: var(--onsc) !important; }\n.dashboard-component-tabs .dashboard-component-tabs > .ant-tabs .ant-tabs-tab.ant-tabs-tab-active .ant-tabs-tab-btn::before { content: \"✓\"; margin-right: 8px; font-weight: 600; }\n",
+  "position_json": {
+   "DASHBOARD_VERSION_KEY": "v2",
+   "ROOT_ID": {
+    "type": "ROOT",
+    "id": "ROOT_ID",
+    "children": [
+     "GRID_ID"
+    ]
+   },
+   "HEADER_ID": {
+    "type": "HEADER",
+    "id": "HEADER_ID",
+    "meta": {
+     "text": "Planification ML · User Throughput"
+    }
+   },
+   "GRID_ID": {
+    "type": "GRID",
+    "id": "GRID_ID",
+    "parents": [
+     "ROOT_ID"
+    ],
+    "children": [
+     "TABS-main"
+    ]
+   },
+   "TAB-vue": {
+    "type": "TAB",
+    "id": "TAB-vue",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main"
+    ],
+    "children": [
+     "ROW-1",
+     "ROW-3",
+     "ROW-9",
+     "ROW-12"
+    ],
+    "meta": {
+     "text": "Vue d'ensemble",
+     "defaultText": "Tab title",
+     "placeholder": "Tab title"
+    }
+   },
+   "MARKDOWN-2": {
+    "type": "MARKDOWN",
+    "id": "MARKDOWN-2",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue",
+     "ROW-1"
+    ],
+    "children": [],
+    "meta": {
+     "width": 12,
+     "height": 15,
+     "code": "Planification ML › Vue d'ensemble\n\n## User Throughput : réel, prévision et capacité\n\nMaximum du User Throughput réseau (Gbit/s), mesuré jusqu'à hier, prévu ensuite par le modèle ML."
+    }
+   },
+   "ROW-1": {
+    "type": "ROW",
+    "id": "ROW-1",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue"
+    ],
+    "children": [
+     "MARKDOWN-2"
+    ]
+   },
+   "CHART-47001": {
+    "type": "CHART",
+    "id": "CHART-47001",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue",
+     "ROW-3"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13657,
+     "width": 2,
+     "height": 20,
+     "sliceName": "Pic réel, 12 derniers mois",
+     "uuid": "f1440171-20cb-5112-b663-f494612b20d0"
+    }
+   },
+   "CHART-47002": {
+    "type": "CHART",
+    "id": "CHART-47002",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue",
+     "ROW-3"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13658,
+     "width": 2,
+     "height": 20,
+     "sliceName": "Pic prévu, 12 prochains mois",
+     "uuid": "15bf7fa2-506d-5d02-928e-fc299a8c57c6"
+    }
+   },
+   "CHART-47003": {
+    "type": "CHART",
+    "id": "CHART-47003",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue",
+     "ROW-3"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13659,
+     "width": 2,
+     "height": 20,
+     "sliceName": "Croissance attendue du pic",
+     "uuid": "2b358f42-ffc3-534f-b438-afbedb2c6f40"
+    }
+   },
+   "CHART-47004": {
+    "type": "CHART",
+    "id": "CHART-47004",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue",
+     "ROW-3"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13660,
+     "width": 3,
+     "height": 20,
+     "sliceName": "Débit par attaché au pic",
+     "uuid": "63653db5-4ebd-598f-b841-6a5f4b35abd1"
+    }
+   },
+   "CHART-47005": {
+    "type": "CHART",
+    "id": "CHART-47005",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue",
+     "ROW-3"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13661,
+     "width": 3,
+     "height": 20,
+     "sliceName": "Attachés au pic",
+     "uuid": "c075b17c-0212-5c1d-8aee-524ef0c2bdd2"
+    }
+   },
+   "ROW-3": {
+    "type": "ROW",
+    "id": "ROW-3",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue"
+    ],
+    "children": [
+     "CHART-47002",
+     "CHART-47001",
+     "CHART-47003",
+     "CHART-47004",
+     "CHART-47005"
+    ]
+   },
+   "CHART-47006": {
+    "type": "CHART",
+    "id": "CHART-47006",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue",
+     "ROW-9"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13662,
+     "width": 8,
+     "height": 62,
+     "sliceName": "Pic mensuel, réel et prévision",
+     "uuid": "404f3f1b-f81e-5857-908a-13e34bb1e764"
+    }
+   },
+   "MARKDOWN-11": {
+    "type": "MARKDOWN",
+    "id": "MARKDOWN-11",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue",
+     "ROW-9"
+    ],
+    "children": [],
+    "meta": {
+     "width": 4,
+     "height": 62,
+     "code": "<p itemprop=\"kicker\">Modèle en production</p>\n\n**Court terme (J+1 à J+7)** · GBM jour suivant, WAPE 2,62 %\n\n**Long terme** · Ensemble Profil × Tendance + Naïf saisonnier, WAPE 7,18 %\n\n**Incertitude** · intervalles conformes P95\n\n**Chaque jour** · source chargée à 02:30, DAG `user_tp_forecast_daily` à 03:00 (réentraînement, prévision, dérive)\n"
+    }
+   },
+   "ROW-9": {
+    "type": "ROW",
+    "id": "ROW-9",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue"
+    ],
+    "children": [
+     "CHART-47006",
+     "MARKDOWN-11"
+    ]
+   },
+   "CHART-47007": {
+    "type": "CHART",
+    "id": "CHART-47007",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue",
+     "ROW-12"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13663,
+     "width": 12,
+     "height": 56,
+     "sliceName": "Pic mensuel, détail",
+     "uuid": "c70935fc-8710-5b86-8421-c25680ccbdea"
+    }
+   },
+   "ROW-12": {
+    "type": "ROW",
+    "id": "ROW-12",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-vue"
+    ],
+    "children": [
+     "CHART-47007"
+    ]
+   },
+   "TAB-5min": {
+    "type": "TAB",
+    "id": "TAB-5min",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main"
+    ],
+    "children": [
+     "ROW-14",
+     "ROW-16"
+    ],
+    "meta": {
+     "text": "Prévision 5 min",
+     "defaultText": "Tab title",
+     "placeholder": "Tab title"
+    }
+   },
+   "MARKDOWN-15": {
+    "type": "MARKDOWN",
+    "id": "MARKDOWN-15",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-5min",
+     "ROW-14"
+    ],
+    "children": [],
+    "meta": {
+     "width": 12,
+     "height": 15,
+     "code": "Planification ML › Prévision 5 min\n\n## User Throughput (Gbit/s), prévision et réel à 5 min\n\nLe réel s'arrête au dernier créneau chargé ; la prévision du dernier run du modèle `ensemble_pxt_sn` prend le relais, avec son intervalle P95. Fenêtre par défaut : 7 jours de part et d'autre d'aujourd'hui (filtre « Fenêtre 5 min ») ; zoom à la molette ou par la glissière."
+    }
+   },
+   "ROW-14": {
+    "type": "ROW",
+    "id": "ROW-14",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-5min"
+    ],
+    "children": [
+     "MARKDOWN-15"
+    ]
+   },
+   "CHART-47008": {
+    "type": "CHART",
+    "id": "CHART-47008",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-5min",
+     "ROW-16"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13664,
+     "width": 12,
+     "height": 100,
+     "sliceName": "User Throughput, prévision et réel à 5 min",
+     "uuid": "90872cbd-3223-53cf-9974-bf7c4af39413"
+    }
+   },
+   "ROW-16": {
+    "type": "ROW",
+    "id": "ROW-16",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-5min"
+    ],
+    "children": [
+     "CHART-47008"
+    ]
+   },
+   "TAB-jour": {
+    "type": "TAB",
+    "id": "TAB-jour",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main"
+    ],
+    "children": [
+     "ROW-18",
+     "TABS-jourcal"
+    ],
+    "meta": {
+     "text": "Pic journalier",
+     "defaultText": "Tab title",
+     "placeholder": "Tab title"
+    }
+   },
+   "MARKDOWN-19": {
+    "type": "MARKDOWN",
+    "id": "MARKDOWN-19",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-jour",
+     "ROW-18"
+    ],
+    "children": [],
+    "meta": {
+     "width": 12,
+     "height": 15,
+     "code": "Planification ML › Pic journalier\n\n## Maximum journalier du User Throughput (Gbit/s)\n\nRéel : vue `vw_user_tp_daily_max`. Prévision : modèle `daily_max`, intervalle P95. La prévision n'est affichée que les jours sans réel."
+    }
+   },
+   "ROW-18": {
+    "type": "ROW",
+    "id": "ROW-18",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-jour"
+    ],
+    "children": [
+     "MARKDOWN-19"
+    ]
+   },
+   "CHART-47009": {
+    "type": "CHART",
+    "id": "CHART-47009",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-jour",
+     "TABS-jourcal",
+     "TAB-jour-cal",
+     "ROW-20"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13665,
+     "width": 12,
+     "height": 100,
+     "sliceName": "Pic journalier, réel et prévision",
+     "uuid": "096d9836-e19e-5a49-90ff-7fbe2caa8b68"
+    }
+   },
+   "ROW-20": {
+    "type": "ROW",
+    "id": "ROW-20",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-jour",
+     "TABS-jourcal",
+     "TAB-jour-cal"
+    ],
+    "children": [
+     "CHART-47009"
+    ]
+   },
+   "TAB-tpa": {
+    "type": "TAB",
+    "id": "TAB-tpa",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main"
+    ],
+    "children": [
+     "ROW-22",
+     "ROW-24",
+     "ROW-26",
+     "ROW-28"
+    ],
+    "meta": {
+     "text": "Débit par attaché",
+     "defaultText": "Tab title",
+     "placeholder": "Tab title"
+    }
+   },
+   "MARKDOWN-23": {
+    "type": "MARKDOWN",
+    "id": "MARKDOWN-23",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tpa",
+     "ROW-22"
+    ],
+    "children": [],
+    "meta": {
+     "width": 12,
+     "height": 15,
+     "code": "Planification ML › Débit par attaché\n\n## Débit par attaché au pic journalier (Mbit/s)\n\nPour chaque jour, le créneau de 5 min où le User Throughput est maximal ; débit par attaché = User Throughput × 1000 / total des attachés. Deux graphiques sur le même axe du temps plutôt qu'un graphique à deux échelles."
+    }
+   },
+   "ROW-22": {
+    "type": "ROW",
+    "id": "ROW-22",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tpa"
+    ],
+    "children": [
+     "MARKDOWN-23"
+    ]
+   },
+   "CHART-47010": {
+    "type": "CHART",
+    "id": "CHART-47010",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tpa",
+     "ROW-24"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13666,
+     "width": 12,
+     "height": 30,
+     "sliceName": "Statistiques au pic journalier",
+     "uuid": "1d0b5a5d-b9a3-5956-8365-51ab0bd167d4"
+    }
+   },
+   "ROW-24": {
+    "type": "ROW",
+    "id": "ROW-24",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tpa"
+    ],
+    "children": [
+     "CHART-47010"
+    ]
+   },
+   "CHART-47011": {
+    "type": "CHART",
+    "id": "CHART-47011",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tpa",
+     "ROW-26"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13667,
+     "width": 12,
+     "height": 50,
+     "sliceName": "User Throughput au pic journalier",
+     "uuid": "eb36b477-6b68-52d7-b940-93cb9da16765"
+    }
+   },
+   "ROW-26": {
+    "type": "ROW",
+    "id": "ROW-26",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tpa"
+    ],
+    "children": [
+     "CHART-47011"
+    ]
+   },
+   "CHART-47012": {
+    "type": "CHART",
+    "id": "CHART-47012",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tpa",
+     "ROW-28"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13668,
+     "width": 12,
+     "height": 50,
+     "sliceName": "Débit par attaché au pic journalier",
+     "uuid": "c93d4b11-3540-598a-8606-158b383be44c"
+    }
+   },
+   "ROW-28": {
+    "type": "ROW",
+    "id": "ROW-28",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tpa"
+    ],
+    "children": [
+     "CHART-47012"
+    ]
+   },
+   "TAB-tech": {
+    "type": "TAB",
+    "id": "TAB-tech",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main"
+    ],
+    "children": [
+     "ROW-30",
+     "ROW-32",
+     "ROW-35"
+    ],
+    "meta": {
+     "text": "Attachés par techno",
+     "defaultText": "Tab title",
+     "placeholder": "Tab title"
+    }
+   },
+   "MARKDOWN-31": {
+    "type": "MARKDOWN",
+    "id": "MARKDOWN-31",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tech",
+     "ROW-30"
+    ],
+    "children": [],
+    "meta": {
+     "width": 12,
+     "height": 15,
+     "code": "Planification ML › Attachés par technologie\n\n## Utilisateurs attachés au pic journalier\n\nAttachés au créneau du maximum journalier, en barres empilées par technologie (3G mode Iu, 2G mode Gb, 4G, 4/5G NSA, axe de gauche), avec le débit par attaché en courbe sur l'axe de droite (Mbit/s), comme la page 5 du rapport. À droite : minimum, moyenne et maximum sur la période."
+    }
+   },
+   "ROW-30": {
+    "type": "ROW",
+    "id": "ROW-30",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tech"
+    ],
+    "children": [
+     "MARKDOWN-31"
+    ]
+   },
+   "CHART-47014": {
+    "type": "CHART",
+    "id": "CHART-47014",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tech",
+     "ROW-32"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13670,
+     "width": 9,
+     "height": 84,
+     "sliceName": "Attachés au pic journalier par technologie, et débit par attaché",
+     "uuid": "7cf413c8-f0b4-55d7-bdb9-0de3ca11b27f"
+    }
+   },
+   "CHART-47013": {
+    "type": "CHART",
+    "id": "CHART-47013",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tech",
+     "ROW-32"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13669,
+     "width": 3,
+     "height": 84,
+     "sliceName": "Au pic journalier",
+     "uuid": "3f06d77e-a225-553e-8744-c53e7ac6fe45"
+    }
+   },
+   "ROW-32": {
+    "type": "ROW",
+    "id": "ROW-32",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tech"
+    ],
+    "children": [
+     "CHART-47014",
+     "CHART-47013"
+    ]
+   },
+   "CHART-47015": {
+    "type": "CHART",
+    "id": "CHART-47015",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tech",
+     "ROW-35"
+    ],
+    "children": [],
+    "meta": {
+     "chartId": 13671,
+     "width": 12,
+     "height": 50,
+     "sliceName": "Débit par attaché au pic, par technologie",
+     "uuid": "082b0405-55e1-562d-afce-33727b7c0f85"
+    }
+   },
+   "ROW-35": {
+    "type": "ROW",
+    "id": "ROW-35",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-tech"
+    ],
+    "children": [
+     "CHART-47015"
+    ]
+   },
+   "TAB-modele": {
+    "type": "TAB",
+    "id": "TAB-modele",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main"
+    ],
+    "children": [
+     "ROW-37"
+    ],
+    "meta": {
+     "text": "Modèle",
+     "defaultText": "Tab title",
+     "placeholder": "Tab title"
+    }
+   },
+   "MARKDOWN-38": {
+    "type": "MARKDOWN",
+    "id": "MARKDOWN-38",
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-modele",
+     "ROW-37"
+    ],
+    "children": [],
+    "meta": {
+     "width": 12,
+     "height": 190,
+     "code": "Planification ML › Modèle\n\n## User Throughput (Gbit/s) · référence de prévision 5 min\n\nBenchmark du 2026-07-04, pipeline en production sur Airflow depuis le 2026-07-05. Texte repris de la page 6 du rapport\nPower BI : il décrit le modèle, il ne se met pas à jour avec les données.\n\n### 1. Synthèse\n\n| | |\n|---|---|\n| Indicateur | User Throughput (Gbit/s), niveau réseau, granularité 5 min |\n| Source | `CNU2020_ML.dbo.src_planification_model_tp_attach_5min_raw`, chargée chaque jour à 02:30 |\n| Champion court terme (J+1 à J+7) | GBM jour suivant : WAPE moyen 2,62 %, R² holdout 0,994 |\n| Champion long terme | Ensemble (Profil × Tendance + Naïf saisonnier) : WAPE moyen 7,18 % |\n| Horizon | Jour suivant au pas de 5 min, et rafraîchissement complet jusqu'à la fin de l'horizon |\n| Incertitude | Intervalles conformes P90 / P95, recalibrés à chaque réentraînement |\n| Production | DAG Airflow `user_tp_forecast_daily`, 03:00 Africa/Casablanca |\n\n### 2. Données\n\n- Historique d'apprentissage : 2026-04-24 → 2026-07-03 (71 jours, 20 448 points) ; table complète depuis le\n  2025-12-08, avec des trous en février et mars.\n- Saisonnalité journalière forte (ACF à 1 jour 0,964), hebdomadaire (ACF à 1 semaine 0,880). Heure chargée du soir\n  vers 21:00–23:00 ; profil du week-end différent.\n- Garde-fou de tendance : sous 180 jours d'historique, la tendance ajustée n'est pas fiable ; croissance de référence\n  +19 %/an jusqu'à ce qu'assez de mois réels s'accumulent.\n\n### 3. Meilleurs modèles (WAPE)\n\n| Horizon | Modèle | WAPE |\n|---|---|---|\n| 1 h | GBM jour suivant | 2,40 % |\n| 1 jour | GBM jour suivant | 2,83 % (R² 0,992) |\n| 1 semaine | Holt-Winters | 5,17 % (exclu) |\n| 4 semaines | Holt-Winters | 7,83 % (exclu) |\n| Holdout 7 jours | GBM jour suivant | 2,40 % |\n\nHolt-Winters a le meilleur WAPE brut (6,50 %) mais il est **exclu** : sans saisonnalité hebdomadaire, il dégénère en\nconstante plate sur 6 mois, inutilisable pour le dimensionnement. L'ensemble (7,18 %) bat Profil × Tendance (7,37 %)\net le naïf saisonnier (7,42 %).\n\n### 4. Apprentissage continu et pipeline\n\nRejeu sur 14 jours : le réentraînement quotidien regagne environ 0,9 point de MAPE sur un modèle figé, et l'écart\ngrandit avec l'horizon.\n\n| Heure | Étape |\n|---|---|\n| 02:30 | Agent SQL : charge la table source (prod CNU2020 → CNU2020_ML) |\n| 03:00 | 1. Lecture et contrôles qualité, réparation des trous |\n| | 2. Score de la veille : prévision J-1 contre réel |\n| | 3. Réentraînement : le challenger n'est promu que s'il reste à 5 % du champion |\n| | 4. Prévision du jour suivant au pas de 5 min, intervalles P90 / P95 |\n| | 5. Rafraîchissement long terme jusqu'à la fin de l'horizon |\n| | 6. Dérive : alerte si la MAPE J-1 glissante sur 7 jours dépasse 12 % |\n"
+    }
+   },
+   "ROW-37": {
+    "type": "ROW",
+    "id": "ROW-37",
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    },
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-modele"
+    ],
+    "children": [
+     "MARKDOWN-38"
+    ]
+   },
+   "TABS-main": {
+    "type": "TABS",
+    "id": "TABS-main",
+    "meta": {},
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID"
+    ],
+    "children": [
+     "TAB-vue",
+     "TAB-5min",
+     "TAB-jour",
+     "TAB-tpa",
+     "TAB-tech",
+     "TAB-modele"
+    ]
+   },
+   "TABS-jourcal": {
+    "type": "TABS",
+    "id": "TABS-jourcal",
+    "children": [
+     "TAB-jour-sans",
+     "TAB-jour-cal"
+    ],
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-jour"
+    ],
+    "meta": {}
+   },
+   "TAB-jour-sans": {
+    "type": "TAB",
+    "id": "TAB-jour-sans",
+    "children": [
+     "ROW-jour-sans"
+    ],
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-jour",
+     "TABS-jourcal"
+    ],
+    "meta": {
+     "text": "Sans calendrier",
+     "defaultText": "Tab title",
+     "placeholder": "Tab title"
+    }
+   },
+   "TAB-jour-cal": {
+    "type": "TAB",
+    "id": "TAB-jour-cal",
+    "children": [
+     "ROW-20"
+    ],
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-jour",
+     "TABS-jourcal"
+    ],
+    "meta": {
+     "text": "Avec calendrier Maroc",
+     "defaultText": "Tab title",
+     "placeholder": "Tab title"
+    }
+   },
+   "ROW-jour-sans": {
+    "type": "ROW",
+    "id": "ROW-jour-sans",
+    "children": [
+     "CHART-47016"
+    ],
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-jour",
+     "TABS-jourcal",
+     "TAB-jour-sans"
+    ],
+    "meta": {
+     "background": "BACKGROUND_TRANSPARENT"
+    }
+   },
+   "CHART-47016": {
+    "type": "CHART",
+    "id": "CHART-47016",
+    "children": [],
+    "parents": [
+     "ROOT_ID",
+     "GRID_ID",
+     "TABS-main",
+     "TAB-jour",
+     "TABS-jourcal",
+     "TAB-jour-sans",
+     "ROW-jour-sans"
+    ],
+    "meta": {
+     "chartId": 13673,
+     "width": 12,
+     "height": 100,
+     "uuid": "fc832a2e-4f0c-4614-9ed9-25fab9648314",
+     "sliceName": "Pic journalier, réel et prévision"
+    }
+   }
+  },
+  "json_metadata": {
+   "color_scheme": "supersetColors",
+   "label_colors": {
+    "Réel": "#0972BC",
+    "Prévision": "#F8644E",
+    "P95 bas": "#FBA899",
+    "P95 haut": "#FBA899",
+    "User Throughput": "#0972BC",
+    "Débit par attaché": "#2F3B52",
+    "3G (Iu)": "#C98F00",
+    "2G (Gb)": "#26ABA8",
+    "4G": "#F8644E",
+    "4/5G NSA": "#0972BC"
+   },
+   "refresh_frequency": 0,
+   "cross_filters_enabled": false,
+   "timed_refresh_immune_slices": [],
+   "expanded_slices": {},
+   "chart_configuration": {},
+   "show_chart_timestamps": false,
+   "shared_label_colors": [
+    "2G (Gb)",
+    "3G (Iu)",
+    "4/5G NSA",
+    "4G",
+    "Débit par attaché",
+    "P95 bas",
+    "P95 haut",
+    "Prévision",
+    "Réel"
+   ],
+   "map_label_colors": {},
+   "color_scheme_domain": [
+    "#1FA8C9",
+    "#454E7C",
+    "#5AC189",
+    "#FF7F44",
+    "#666666",
+    "#E04355",
+    "#FCC700",
+    "#A868B7",
+    "#3CCCCB",
+    "#A38F79",
+    "#8FD3E4",
+    "#A1A6BD",
+    "#ACE1C4",
+    "#FEC0A1",
+    "#B2B2B2",
+    "#EFA1AA",
+    "#FDE380",
+    "#D3B3DA",
+    "#9EE5E5",
+    "#D1C6BC"
+   ],
+   "filter_bar_orientation": "HORIZONTAL",
+   "native_filter_configuration": [
+    {
+     "id": "NATIVE_FILTER-pml-periode",
+     "name": "Période",
+     "filterType": "filter_time",
+     "type": "NATIVE_FILTER",
+     "description": "Période des graphiques journaliers et mensuels (toute la période par défaut).",
+     "targets": [
+      {}
+     ],
+     "controlValues": {
+      "enableEmptyFilter": false
+     },
+     "cascadeParentIds": [],
+     "scope": {
+      "rootPath": [
+       "ROOT_ID"
+      ],
+      "excluded": [
+       13657,
+       13658,
+       13659,
+       13660,
+       13661,
+       13664
+      ]
+     },
+     "chartsInScope": [
+      47006,
+      47007,
+      47009,
+      47010,
+      47011,
+      47012,
+      47013,
+      47014,
+      47015
+     ],
+     "tabsInScope": [],
+     "requiredFirst": false,
+     "defaultDataMask": {
+      "filterState": {},
+      "extraFormData": {}
+     }
+    },
+    {
+     "id": "NATIVE_FILTER-pml-fenetre",
+     "name": "Fenêtre 5 min",
+     "filterType": "filter_time",
+     "type": "NATIVE_FILTER",
+     "description": "Fenêtre du graphique à 5 min : ±7 jours autour d'aujourd'hui par défaut ; au-delà de 2 mois, la limite de 20 000 lignes coupe la courbe.",
+     "targets": [
+      {}
+     ],
+     "controlValues": {
+      "enableEmptyFilter": false
+     },
+     "cascadeParentIds": [],
+     "scope": {
+      "rootPath": [
+       "ROOT_ID"
+      ],
+      "excluded": [
+       13657,
+       13658,
+       13659,
+       13660,
+       13661,
+       13662,
+       13663,
+       13665,
+       13666,
+       13667,
+       13668,
+       13669,
+       13670,
+       13671,
+       13673
+      ]
+     },
+     "chartsInScope": [
+      47008
+     ],
+     "tabsInScope": [],
+     "requiredFirst": false,
+     "defaultDataMask": {
+      "filterState": {
+       "value": "DATEADD(DATETIME(\"today\"), -7, day) : DATEADD(DATETIME(\"today\"), 7, day)"
+      },
+      "extraFormData": {
+       "time_range": "DATEADD(DATETIME(\"today\"), -7, day) : DATEADD(DATETIME(\"today\"), 7, day)"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "charts": [
+  {
+   "id": 13657,
+   "name": "Pic réel, 12 derniers mois",
+   "viz_type": "handlebars",
+   "datasource": "4046__table",
+   "params": {
+    "datasource": "4046__table",
+    "viz_type": "handlebars",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "query_mode": "aggregate",
+    "groupby": [],
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "COALESCE(FORMAT(MAX(CASE WHEN day_date > DATEADD(month, -12, CAST(GETDATE() AS DATE)) AND day_date <= CAST(GETDATE() AS DATE) THEN reel_max_gbps END), 'N0', 'fr-FR'), N'–')",
+      "label": "v",
+      "hasCustomLabel": true,
+      "optionName": "metric_t472_v"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "COALESCE(FORMAT(CAST(SUBSTRING(MAX(CASE WHEN day_date > DATEADD(month, -12, CAST(GETDATE() AS DATE)) AND day_date <= CAST(GETDATE() AS DATE) AND reel_max_gbps IS NOT NULL THEN CONCAT(STR(reel_max_gbps, 14, 3), CONVERT(char(10), day_date, 23)) END), 15, 10) AS DATE), 'MMMM yyyy', 'fr-FR'), N'')",
+      "label": "s",
+      "hasCustomLabel": true,
+      "optionName": "metric_t472_s"
+     }
+    ],
+    "percent_metrics": [],
+    "all_columns": [],
+    "adhoc_filters": [],
+    "row_limit": 1,
+    "order_desc": true,
+    "handlebarsTemplate": "{{#each data}}<div itemprop=\"tile\"><span itemprop=\"t-v\">{{v}}<small>Gbit/s</small></span><span itemprop=\"t-s\">{{s}}</span></div>{{/each}}",
+    "styleTemplate": ""
+   }
+  },
+  {
+   "id": 13658,
+   "name": "Pic prévu, 12 prochains mois",
+   "viz_type": "handlebars",
+   "datasource": "4046__table",
+   "params": {
+    "datasource": "4046__table",
+    "viz_type": "handlebars",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "query_mode": "aggregate",
+    "groupby": [],
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "COALESCE(FORMAT(MAX(CASE WHEN day_date > CAST(GETDATE() AS DATE) AND day_date <= DATEADD(month, 12, CAST(GETDATE() AS DATE)) THEN prevision_max_gbps END), 'N0', 'fr-FR'), N'–')",
+      "label": "v",
+      "hasCustomLabel": true,
+      "optionName": "metric_t472_v"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "COALESCE(FORMAT(CAST(SUBSTRING(MAX(CASE WHEN day_date > CAST(GETDATE() AS DATE) AND day_date <= DATEADD(month, 12, CAST(GETDATE() AS DATE)) AND prevision_max_gbps IS NOT NULL THEN CONCAT(STR(prevision_max_gbps, 14, 3), CONVERT(char(10), day_date, 23)) END), 15, 10) AS DATE), 'MMMM yyyy', 'fr-FR'), N'')",
+      "label": "s",
+      "hasCustomLabel": true,
+      "optionName": "metric_t472_s"
+     }
+    ],
+    "percent_metrics": [],
+    "all_columns": [],
+    "adhoc_filters": [],
+    "row_limit": 1,
+    "order_desc": true,
+    "handlebarsTemplate": "{{#each data}}<div itemprop=\"tile hi\"><span itemprop=\"t-v\">{{v}}<small>Gbit/s</small></span><span itemprop=\"t-s\">{{s}}</span></div>{{/each}}",
+    "styleTemplate": ""
+   }
+  },
+  {
+   "id": 13659,
+   "name": "Croissance attendue du pic",
+   "viz_type": "handlebars",
+   "datasource": "4046__table",
+   "params": {
+    "datasource": "4046__table",
+    "viz_type": "handlebars",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "query_mode": "aggregate",
+    "groupby": [],
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "COALESCE(FORMAT(100.0 * (MAX(CASE WHEN day_date > CAST(GETDATE() AS DATE) AND day_date <= DATEADD(month, 12, CAST(GETDATE() AS DATE)) THEN prevision_max_gbps END) / NULLIF(MAX(CASE WHEN day_date > DATEADD(month, -12, CAST(GETDATE() AS DATE)) AND day_date <= CAST(GETDATE() AS DATE) THEN reel_max_gbps END), 0) - 1), '+0.0;-0.0;0.0', 'fr-FR') + NCHAR(160) + N'%', N'–')",
+      "label": "v",
+      "hasCustomLabel": true,
+      "optionName": "metric_t472_v"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "COALESCE(FORMAT(MAX(CASE WHEN day_date > CAST(GETDATE() AS DATE) AND day_date <= DATEADD(month, 12, CAST(GETDATE() AS DATE)) THEN prevision_max_gbps END), 'N0', 'fr-FR') + N' contre ' + FORMAT(MAX(CASE WHEN day_date > DATEADD(month, -12, CAST(GETDATE() AS DATE)) AND day_date <= CAST(GETDATE() AS DATE) THEN reel_max_gbps END), 'N0', 'fr-FR'), N'')",
+      "label": "s",
+      "hasCustomLabel": true,
+      "optionName": "metric_t472_s"
+     }
+    ],
+    "percent_metrics": [],
+    "all_columns": [],
+    "adhoc_filters": [],
+    "row_limit": 1,
+    "order_desc": true,
+    "handlebarsTemplate": "{{#each data}}<div itemprop=\"tile\"><span itemprop=\"t-v\">{{v}}</span><span itemprop=\"t-s\">{{s}}</span></div>{{/each}}",
+    "styleTemplate": ""
+   }
+  },
+  {
+   "id": 13660,
+   "name": "Débit par attaché au pic",
+   "viz_type": "handlebars",
+   "datasource": "4047__table",
+   "params": {
+    "datasource": "4047__table",
+    "viz_type": "handlebars",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "query_mode": "aggregate",
+    "groupby": [],
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "COALESCE(FORMAT(AVG(CASE WHEN day_date > DATEADD(month, -12, CAST(GETDATE() AS DATE)) AND day_date <= CAST(GETDATE() AS DATE) THEN CAST(tp_par_attache AS FLOAT) END), 'N2', 'fr-FR'), N'–')",
+      "label": "v",
+      "hasCustomLabel": true,
+      "optionName": "metric_t472_v"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "COALESCE(N'moyenne, de ' + FORMAT(MIN(CASE WHEN day_date > DATEADD(month, -12, CAST(GETDATE() AS DATE)) AND day_date <= CAST(GETDATE() AS DATE) THEN CAST(tp_par_attache AS FLOAT) END), 'N2', 'fr-FR') + N' à ' + FORMAT(MAX(CASE WHEN day_date > DATEADD(month, -12, CAST(GETDATE() AS DATE)) AND day_date <= CAST(GETDATE() AS DATE) THEN CAST(tp_par_attache AS FLOAT) END), 'N2', 'fr-FR'), N'')",
+      "label": "s",
+      "hasCustomLabel": true,
+      "optionName": "metric_t472_s"
+     }
+    ],
+    "percent_metrics": [],
+    "all_columns": [],
+    "adhoc_filters": [],
+    "row_limit": 1,
+    "order_desc": true,
+    "handlebarsTemplate": "{{#each data}}<div itemprop=\"tile\"><span itemprop=\"t-v\">{{v}}<small>Mbit/s</small></span><span itemprop=\"t-s\">{{s}}</span></div>{{/each}}",
+    "styleTemplate": ""
+   }
+  },
+  {
+   "id": 13661,
+   "name": "Attachés au pic",
+   "viz_type": "handlebars",
+   "datasource": "4047__table",
+   "params": {
+    "datasource": "4047__table",
+    "viz_type": "handlebars",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "query_mode": "aggregate",
+    "groupby": [],
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "COALESCE(FORMAT(AVG(CASE WHEN day_date > DATEADD(month, -12, CAST(GETDATE() AS DATE)) AND day_date <= CAST(GETDATE() AS DATE) THEN CAST(attaches_total AS FLOAT) END) / 1e6, 'N1', 'fr-FR'), N'–')",
+      "label": "v",
+      "hasCustomLabel": true,
+      "optionName": "metric_t472_v"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "COALESCE(N'moyenne, de ' + FORMAT(MIN(CASE WHEN day_date > DATEADD(month, -12, CAST(GETDATE() AS DATE)) AND day_date <= CAST(GETDATE() AS DATE) THEN CAST(attaches_total AS FLOAT) END) / 1e6, 'N1', 'fr-FR') + N' à ' + FORMAT(MAX(CASE WHEN day_date > DATEADD(month, -12, CAST(GETDATE() AS DATE)) AND day_date <= CAST(GETDATE() AS DATE) THEN CAST(attaches_total AS FLOAT) END) / 1e6, 'N1', 'fr-FR') + NCHAR(160) + N'M', N'')",
+      "label": "s",
+      "hasCustomLabel": true,
+      "optionName": "metric_t472_s"
+     }
+    ],
+    "percent_metrics": [],
+    "all_columns": [],
+    "adhoc_filters": [],
+    "row_limit": 1,
+    "order_desc": true,
+    "handlebarsTemplate": "{{#each data}}<div itemprop=\"tile\"><span itemprop=\"t-v\">{{v}}<small>M</small></span><span itemprop=\"t-s\">{{s}}</span></div>{{/each}}",
+    "styleTemplate": ""
+   }
+  },
+  {
+   "id": 13662,
+   "name": "Pic mensuel, réel et prévision",
+   "viz_type": "echarts_timeseries_bar",
+   "datasource": "4046__table",
+   "params": {
+    "datasource": "4046__table",
+    "viz_type": "echarts_timeseries_bar",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "x_axis": "day_date",
+    "time_grain_sqla": "P1M",
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(reel_max_gbps)",
+      "label": "Réel",
+      "hasCustomLabel": true,
+      "optionName": "metric_83f49d4a5d05"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(prevision_max_gbps)",
+      "label": "Prévision",
+      "hasCustomLabel": true,
+      "optionName": "metric_99999dfc1930"
+     }
+    ],
+    "groupby": [],
+    "adhoc_filters": [
+     {
+      "clause": "WHERE",
+      "comparator": "No filter",
+      "expressionType": "SIMPLE",
+      "operator": "TEMPORAL_RANGE",
+      "subject": "day_date",
+      "filterOptionName": "t_080350e0788e"
+     }
+    ],
+    "row_limit": 10000,
+    "orientation": "vertical",
+    "x_axis_sort_asc": true,
+    "x_axis_time_format": "%m/%Y",
+    "show_legend": true,
+    "legendOrientation": "top",
+    "legendType": "scroll",
+    "rich_tooltip": true,
+    "tooltipTimeFormat": "%m/%Y",
+    "show_value": false,
+    "y_axis_format": ",.0f",
+    "truncateYAxis": false,
+    "y_axis_bounds": [
+     null,
+     null
+    ],
+    "y_axis_title": "Gbit/s",
+    "y_axis_title_position": "Left",
+    "y_axis_title_margin": 40,
+    "x_axis_title_margin": 15,
+    "stack": null,
+    "only_total": true,
+    "zoomable": true,
+    "sort_series_type": "name",
+    "sort_series_ascending": true
+   }
+  },
+  {
+   "id": 13663,
+   "name": "Pic mensuel, détail",
+   "viz_type": "table",
+   "datasource": "4046__table",
+   "params": {
+    "datasource": "4046__table",
+    "viz_type": "table",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "query_mode": "aggregate",
+    "groupby": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "FORMAT(day_date, 'MMM yyyy', 'fr-FR')",
+      "label": "Mois"
+     }
+    ],
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(reel_max_gbps)",
+      "label": "Réel",
+      "hasCustomLabel": true,
+      "optionName": "metric_83f49d4a5d05"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(prevision_max_gbps)",
+      "label": "Prévision",
+      "hasCustomLabel": true,
+      "optionName": "metric_99999dfc1930"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(p95_haut)",
+      "label": "P95 haut",
+      "hasCustomLabel": true,
+      "optionName": "metric_f2f49225cd77"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "COUNT(reel_max_gbps)",
+      "label": "Jours mesurés",
+      "hasCustomLabel": true,
+      "optionName": "metric_07735935d712"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "COUNT(prevision_max_gbps)",
+      "label": "Jours prévus",
+      "hasCustomLabel": true,
+      "optionName": "metric_9ef9d81936fe"
+     }
+    ],
+    "temporal_columns_lookup": {},
+    "all_columns": [],
+    "percent_metrics": [],
+    "adhoc_filters": [
+     {
+      "clause": "WHERE",
+      "comparator": "No filter",
+      "expressionType": "SIMPLE",
+      "operator": "TEMPORAL_RANGE",
+      "subject": "day_date",
+      "filterOptionName": "t_080350e0788e"
+     }
+    ],
+    "order_by_cols": [],
+    "row_limit": 1000,
+    "timeseries_limit_metric": {
+     "expressionType": "SQL",
+     "sqlExpression": "MIN(day_date)",
+     "label": "Premier jour",
+     "hasCustomLabel": true,
+     "optionName": "metric_ccfe62f9681f"
+    },
+    "order_desc": true,
+    "table_timestamp_format": "%m/%Y",
+    "page_length": 12,
+    "include_search": false,
+    "show_cell_bars": false,
+    "allow_rearrange_columns": false,
+    "color_pn": false,
+    "conditional_formatting": [],
+    "column_config": {
+     "Réel": {
+      "d3NumberFormat": ",.0f"
+     },
+     "Prévision": {
+      "d3NumberFormat": ",.0f"
+     },
+     "P95 haut": {
+      "d3NumberFormat": ",.0f"
+     }
+    }
+   }
+  },
+  {
+   "id": 13664,
+   "name": "User Throughput, prévision et réel à 5 min",
+   "viz_type": "echarts_timeseries_line",
+   "datasource": "4045__table",
+   "params": {
+    "datasource": "4045__table",
+    "viz_type": "echarts_timeseries_line",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "x_axis": "start_time",
+    "time_grain_sqla": "PT5M",
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(reel_gbps)",
+      "label": "Réel",
+      "hasCustomLabel": true,
+      "optionName": "metric_7e07478277de"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(prevision_gbps)",
+      "label": "Prévision",
+      "hasCustomLabel": true,
+      "optionName": "metric_3a869e8a9471"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(p95_bas)",
+      "label": "P95 bas",
+      "hasCustomLabel": true,
+      "optionName": "metric_e2c3e32970a7"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(p95_haut)",
+      "label": "P95 haut",
+      "hasCustomLabel": true,
+      "optionName": "metric_f2f49225cd77"
+     }
+    ],
+    "groupby": [],
+    "adhoc_filters": [
+     {
+      "clause": "WHERE",
+      "comparator": "DATEADD(DATETIME(\"today\"), -7, day) : DATEADD(DATETIME(\"today\"), 7, day)",
+      "expressionType": "SIMPLE",
+      "operator": "TEMPORAL_RANGE",
+      "subject": "start_time",
+      "filterOptionName": "t_641d2b3b27b6"
+     }
+    ],
+    "row_limit": 20000,
+    "truncate_metric": true,
+    "show_legend": true,
+    "legendType": "scroll",
+    "legendOrientation": "top",
+    "rich_tooltip": true,
+    "tooltipTimeFormat": "%d/%m/%Y %H:%M",
+    "x_axis_time_format": "%d/%m %Hh",
+    "y_axis_format": ",.0f",
+    "markerEnabled": false,
+    "markerSize": 4,
+    "zoomable": true,
+    "seriesType": "line",
+    "area": false,
+    "opacity": 0.12,
+    "logAxis": false,
+    "minorSplitLine": false,
+    "y_axis_title": "Gbit/s",
+    "y_axis_title_position": "Left",
+    "y_axis_title_margin": 40,
+    "x_axis_title_margin": 15,
+    "truncateYAxis": true,
+    "y_axis_bounds": [
+     null,
+     null
+    ],
+    "sort_series_type": "name",
+    "sort_series_ascending": true,
+    "connectNulls": false,
+    "only_total": true
+   }
+  },
+  {
+   "id": 13665,
+   "name": "Pic journalier, réel et prévision",
+   "viz_type": "echarts_timeseries_line",
+   "datasource": "4046__table",
+   "params": {
+    "datasource": "4046__table",
+    "viz_type": "echarts_timeseries_line",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [
+     {
+      "name": "",
+      "annotationType": "EVENT",
+      "sourceType": "NATIVE",
+      "value": 1,
+      "show": true,
+      "showLabel": true,
+      "overrides": {
+       "time_range": null
+      },
+      "style": "dashed",
+      "opacity": "",
+      "width": 1,
+      "showMarkers": false,
+      "hideLine": false,
+      "color": "#5B6472",
+      "titleColumn": "",
+      "descriptionColumns": [],
+      "timeColumn": "",
+      "intervalEndColumn": ""
+     },
+     {
+      "name": "Jour férié",
+      "annotationType": "EVENT",
+      "sourceType": "NATIVE",
+      "value": 2,
+      "show": true,
+      "showLabel": false,
+      "overrides": {
+       "time_range": null
+      },
+      "style": "dashed",
+      "opacity": "",
+      "width": 1,
+      "showMarkers": false,
+      "hideLine": false,
+      "color": "#8A93A3",
+      "titleColumn": "",
+      "descriptionColumns": [],
+      "timeColumn": "",
+      "intervalEndColumn": ""
+     },
+     {
+      "name": "Ramadan",
+      "annotationType": "INTERVAL",
+      "sourceType": "NATIVE",
+      "value": 3,
+      "show": true,
+      "showLabel": true,
+      "overrides": {
+       "time_range": null
+      },
+      "style": "dashed",
+      "opacity": "opacityLow",
+      "width": 1,
+      "showMarkers": false,
+      "hideLine": false,
+      "color": "#8A93A3",
+      "titleColumn": "",
+      "descriptionColumns": [],
+      "timeColumn": "",
+      "intervalEndColumn": ""
+     },
+     {
+      "name": "CAN 2025",
+      "annotationType": "INTERVAL",
+      "sourceType": "NATIVE",
+      "value": 5,
+      "show": true,
+      "showLabel": true,
+      "overrides": {
+       "time_range": null
+      },
+      "style": "dashed",
+      "opacity": "opacityLow",
+      "width": 1,
+      "showMarkers": false,
+      "hideLine": false,
+      "color": "#8A93A3",
+      "titleColumn": "",
+      "descriptionColumns": [],
+      "timeColumn": "",
+      "intervalEndColumn": ""
+     }
+    ],
+    "x_axis": "day_date",
+    "time_grain_sqla": "P1D",
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(reel_max_gbps)",
+      "label": "Réel",
+      "hasCustomLabel": true,
+      "optionName": "metric_83f49d4a5d05"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(prevision_max_gbps)",
+      "label": "Prévision",
+      "hasCustomLabel": true,
+      "optionName": "metric_99999dfc1930"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(p95_bas)",
+      "label": "P95 bas",
+      "hasCustomLabel": true,
+      "optionName": "metric_e2c3e32970a7"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(p95_haut)",
+      "label": "P95 haut",
+      "hasCustomLabel": true,
+      "optionName": "metric_f2f49225cd77"
+     }
+    ],
+    "groupby": [],
+    "adhoc_filters": [
+     {
+      "clause": "WHERE",
+      "comparator": "No filter",
+      "expressionType": "SIMPLE",
+      "operator": "TEMPORAL_RANGE",
+      "subject": "day_date",
+      "filterOptionName": "t_080350e0788e"
+     }
+    ],
+    "row_limit": 10000,
+    "truncate_metric": true,
+    "show_legend": true,
+    "legendType": "scroll",
+    "legendOrientation": "top",
+    "rich_tooltip": true,
+    "tooltipTimeFormat": "%d/%m/%Y",
+    "x_axis_time_format": "%m/%Y",
+    "y_axis_format": ",.0f",
+    "markerEnabled": false,
+    "markerSize": 4,
+    "zoomable": true,
+    "seriesType": "line",
+    "area": false,
+    "opacity": 0.12,
+    "logAxis": false,
+    "minorSplitLine": false,
+    "y_axis_title": "Gbit/s",
+    "y_axis_title_position": "Left",
+    "y_axis_title_margin": 40,
+    "x_axis_title_margin": 15,
+    "truncateYAxis": true,
+    "y_axis_bounds": [
+     null,
+     null
+    ],
+    "sort_series_type": "name",
+    "sort_series_ascending": true,
+    "connectNulls": false,
+    "only_total": true
+   }
+  },
+  {
+   "id": 13666,
+   "name": "Statistiques au pic journalier",
+   "viz_type": "handlebars",
+   "datasource": "4047__table",
+   "params": {
+    "datasource": "4047__table",
+    "viz_type": "handlebars",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "query_mode": "aggregate",
+    "groupby": [],
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MIN(CAST(tp_par_attache AS FLOAT)) AS DECIMAL(18, 3))",
+      "label": "tpa_min",
+      "hasCustomLabel": true,
+      "optionName": "metric_9641bf6ce969"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(AVG(CAST(tp_par_attache AS FLOAT)) AS DECIMAL(18, 3))",
+      "label": "tpa_moy",
+      "hasCustomLabel": true,
+      "optionName": "metric_9aeeeac94e6d"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MAX(CAST(tp_par_attache AS FLOAT)) AS DECIMAL(18, 3))",
+      "label": "tpa_max",
+      "hasCustomLabel": true,
+      "optionName": "metric_affd12f8dd1e"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MIN(CAST(user_tp_gbps AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "utp_min",
+      "hasCustomLabel": true,
+      "optionName": "metric_7d02a158b8b1"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(AVG(CAST(user_tp_gbps AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "utp_moy",
+      "hasCustomLabel": true,
+      "optionName": "metric_510c7932915e"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MAX(CAST(user_tp_gbps AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "utp_max",
+      "hasCustomLabel": true,
+      "optionName": "metric_a061dcac2316"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MIN(CAST(global_tp_gbps AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "gtp_min",
+      "hasCustomLabel": true,
+      "optionName": "metric_68b182cf40ab"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(AVG(CAST(global_tp_gbps AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "gtp_moy",
+      "hasCustomLabel": true,
+      "optionName": "metric_9972df03a5eb"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MAX(CAST(global_tp_gbps AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "gtp_max",
+      "hasCustomLabel": true,
+      "optionName": "metric_249f46994bc3"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MIN(CAST(users_5g_nsa AS FLOAT)) AS DECIMAL(18, 0))",
+      "label": "nsa_min",
+      "hasCustomLabel": true,
+      "optionName": "metric_2e63b13a2a04"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(AVG(CAST(users_5g_nsa AS FLOAT)) AS DECIMAL(18, 0))",
+      "label": "nsa_moy",
+      "hasCustomLabel": true,
+      "optionName": "metric_b424d55a13b5"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MAX(CAST(users_5g_nsa AS FLOAT)) AS DECIMAL(18, 0))",
+      "label": "nsa_max",
+      "hasCustomLabel": true,
+      "optionName": "metric_1f15a8cd018c"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MIN(CAST(attaches_total AS FLOAT)) AS DECIMAL(18, 0))",
+      "label": "tot_min",
+      "hasCustomLabel": true,
+      "optionName": "metric_2d7a34e8a730"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(AVG(CAST(attaches_total AS FLOAT)) AS DECIMAL(18, 0))",
+      "label": "tot_moy",
+      "hasCustomLabel": true,
+      "optionName": "metric_cd7199ea12c6"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MAX(CAST(attaches_total AS FLOAT)) AS DECIMAL(18, 0))",
+      "label": "tot_max",
+      "hasCustomLabel": true,
+      "optionName": "metric_db2c88620f6c"
+     }
+    ],
+    "percent_metrics": [],
+    "all_columns": [],
+    "adhoc_filters": [
+     {
+      "clause": "WHERE",
+      "comparator": "No filter",
+      "expressionType": "SIMPLE",
+      "operator": "TEMPORAL_RANGE",
+      "subject": "day_date",
+      "filterOptionName": "t_080350e0788e"
+     }
+    ],
+    "row_limit": 1,
+    "order_desc": true,
+    "handlebarsTemplate": "<div itemprop=\"stats\" title=\"Sur la période affichée\">{{#each data}}<div itemprop=\"st\"><span itemprop=\"st-n\">Débit par attaché (Mbit/s)</span><div itemprop=\"st-v\"><span><i>Min</i><b>{{formatNumber tpa_min \"fr-FR\"}}</b></span><span><i>Moyenne</i><b>{{formatNumber tpa_moy \"fr-FR\"}}</b></span><span><i>Max</i><b>{{formatNumber tpa_max \"fr-FR\"}}</b></span></div></div><div itemprop=\"st\"><span itemprop=\"st-n\">User Throughput (Gbit/s)</span><div itemprop=\"st-v\"><span><i>Min</i><b>{{formatNumber utp_min \"fr-FR\"}}</b></span><span><i>Moyenne</i><b>{{formatNumber utp_moy \"fr-FR\"}}</b></span><span><i>Max</i><b>{{formatNumber utp_max \"fr-FR\"}}</b></span></div></div><div itemprop=\"st\"><span itemprop=\"st-n\">Global Throughput (Gbit/s)</span><div itemprop=\"st-v\"><span><i>Min</i><b>{{formatNumber gtp_min \"fr-FR\"}}</b></span><span><i>Moyenne</i><b>{{formatNumber gtp_moy \"fr-FR\"}}</b></span><span><i>Max</i><b>{{formatNumber gtp_max \"fr-FR\"}}</b></span></div></div><div itemprop=\"st\"><span itemprop=\"st-n\">Utilisateurs 4/5G NSA</span><div itemprop=\"st-v\"><span><i>Min</i><b>{{formatNumber nsa_min \"fr-FR\"}}</b></span><span><i>Moyenne</i><b>{{formatNumber nsa_moy \"fr-FR\"}}</b></span><span><i>Max</i><b>{{formatNumber nsa_max \"fr-FR\"}}</b></span></div></div><div itemprop=\"st\"><span itemprop=\"st-n\">Total des attachés</span><div itemprop=\"st-v\"><span><i>Min</i><b>{{formatNumber tot_min \"fr-FR\"}}</b></span><span><i>Moyenne</i><b>{{formatNumber tot_moy \"fr-FR\"}}</b></span><span><i>Max</i><b>{{formatNumber tot_max \"fr-FR\"}}</b></span></div></div>{{/each}}</div>",
+    "styleTemplate": ""
+   }
+  },
+  {
+   "id": 13667,
+   "name": "User Throughput au pic journalier",
+   "viz_type": "echarts_timeseries_line",
+   "datasource": "4047__table",
+   "params": {
+    "datasource": "4047__table",
+    "viz_type": "echarts_timeseries_line",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "x_axis": "day_date",
+    "time_grain_sqla": "P1D",
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(user_tp_gbps)",
+      "label": "User Throughput",
+      "hasCustomLabel": true,
+      "optionName": "metric_64b35f9b4ea3"
+     }
+    ],
+    "groupby": [],
+    "adhoc_filters": [
+     {
+      "clause": "WHERE",
+      "comparator": "No filter",
+      "expressionType": "SIMPLE",
+      "operator": "TEMPORAL_RANGE",
+      "subject": "day_date",
+      "filterOptionName": "t_080350e0788e"
+     }
+    ],
+    "row_limit": 10000,
+    "truncate_metric": true,
+    "show_legend": false,
+    "legendType": "scroll",
+    "legendOrientation": "top",
+    "rich_tooltip": true,
+    "tooltipTimeFormat": "%d/%m/%Y",
+    "x_axis_time_format": "%m/%Y",
+    "y_axis_format": ",.0f",
+    "markerEnabled": false,
+    "markerSize": 4,
+    "zoomable": true,
+    "seriesType": "line",
+    "area": false,
+    "opacity": 0.12,
+    "logAxis": false,
+    "minorSplitLine": false,
+    "y_axis_title": "Gbit/s",
+    "y_axis_title_position": "Left",
+    "y_axis_title_margin": 40,
+    "x_axis_title_margin": 15,
+    "truncateYAxis": true,
+    "y_axis_bounds": [
+     null,
+     null
+    ],
+    "sort_series_type": "name",
+    "sort_series_ascending": true,
+    "connectNulls": false,
+    "only_total": true
+   }
+  },
+  {
+   "id": 13668,
+   "name": "Débit par attaché au pic journalier",
+   "viz_type": "echarts_timeseries_line",
+   "datasource": "4047__table",
+   "params": {
+    "datasource": "4047__table",
+    "viz_type": "echarts_timeseries_line",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "x_axis": "day_date",
+    "time_grain_sqla": "P1D",
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(tp_par_attache)",
+      "label": "Débit par attaché",
+      "hasCustomLabel": true,
+      "optionName": "metric_134c241ac5b9"
+     }
+    ],
+    "groupby": [],
+    "adhoc_filters": [
+     {
+      "clause": "WHERE",
+      "comparator": "No filter",
+      "expressionType": "SIMPLE",
+      "operator": "TEMPORAL_RANGE",
+      "subject": "day_date",
+      "filterOptionName": "t_080350e0788e"
+     }
+    ],
+    "row_limit": 10000,
+    "truncate_metric": true,
+    "show_legend": false,
+    "legendType": "scroll",
+    "legendOrientation": "top",
+    "rich_tooltip": true,
+    "tooltipTimeFormat": "%d/%m/%Y",
+    "x_axis_time_format": "%m/%Y",
+    "y_axis_format": ".3f",
+    "markerEnabled": false,
+    "markerSize": 4,
+    "zoomable": true,
+    "seriesType": "line",
+    "area": false,
+    "opacity": 0.12,
+    "logAxis": false,
+    "minorSplitLine": false,
+    "y_axis_title": "Mbit/s",
+    "y_axis_title_position": "Left",
+    "y_axis_title_margin": 40,
+    "x_axis_title_margin": 15,
+    "truncateYAxis": true,
+    "y_axis_bounds": [
+     null,
+     null
+    ],
+    "sort_series_type": "name",
+    "sort_series_ascending": true,
+    "connectNulls": false,
+    "only_total": true
+   }
+  },
+  {
+   "id": 13669,
+   "name": "Au pic journalier",
+   "viz_type": "handlebars",
+   "datasource": "4047__table",
+   "params": {
+    "datasource": "4047__table",
+    "viz_type": "handlebars",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "query_mode": "aggregate",
+    "groupby": [],
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MIN(CAST(tp_par_attache AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "tpa_min",
+      "hasCustomLabel": true,
+      "optionName": "metric_d054cd5e8191"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(AVG(CAST(tp_par_attache AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "tpa_moy",
+      "hasCustomLabel": true,
+      "optionName": "metric_c63a5d54fba5"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MAX(CAST(tp_par_attache AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "tpa_max",
+      "hasCustomLabel": true,
+      "optionName": "metric_97fb997f076e"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MIN(CAST(user_tp_gbps AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "utp_min",
+      "hasCustomLabel": true,
+      "optionName": "metric_7d02a158b8b1"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(AVG(CAST(user_tp_gbps AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "utp_moy",
+      "hasCustomLabel": true,
+      "optionName": "metric_510c7932915e"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MAX(CAST(user_tp_gbps AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "utp_max",
+      "hasCustomLabel": true,
+      "optionName": "metric_a061dcac2316"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MIN(CAST(global_tp_gbps AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "gtp_min",
+      "hasCustomLabel": true,
+      "optionName": "metric_68b182cf40ab"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(AVG(CAST(global_tp_gbps AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "gtp_moy",
+      "hasCustomLabel": true,
+      "optionName": "metric_9972df03a5eb"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MAX(CAST(global_tp_gbps AS FLOAT)) AS DECIMAL(18, 2))",
+      "label": "gtp_max",
+      "hasCustomLabel": true,
+      "optionName": "metric_249f46994bc3"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MIN(CAST(users_5g_nsa AS FLOAT)) AS DECIMAL(18, 0))",
+      "label": "nsa_min",
+      "hasCustomLabel": true,
+      "optionName": "metric_2e63b13a2a04"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(AVG(CAST(users_5g_nsa AS FLOAT)) AS DECIMAL(18, 0))",
+      "label": "nsa_moy",
+      "hasCustomLabel": true,
+      "optionName": "metric_b424d55a13b5"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MAX(CAST(users_5g_nsa AS FLOAT)) AS DECIMAL(18, 0))",
+      "label": "nsa_max",
+      "hasCustomLabel": true,
+      "optionName": "metric_1f15a8cd018c"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MIN(CAST(attaches_total AS FLOAT)) AS DECIMAL(18, 0))",
+      "label": "tot_min",
+      "hasCustomLabel": true,
+      "optionName": "metric_2d7a34e8a730"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(AVG(CAST(attaches_total AS FLOAT)) AS DECIMAL(18, 0))",
+      "label": "tot_moy",
+      "hasCustomLabel": true,
+      "optionName": "metric_cd7199ea12c6"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "CAST(MAX(CAST(attaches_total AS FLOAT)) AS DECIMAL(18, 0))",
+      "label": "tot_max",
+      "hasCustomLabel": true,
+      "optionName": "metric_db2c88620f6c"
+     }
+    ],
+    "percent_metrics": [],
+    "all_columns": [],
+    "adhoc_filters": [
+     {
+      "clause": "WHERE",
+      "comparator": "No filter",
+      "expressionType": "SIMPLE",
+      "operator": "TEMPORAL_RANGE",
+      "subject": "day_date",
+      "filterOptionName": "t_080350e0788e"
+     }
+    ],
+    "row_limit": 1,
+    "order_desc": true,
+    "handlebarsTemplate": "<div itemprop=\"stats\" title=\"Sur la période affichée\">{{#each data}}<div itemprop=\"st\"><span itemprop=\"st-n\">Débit par attaché (Mbit/s)</span><div itemprop=\"st-v\"><span><i>Min</i><b>{{formatNumber tpa_min \"fr-FR\"}}</b></span><span><i>Moyenne</i><b>{{formatNumber tpa_moy \"fr-FR\"}}</b></span><span><i>Max</i><b>{{formatNumber tpa_max \"fr-FR\"}}</b></span></div></div><div itemprop=\"st\"><span itemprop=\"st-n\">User Throughput (Gbit/s)</span><div itemprop=\"st-v\"><span><i>Min</i><b>{{formatNumber utp_min \"fr-FR\"}}</b></span><span><i>Moyenne</i><b>{{formatNumber utp_moy \"fr-FR\"}}</b></span><span><i>Max</i><b>{{formatNumber utp_max \"fr-FR\"}}</b></span></div></div><div itemprop=\"st\"><span itemprop=\"st-n\">Global Throughput (Gbit/s)</span><div itemprop=\"st-v\"><span><i>Min</i><b>{{formatNumber gtp_min \"fr-FR\"}}</b></span><span><i>Moyenne</i><b>{{formatNumber gtp_moy \"fr-FR\"}}</b></span><span><i>Max</i><b>{{formatNumber gtp_max \"fr-FR\"}}</b></span></div></div><div itemprop=\"st\"><span itemprop=\"st-n\">Utilisateurs 4/5G NSA</span><div itemprop=\"st-v\"><span><i>Min</i><b>{{formatNumber nsa_min \"fr-FR\"}}</b></span><span><i>Moyenne</i><b>{{formatNumber nsa_moy \"fr-FR\"}}</b></span><span><i>Max</i><b>{{formatNumber nsa_max \"fr-FR\"}}</b></span></div></div><div itemprop=\"st\"><span itemprop=\"st-n\">Total des attachés</span><div itemprop=\"st-v\"><span><i>Min</i><b>{{formatNumber tot_min \"fr-FR\"}}</b></span><span><i>Moyenne</i><b>{{formatNumber tot_moy \"fr-FR\"}}</b></span><span><i>Max</i><b>{{formatNumber tot_max \"fr-FR\"}}</b></span></div></div>{{/each}}</div>",
+    "styleTemplate": ""
+   }
+  },
+  {
+   "id": 13670,
+   "name": "Attachés au pic journalier par technologie, et débit par attaché",
+   "viz_type": "mixed_timeseries",
+   "datasource": "4047__table",
+   "params": {
+    "datasource": "4047__table",
+    "viz_type": "mixed_timeseries",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "x_axis": "day_date",
+    "time_grain_sqla": "P1D",
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(attaches_3g)",
+      "label": "3G (Iu)",
+      "hasCustomLabel": true,
+      "optionName": "metric_cf98642b3f21"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(attaches_2g)",
+      "label": "2G (Gb)",
+      "hasCustomLabel": true,
+      "optionName": "metric_ff87c20220ac"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(attaches_4g)",
+      "label": "4G",
+      "hasCustomLabel": true,
+      "optionName": "metric_e49d2535ce7a"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(users_5g_nsa)",
+      "label": "4/5G NSA",
+      "hasCustomLabel": true,
+      "optionName": "metric_e16dc1a2378e"
+     }
+    ],
+    "metrics_b": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(tp_par_attache)",
+      "label": "Débit par attaché",
+      "hasCustomLabel": true,
+      "optionName": "metric_134c241ac5b9"
+     }
+    ],
+    "groupby": [],
+    "groupby_b": [],
+    "adhoc_filters": [
+     {
+      "clause": "WHERE",
+      "comparator": "No filter",
+      "expressionType": "SIMPLE",
+      "operator": "TEMPORAL_RANGE",
+      "subject": "day_date",
+      "filterOptionName": "t_080350e0788e"
+     }
+    ],
+    "adhoc_filters_b": [
+     {
+      "clause": "WHERE",
+      "comparator": "No filter",
+      "expressionType": "SIMPLE",
+      "operator": "TEMPORAL_RANGE",
+      "subject": "day_date",
+      "filterOptionName": "t_080350e0788e"
+     }
+    ],
+    "seriesType": "bar",
+    "seriesTypeB": "line",
+    "stack": true,
+    "stackB": false,
+    "yAxisIndex": 0,
+    "yAxisIndexB": 1,
+    "area": false,
+    "areaB": false,
+    "opacity": 1,
+    "opacityB": 1,
+    "markerEnabled": false,
+    "markerEnabledB": false,
+    "markerSize": 4,
+    "markerSizeB": 4,
+    "show_legend": true,
+    "legendType": "scroll",
+    "legendOrientation": "top",
+    "rich_tooltip": true,
+    "tooltipTimeFormat": "%d/%m/%Y",
+    "x_axis_time_format": "%m/%Y",
+    "zoomable": true,
+    "y_axis_format": ".3s",
+    "y_axis_format_secondary": ".2f",
+    "truncateYAxis": false,
+    "y_axis_bounds": [
+     null,
+     null
+    ],
+    "y_axis_bounds_secondary": [
+     null,
+     null
+    ],
+    "logAxis": false,
+    "minorSplitLine": false,
+    "truncate_metric": true,
+    "row_limit": 10000,
+    "row_limit_b": 10000,
+    "order_desc": true,
+    "order_desc_b": true,
+    "only_total": true,
+    "sort_series_type": "sum",
+    "sort_series_ascending": false,
+    "sort_series_typeB": "name",
+    "sort_series_ascendingB": true
+   }
+  },
+  {
+   "id": 13671,
+   "name": "Débit par attaché au pic, par technologie",
+   "viz_type": "echarts_timeseries_line",
+   "datasource": "4047__table",
+   "params": {
+    "datasource": "4047__table",
+    "viz_type": "echarts_timeseries_line",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "x_axis": "day_date",
+    "time_grain_sqla": "P1D",
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(tp_par_attache_3g)",
+      "label": "3G (Iu)",
+      "hasCustomLabel": true,
+      "optionName": "metric_9601c290ce08"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(tp_par_attache_2g)",
+      "label": "2G (Gb)",
+      "hasCustomLabel": true,
+      "optionName": "metric_556a9aa0f936"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(tp_par_attache_4g)",
+      "label": "4G",
+      "hasCustomLabel": true,
+      "optionName": "metric_acb24150dcb1"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(tp_par_attache_5g_nsa)",
+      "label": "4/5G NSA",
+      "hasCustomLabel": true,
+      "optionName": "metric_f9d7ce3d72c6"
+     }
+    ],
+    "groupby": [],
+    "adhoc_filters": [
+     {
+      "clause": "WHERE",
+      "comparator": "No filter",
+      "expressionType": "SIMPLE",
+      "operator": "TEMPORAL_RANGE",
+      "subject": "day_date",
+      "filterOptionName": "t_080350e0788e"
+     }
+    ],
+    "row_limit": 10000,
+    "truncate_metric": true,
+    "show_legend": true,
+    "legendType": "scroll",
+    "legendOrientation": "top",
+    "rich_tooltip": true,
+    "tooltipTimeFormat": "%d/%m/%Y",
+    "x_axis_time_format": "%m/%Y",
+    "y_axis_format": ".2f",
+    "markerEnabled": false,
+    "markerSize": 4,
+    "zoomable": true,
+    "seriesType": "line",
+    "area": false,
+    "opacity": 0.12,
+    "logAxis": false,
+    "minorSplitLine": false,
+    "y_axis_title": "Mbit/s",
+    "y_axis_title_position": "Left",
+    "y_axis_title_margin": 40,
+    "x_axis_title_margin": 15,
+    "truncateYAxis": true,
+    "y_axis_bounds": [
+     null,
+     null
+    ],
+    "sort_series_type": "name",
+    "sort_series_ascending": true,
+    "connectNulls": false,
+    "only_total": true
+   }
+  },
+  {
+   "id": 13673,
+   "name": "Pic journalier, réel et prévision",
+   "viz_type": "echarts_timeseries_line",
+   "datasource": "4046__table",
+   "params": {
+    "datasource": "4046__table",
+    "viz_type": "echarts_timeseries_line",
+    "color_scheme": "supersetColors",
+    "annotation_layers": [],
+    "x_axis": "day_date",
+    "time_grain_sqla": "P1D",
+    "metrics": [
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(reel_max_gbps)",
+      "label": "Réel",
+      "hasCustomLabel": true,
+      "optionName": "metric_83f49d4a5d05"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(prevision_max_gbps)",
+      "label": "Prévision",
+      "hasCustomLabel": true,
+      "optionName": "metric_99999dfc1930"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(p95_bas)",
+      "label": "P95 bas",
+      "hasCustomLabel": true,
+      "optionName": "metric_e2c3e32970a7"
+     },
+     {
+      "expressionType": "SQL",
+      "sqlExpression": "MAX(p95_haut)",
+      "label": "P95 haut",
+      "hasCustomLabel": true,
+      "optionName": "metric_f2f49225cd77"
+     }
+    ],
+    "groupby": [],
+    "adhoc_filters": [
+     {
+      "clause": "WHERE",
+      "comparator": "No filter",
+      "expressionType": "SIMPLE",
+      "operator": "TEMPORAL_RANGE",
+      "subject": "day_date",
+      "filterOptionName": "t_080350e0788e"
+     }
+    ],
+    "row_limit": 10000,
+    "truncate_metric": true,
+    "show_legend": true,
+    "legendType": "scroll",
+    "legendOrientation": "top",
+    "rich_tooltip": true,
+    "tooltipTimeFormat": "%d/%m/%Y",
+    "x_axis_time_format": "%m/%Y",
+    "y_axis_format": ",.0f",
+    "markerEnabled": false,
+    "markerSize": 4,
+    "zoomable": true,
+    "seriesType": "line",
+    "area": false,
+    "opacity": 0.12,
+    "logAxis": false,
+    "minorSplitLine": false,
+    "y_axis_title": "Gbit/s",
+    "y_axis_title_position": "Left",
+    "y_axis_title_margin": 40,
+    "x_axis_title_margin": 15,
+    "truncateYAxis": true,
+    "y_axis_bounds": [
+     null,
+     null
+    ],
+    "sort_series_type": "name",
+    "sort_series_ascending": true,
+    "connectNulls": false,
+    "only_total": true
+   }
+  }
+ ],
+ "annotation_layers": [
+  {
+   "id": 1,
+   "name": "Calendrier Maroc · fêtes religieuses",
+   "descr": "Aïd al-Fitr, Aïd al-Adha, 1er Moharram, Aïd al-Mawlid (Maroc). 2025-2026 officiels, 2027 estimés.",
+   "annotations": [
+    {
+     "start": "2025-03-31",
+     "end": "2025-03-31",
+     "title": "Aïd al-Fitr",
+     "note": "officiel, 2 jours"
+    },
+    {
+     "start": "2025-06-07",
+     "end": "2025-06-07",
+     "title": "Aïd al-Adha",
+     "note": "officiel, 2 jours"
+    },
+    {
+     "start": "2025-06-27",
+     "end": "2025-06-27",
+     "title": "1er Moharram",
+     "note": "officiel"
+    },
+    {
+     "start": "2025-09-05",
+     "end": "2025-09-05",
+     "title": "Aïd al-Mawlid",
+     "note": "officiel, 2 jours"
+    },
+    {
+     "start": "2026-03-20",
+     "end": "2026-03-20",
+     "title": "Aïd al-Fitr",
+     "note": "officiel, 2 jours"
+    },
+    {
+     "start": "2026-05-27",
+     "end": "2026-05-27",
+     "title": "Aïd al-Adha",
+     "note": "2 jours, une seule source"
+    },
+    {
+     "start": "2026-06-17",
+     "end": "2026-06-17",
+     "title": "1er Moharram",
+     "note": "officiel"
+    },
+    {
+     "start": "2026-08-25",
+     "end": "2026-08-25",
+     "title": "Aïd al-Mawlid",
+     "note": "officiel, 2 jours"
+    },
+    {
+     "start": "2027-03-10",
+     "end": "2027-03-10",
+     "title": "Aïd al-Fitr (estimé)",
+     "note": "estimé ±1 jour, à corriger à l'annonce des Habous"
+    },
+    {
+     "start": "2027-05-16",
+     "end": "2027-05-16",
+     "title": "Aïd al-Adha (estimé)",
+     "note": "estimé ±1 jour, à corriger à l'annonce des Habous"
+    },
+    {
+     "start": "2027-06-06",
+     "end": "2027-06-06",
+     "title": "1er Moharram (estimé)",
+     "note": "estimé ±1 jour, à corriger à l'annonce des Habous"
+    },
+    {
+     "start": "2027-08-15",
+     "end": "2027-08-15",
+     "title": "Aïd al-Mawlid (estimé)",
+     "note": "estimé ±1 jour, à corriger à l'annonce des Habous"
+    }
+   ]
+  },
+  {
+   "id": 2,
+   "name": "Calendrier Maroc · jours fériés nationaux",
+   "descr": "Jours fériés civils fixes du Maroc, 2025-2027.",
+   "annotations": [
+    {
+     "start": "2025-01-01",
+     "end": "2025-01-01",
+     "title": "Nouvel an",
+     "note": "fixe"
+    },
+    {
+     "start": "2025-01-11",
+     "end": "2025-01-11",
+     "title": "Manifeste de l'Indépendance",
+     "note": "fixe"
+    },
+    {
+     "start": "2025-01-14",
+     "end": "2025-01-14",
+     "title": "Nouvel an amazigh",
+     "note": "fixe"
+    },
+    {
+     "start": "2025-05-01",
+     "end": "2025-05-01",
+     "title": "Fête du Travail",
+     "note": "fixe"
+    },
+    {
+     "start": "2025-07-30",
+     "end": "2025-07-30",
+     "title": "Fête du Trône",
+     "note": "fixe"
+    },
+    {
+     "start": "2025-08-14",
+     "end": "2025-08-14",
+     "title": "Allégeance Oued Eddahab",
+     "note": "fixe"
+    },
+    {
+     "start": "2025-08-20",
+     "end": "2025-08-20",
+     "title": "Révolution du Roi et du Peuple",
+     "note": "fixe"
+    },
+    {
+     "start": "2025-08-21",
+     "end": "2025-08-21",
+     "title": "Fête de la Jeunesse",
+     "note": "fixe"
+    },
+    {
+     "start": "2025-11-06",
+     "end": "2025-11-06",
+     "title": "Marche verte",
+     "note": "fixe"
+    },
+    {
+     "start": "2025-11-18",
+     "end": "2025-11-18",
+     "title": "Fête de l'Indépendance",
+     "note": "fixe"
+    },
+    {
+     "start": "2026-01-01",
+     "end": "2026-01-01",
+     "title": "Nouvel an",
+     "note": "fixe"
+    },
+    {
+     "start": "2026-01-11",
+     "end": "2026-01-11",
+     "title": "Manifeste de l'Indépendance",
+     "note": "fixe"
+    },
+    {
+     "start": "2026-01-14",
+     "end": "2026-01-14",
+     "title": "Nouvel an amazigh",
+     "note": "fixe"
+    },
+    {
+     "start": "2026-05-01",
+     "end": "2026-05-01",
+     "title": "Fête du Travail",
+     "note": "fixe"
+    },
+    {
+     "start": "2026-07-30",
+     "end": "2026-07-30",
+     "title": "Fête du Trône",
+     "note": "fixe"
+    },
+    {
+     "start": "2026-08-14",
+     "end": "2026-08-14",
+     "title": "Allégeance Oued Eddahab",
+     "note": "fixe"
+    },
+    {
+     "start": "2026-08-20",
+     "end": "2026-08-20",
+     "title": "Révolution du Roi et du Peuple",
+     "note": "fixe"
+    },
+    {
+     "start": "2026-08-21",
+     "end": "2026-08-21",
+     "title": "Fête de la Jeunesse",
+     "note": "fixe"
+    },
+    {
+     "start": "2026-10-31",
+     "end": "2026-10-31",
+     "title": "Fête de l'Unité",
+     "note": "fixe, depuis 2026"
+    },
+    {
+     "start": "2026-11-06",
+     "end": "2026-11-06",
+     "title": "Marche verte",
+     "note": "fixe"
+    },
+    {
+     "start": "2026-11-18",
+     "end": "2026-11-18",
+     "title": "Fête de l'Indépendance",
+     "note": "fixe"
+    },
+    {
+     "start": "2027-01-01",
+     "end": "2027-01-01",
+     "title": "Nouvel an",
+     "note": "fixe"
+    },
+    {
+     "start": "2027-01-11",
+     "end": "2027-01-11",
+     "title": "Manifeste de l'Indépendance",
+     "note": "fixe"
+    },
+    {
+     "start": "2027-01-14",
+     "end": "2027-01-14",
+     "title": "Nouvel an amazigh",
+     "note": "fixe"
+    },
+    {
+     "start": "2027-05-01",
+     "end": "2027-05-01",
+     "title": "Fête du Travail",
+     "note": "fixe"
+    },
+    {
+     "start": "2027-07-30",
+     "end": "2027-07-30",
+     "title": "Fête du Trône",
+     "note": "fixe"
+    },
+    {
+     "start": "2027-08-14",
+     "end": "2027-08-14",
+     "title": "Allégeance Oued Eddahab",
+     "note": "fixe"
+    },
+    {
+     "start": "2027-08-20",
+     "end": "2027-08-20",
+     "title": "Révolution du Roi et du Peuple",
+     "note": "fixe"
+    },
+    {
+     "start": "2027-08-21",
+     "end": "2027-08-21",
+     "title": "Fête de la Jeunesse",
+     "note": "fixe"
+    },
+    {
+     "start": "2027-10-31",
+     "end": "2027-10-31",
+     "title": "Fête de l'Unité",
+     "note": "fixe"
+    },
+    {
+     "start": "2027-11-06",
+     "end": "2027-11-06",
+     "title": "Marche verte",
+     "note": "fixe"
+    },
+    {
+     "start": "2027-11-18",
+     "end": "2027-11-18",
+     "title": "Fête de l'Indépendance",
+     "note": "fixe"
+    }
+   ]
+  },
+  {
+   "id": 3,
+   "name": "Calendrier Maroc · Ramadan",
+   "descr": "Mois de Ramadan au Maroc. 2025-2026 officiels, 2027 estimé.",
+   "annotations": [
+    {
+     "start": "2025-03-02",
+     "end": "2025-03-30",
+     "title": "2025",
+     "note": "officiel"
+    },
+    {
+     "start": "2026-02-19",
+     "end": "2026-03-19",
+     "title": "2026",
+     "note": "officiel"
+    },
+    {
+     "start": "2027-02-09",
+     "end": "2027-03-09",
+     "title": "2027 estimé",
+     "note": "estimé ±1 jour"
+    }
+   ]
+  },
+  {
+   "id": 5,
+   "name": "Calendrier Maroc · grands événements",
+   "descr": "Grands événements au Maroc (sport, etc.).",
+   "annotations": [
+    {
+     "start": "2025-12-21",
+     "end": "2026-01-18",
+     "title": "",
+     "note": "Coupe d'Afrique des nations"
+    }
+   ]
+  }
+ ]
+}
