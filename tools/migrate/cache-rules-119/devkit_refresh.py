@@ -39,8 +39,10 @@ HOW. Two halves in one file:
       · every request recorded on it is re-queried at its run if it was opened within two of its periods (14 days,
         62 days): B3's « opened in the last 7 days » would have left a monthly dashboard on last month's data;
       · its requests are the last ones dropped when the list reaches DEVKIT_REFRESH_MAX.
-    An interval (refresh:1h, refresh:30m) is honoured on the local sources only (PostgreSQL, SQL Server): on Oracle
-    and the CEM it is ignored and the daily time applies (owner's rule, 2026-12-01). SharpSight ▸ Santé shows each
+    An interval (refresh:1h, refresh:30m) runs as such on the local sources (PostgreSQL, SQL Server). On Oracle and
+    the CEM it becomes times of the day counted from midnight — refresh:6h → 00:00, 06:00, 12:00, 18:00 (owner,
+    2026-12-15, dashboard 365) — when it is DEVKIT_DAILY_MIN_EVERY_MIN (360: six hours) or longer; a shorter one
+    is ignored and the daily time applies (owner's rule, 2026-12-01). SharpSight ▸ Santé shows each
     dashboard's schedule in words, and a tag it could not read.
 
     BETWEEN TWO REFRESHES THE DATABASE IS NOT ASKED. A cached result would expire on its own after the cache
@@ -70,7 +72,9 @@ DEVKIT_DAILY_BACKENDS (« oracle ») follows DEVKIT_DAILY_REFRESH_AT (« 07:30 �
     and the cached result is served. A view nobody had asked for yet (a new filter value) reads the source once,
     and is then kept until the next run like the others;
   · DEVKIT_DAILY_CONNECTIONS (« cem=07:00 », owner 2026-12-08) does the same for named connections at their own
-    time, and their requests run ONE AT A TIME in a thread of their own, beside (not behind) the other sources;
+    time, and their requests run ONE AT A TIME in a thread of their own, beside (not behind) the other sources —
+    DEVKIT_CEM_PARALLEL such lines side by side (owner, 2026-12-15: 3); a refresh:HH:MM tag on a dashboard sets the
+    time of its CEM charts too (owner, 2026-12-15: the health checks at 06:00);
   · an Admin forces a re-read with Superset's own « Refresh dashboard », or with the « Recharger depuis la source »
     button this kit adds to a dashboard's header (POST /devkit/refresh/<dashboard>): the refresher then re-queries
     that dashboard's recorded requests, one at a time, and the page follows its progress and reloads.
@@ -123,7 +127,13 @@ KEEP_EVERY = 600
 MOVED_AGAIN = 6 * 3600                       # a key that moves again this soon after its re-query waits this long
 DAILY_MARGIN = 12 * 3600                   # a daily entry outlives its next run by this much, should that run be late
 CEM_TIMEOUT_S = int(os.environ.get("DEVKIT_CEM_TIMEOUT", "900") or 0)   # the CEM line waits this long, then moves on
+CEM_PARALLEL = max(1, int(os.environ.get("DEVKIT_CEM_PARALLEL", "1") or 1))  # CEM lines side by side (owner 12-15: 3)
+# the shortest interval tag honoured on Oracle and the CEM (owner 12-15: refresh:6h on 365); shorter ones are ignored
+DAILY_MIN_EVERY_MIN = max(60, int(os.environ.get("DEVKIT_DAILY_MIN_EVERY_MIN", "360") or 360))
 DAILY_TRIES = 3                             # a daily request that fails is tried again this many times, ten minutes apart
+# owner, 2026-12-16 « I don't want the refresh to run infinitely »: a scheduled request is asked at most this many times
+# per run of its schedule, whatever comes back (failed, an old result, a key that keeps going); then the next run
+MAX_TRIES_PER_RUN = max(1, int(os.environ.get("DEVKIT_MAX_TRIES_PER_RUN", "3") or 3))
 COST_KEY = "devkit_refresh:cost"             # hash: dataset id -> seconds one of its queries takes (moving average)
 COST_UNKNOWN = 300                           # a dataset never timed yet ranks in the middle of the night
 EXPANDED_KEY = "devkit_refresh:expanded"     # when the filter values were last turned into chart requests
@@ -741,6 +751,16 @@ def periodic(sched: Schedule) -> bool:
     return any("@" in t for t in sched.at)
 
 
+def interval_times(sched: Schedule) -> tuple[str, ...]:
+    """An interval tag read on a daily source (Oracle, the CEM) as times of the day counted from midnight (owner,
+    2026-12-15: « every 6 hours » on 365): refresh:6h → 00:00, 06:00, 12:00, 18:00. The source is then asked at
+    those times like at a refresh:HH:MM tag's (B3, the cut-off, the cache kept to the next time). An interval
+    shorter than DEVKIT_DAILY_MIN_EVERY_MIN gives none: it is not honoured there, the daily time applies."""
+    if sched.source != "tag" or sched.at or not sched.every or sched.every < DAILY_MIN_EVERY_MIN * 60:
+        return ()
+    return tuple(f"{m // 60:02d}:{m % 60:02d}" for m in range(0, 1440, sched.every // 60))
+
+
 def period_days(sched: Schedule) -> int:
     """The longest gap a periodic schedule leaves between two runs, in days: 31 with a day of the month, else 7."""
     return 31 if any(t.split("@", 1)[0].startswith("d") for t in sched.at if "@" in t) else 7
@@ -971,16 +991,21 @@ class Refresher:
         if entry.get("daily") and tag is not None and tag.source == "tag" and periodic(tag):
             # weekly or monthly (owner, 2026-12-08): on its days, the CEM's and Oracle's charts included
             return Schedule(0, tag.at, "daily")
+        # the dashboard's own times for its daily sources: a refresh:HH:MM tag, or an interval of at least
+        # DEVKIT_DAILY_MIN_EVERY_MIN turned into times of the day (owner, 2026-12-15: refresh:6h on 365)
+        tag_at = self.dash_times(entry.get("dash")) if tag is not None and not periodic(tag) else ()
         if own:
-            # a connection with its own daily time (the CEM at 07:00): that time, whatever the dashboard's tags
+            # a connection with its own daily time (the CEM at 07:00): that time, unless the dashboard sets its own
+            # with a tag (owner, 2026-12-15: the health checks at 06:00, their CEM charts included)
+            if tag_at:
+                return Schedule(0, tag_at, "daily")
             return own
         if entry.get("daily") and self.daily:
-            # A daily source (Oracle) is asked once a day: a dashboard may choose WHEN with a refresh:HH:MM tag (set
-            # in its properties, Tags), but an interval (refresh:30m, refresh:2h) or refresh:off is not honoured
-            # there — the global time applies (owner's rule, 2026-12-01).
-            tag = d["schedule"] if d else None
-            if tag is not None and tag.source == "tag" and tag.at:
-                return Schedule(0, tag.at, "daily")
+            # A daily source (Oracle) is asked at fixed times: a dashboard may choose them with a refresh:HH:MM tag
+            # (set in its properties, Tags) or an interval of six hours or more; a shorter one (refresh:2h) or
+            # refresh:off is not honoured there — the global time applies (owner's rule, 2026-12-01; 2026-12-15).
+            if tag_at:
+                return Schedule(0, tag_at, "daily")
             return self.daily
         return d["schedule"] if d else self.default
 
@@ -1153,6 +1178,16 @@ class Refresher:
 
     # ── when is an entry due ──
     def due(self, fp: str, sched: Schedule, now: float) -> str | None:
+        why = self._due(fp, sched, now)
+        if why and self.tried_out(self.state.get(fp) or {}, sched, now):
+            # asked MAX_TRIES_PER_RUN times in this run already, whatever came back: the next run (2026-12-16: six
+            # charts of 393, 408 and 426 were asked again at every pass, their copy reading an old result each time).
+            # Only one that would be asked again is counted (2026-12-17: the log called 148 fresh charts « capped »)
+            self.__dict__.setdefault("capped", set()).add(fp)   # for the pass's log line
+            return None
+        return why
+
+    def _due(self, fp: str, sched: Schedule, now: float) -> str | None:
         if sched.off:
             return None                                   # refresh:off — the refresher leaves it entirely alone
         st = self.state.get(fp)
@@ -1202,6 +1237,28 @@ class Refresher:
         if sched.every and now - read_at >= sched.every:
             return "schedule"
         return None
+
+    def run_window(self, sched: Schedule, now: float) -> float:
+        """When the run a scheduled request belongs to began: the last time of its schedule (the newer of its own and
+        the morning run's for a weekly/monthly one, whose never-filled views the morning fills), or the start of the
+        current period of an interval (refresh:15m: each quarter hour). MAX_TRIES_PER_RUN counts the tries since."""
+        t = dt.datetime.fromtimestamp(now).astimezone()
+        starts = [s.timestamp() for s in (_slot(sched.at, t, forward=False),
+                                          _slot(self.daily.at, t, forward=False) if periodic(sched) and self.daily
+                                          else None) if s]
+        if starts:
+            return max(starts)
+        step = sched.every or 3600
+        return float(int(now // step) * step)
+
+    def tried_out(self, st: dict, sched: Schedule, now: float) -> bool:
+        return st.get("tries_win") == self.run_window(sched, now) and st.get("tries", 0) >= MAX_TRIES_PER_RUN
+
+    def count_try(self, st: dict, sched: Schedule, now: float) -> None:
+        win = self.run_window(sched, now)
+        if st.get("tries_win") != win:
+            st["tries_win"], st["tries"] = win, 0
+        st["tries"] = st.get("tries", 0) + 1
 
     # ── what a query costs: the night's order ──
     @staticmethod
@@ -1311,6 +1368,11 @@ class Refresher:
             src = self.state.get(fp) or {}
             for t in twins.get(item[0], []):
                 st = self.state.setdefault(t[0], {})
+                # MAX_TRIES_PER_RUN counts a twin's share of a scheduled pass. The « re-query now » list holds (fp, entry)
+                # pairs, not (fp, entry, why, schedule): reading t[2] there crashed every re-query with a twin
+                # (2026-12-17, « tuple index out of range », progress left « running »); those are never counted
+                if len(t) >= 4 and t[2] not in ("asked now", "first look") and outcome != "left for tonight":
+                    self.count_try(st, t[3], time.time())
                 if outcome.startswith("failed"):
                     st.update(failed_at=src.get("failed_at"), error=src.get("error"), fails=st.get("fails", 0) + 1)
                     out = outcome
@@ -1358,7 +1420,7 @@ class Refresher:
         days, or was asked on REGULAR_DAYS days of the last SEEN_DAYS (a dashboard read once a week or so). A one-off
         (a cross-filter click, a rare combination) is re-queried for RECENT_DAYS mornings, then waits to be asked
         again instead of costing Oracle every day; its last result stays in the cache meanwhile."""
-        if e.get("made") == "filter":
+        if e.get("made") in ("filter", "default"):    # « default »: the view a first-value filter opens on today
             return True
         st = self.state.get(fp) or {}
         if not st.get("read_at") or st.get("keys") and self.ttl_left(st["keys"]) == -2:
@@ -1436,6 +1498,24 @@ class Refresher:
         d = self.dashboards.get(dash)
         return bool(d and periodic(d["schedule"]))
 
+    def own_time_dash(self, dash: int) -> bool:
+        """A dashboard whose refresh:HH:MM tag runs it at other times than the morning run (the health checks at
+        06:00, owner 2026-12-15): its filters' values are read at ITS time, like a weekly one's, so that its run
+        already has today's values (« Jour contrôlé » on yesterday) instead of waiting for the 07:00 run's."""
+        d = self.dashboards.get(dash)
+        s = d["schedule"] if d else None
+        at = self.dash_times(dash) if s and not periodic(s) else ()
+        return bool(at and (not self.daily or tuple(at) != tuple(self.daily.at)))
+
+    def dash_times(self, dash: int | None) -> tuple[str, ...]:
+        """The times of the day a dashboard's tag gives its daily sources: its refresh:HH:MM (or weekly/monthly)
+        times, else its interval as times from midnight (interval_times), else none."""
+        d = self.dashboards.get(dash)
+        s = d["schedule"] if d else None
+        if s is None or s.source != "tag":
+            return ()
+        return s.at or interval_times(s)
+
     def expand_filters(self, entries: dict[str, dict], force: bool, dry: bool = False,
                        only: set[int] | None = None) -> dict:
         """Each recorded dashboard's charts, for every value of each of its select filters, the others left at their
@@ -1449,7 +1529,9 @@ class Refresher:
             if e.get("kind") != "data":
                 continue
             # a weekly or monthly dashboard reads its filters' values on its own days (only=), not every morning
-            if (e["dash"] in only) if only is not None else not self.periodic_dash(e["dash"]):
+            # so does a dashboard with a time of its own (own_time_dash)
+            if (e["dash"] in only) if only is not None else not (self.periodic_dash(e["dash"])
+                                                                   or self.own_time_dash(e["dash"])):
                 by_dash.setdefault(e["dash"], []).append(fp)
         add: dict[str, dict] = {}
         drop: list[str] = []
@@ -1524,12 +1606,22 @@ class Refresher:
                         q.setdefault("filters", []).append({"col": f["col"], "op": "IN", "val": list(val)})
                 return b
 
+            # a filter that opens on its first value (« Jour contrôlé »: the latest day) moves every day, while a
+            # recorded request keeps the day it was recorded on: the CEM Sources page opened on 14/12 when the run
+            # only had 04, 08 and 09/12 (owner, 2026-12-15). Its default view is added on today's first value — any
+            # number of values, only the first is used — and yesterday's added copy is dropped (its result stays
+            # in the cache KEEP_DATA_S).
+            firsts = [f for f in fdefs.values() if f["first"] and f.get("values")]
+            defaults: list[dict] = []
             want: dict[str, dict] = {}
             stale: set[str] = set()
             n_dash = 0
             for fp in charts:
                 e = entries[fp]
                 body = e["body"]
+                if e.get("made") == "default" and any(state(body, f) not in (None, f["dflt"]) for f in firsts):
+                    stale.add(fp)
+                    continue
                 # a value the filter no longer offers (yesterday's label): back to the default, or the clause goes
                 for f in filters:
                     s = state(body, f)
@@ -1550,11 +1642,22 @@ class Refresher:
                         if not reach:
                             continue      # the filter does not reach this chart
                     bodies += [put(body, f, [v]) for v in f["values"]]
+                # the page's default view: every first-value filter on today's first value, the others at default
+                if firsts and all(state(body, g) in (None, g["dflt"]) for g in fdefs.values() if not g["first"]):
+                    b = body
+                    for f in firsts:
+                        if state(b, f) not in (None, f["dflt"]):
+                            b = put(b, f, f["dflt"])
+                    if b is not body:
+                        bodies.append(b)
+                        defaults.append(b)
                 for b in bodies:
                     # one per query Oracle is sent (_same_query): copies differing only in page details are one
                     sq = _same_query(dict(e, body=b))
                     if sq not in want:
-                        want[sq] = dict(e, body=b, seen=int(time.time()), made="filter" if b is not body else e.get("made"))
+                        made = ("default" if any(b is x for x in defaults)
+                                else "filter" if b is not body else e.get("made"))
+                        want[sq] = dict(e, body=b, seen=int(time.time()), made=made)
             have = {_same_query(entries[fp]) for fp in charts if fp not in stale}
             drop += list(stale)
             for sq, e in want.items():
@@ -1626,7 +1729,7 @@ class Refresher:
 
     def run_all(self, todo: list, call, handle) -> None:  # noqa: ANN001
         """call(item) for every item, handle(item, result) here as each one ends. The requests of a connection read
-        one at a time (DEVKIT_DAILY_CONNECTIONS: the CEM) go one after another in a thread of their own; the others
+        one at a time (DEVKIT_DAILY_CONNECTIONS: the CEM) go one after another on CEM_PARALLEL lines; the others
         share DEVKIT_REFRESH_PARALLEL threads, in the order given. Neither waits for the other."""
         import queue
         import threading
@@ -1641,13 +1744,22 @@ class Refresher:
             except Exception as exc:  # noqa: BLE001 — handed back, raised below once all are counted
                 return exc
 
+        lane_q: queue.Queue = queue.Queue()
+        for t in serial:
+            lane_q.put(t)
+
         def chain() -> None:
             # 2026-12-13 (owner: « CEM : 15 min, et passe »): the CEM's driver ignores every way to stop a query
             # (cancel, setQueryTimeout, closing the connection: tested), so after CEM_TIMEOUT_S the line no longer
             # waits: the slow query goes on in the background (its result is handled and cached when it ends) and the
-            # next CEM query starts. Never more than two at once: a second slow one waits for the first to end.
+            # next CEM query starts. Never more than two at once on a line: a second slow one waits for the first.
+            # 2026-12-15 (owner: « CEM queries 3 by 3 »): CEM_PARALLEL lines take the next query from one list.
             slow = None
-            for t in serial:
+            while True:
+                try:
+                    t = lane_q.get_nowait()
+                except queue.Empty:
+                    break
                 worker = threading.Thread(target=lambda t=t: done.put((t, safe(t))), daemon=True)
                 worker.start()
                 worker.join(CEM_TIMEOUT_S or None)
@@ -1661,8 +1773,9 @@ class Refresher:
             if slow is not None:
                 slow.join()
 
-        th = threading.Thread(target=chain, daemon=True)
-        th.start()
+        lanes = [threading.Thread(target=chain, daemon=True) for _ in range(max(1, min(CEM_PARALLEL, len(serial))))]
+        for th in lanes:
+            th.start()
         signed_out = None
         with concurrent.futures.ThreadPoolExecutor(self.parallel) as pool:
             for t in rest:
@@ -1673,7 +1786,8 @@ class Refresher:
                     signed_out = res
                     continue
                 handle(t, res)
-        th.join()
+        for th in lanes:
+            th.join()
         if signed_out is not None:
             raise signed_out
 
@@ -1684,11 +1798,16 @@ class Refresher:
         if why == "catch-up" and entry.get("daily") and self.past_cutoff(entry, Schedule(0, self.daily.at, "daily"), t0):
             return fp, "left for tonight", 0.0
         st = self.state.setdefault(fp, {})
+        if why not in ("asked now", "first look"):
+            # MAX_TRIES_PER_RUN: a person's « re-query now » and a first look (a read, nothing forced) are not counted
+            self.count_try(st, sched, t0)
         try:
             if why == "first look":
                 # usually a reader has just filled it: look without forcing, refresh only if it is out of date
                 keys, age = self.ask(entry, force=False)
-                st.update(keys=keys, read_at=time.time() - age, failed_at=None, fails=0)
+                # error=None: a good read clears the last error's text (2026-12-16: 476's charts, all cached, still
+                # showed « 400 BAD REQUEST » from the morning)
+                st.update(keys=keys, read_at=time.time() - age, failed_at=None, error=None, fails=0)
                 if not self.due(fp, sched, time.time()):
                     return fp, "read", time.time() - t0
             t1 = time.time()
@@ -1699,6 +1818,12 @@ class Refresher:
                 while self.store.exists(LOCK_PREFIX + st["keys"][0]) and time.time() - t1 < self.timeout:
                     time.sleep(5)
                 keys, age = self.ask(entry, force=False)
+                if age > time.time() - t1 + 60:
+                    # the other run ended without a new result (Oracle's 15-minute limit, 2026-12-16): what is read is
+                    # the old one. A failure of this try, not a read: otherwise this copy, never failing, was due again
+                    # at every pass while its twin stopped after DAILY_TRIES
+                    raise RuntimeError("the same query ran elsewhere and ended without a new result "
+                                       f"(cached result {age / 3600:.1f} h old)")
                 st.update(keys=keys, read_at=time.time() - age, failed_at=None, error=None, fails=0)
                 return fp, "read (same query was running)", time.time() - t0
             try:
@@ -1734,12 +1859,13 @@ class Refresher:
             except Exception as exc:  # noqa: BLE001 — the recorded requests still run without it
                 _log(f"filter values not expanded ({exc})")
             self.expanded_once = True
-        # weekly and monthly dashboards: their filters' values at their own time (re-queried within its first hour)
+        # weekly and monthly dashboards, and those with a time of their own: their filters' values at their own time
+        # (re-queried within its first hour)
         now_dt = dt.datetime.now().astimezone()
         for dash in sorted({e["dash"] for e in entries.values()}):
-            if not self.periodic_dash(dash):
+            if not (self.periodic_dash(dash) or self.own_time_dash(dash)):
                 continue
-            last = _slot(self.dashboards[dash]["schedule"].at, now_dt, forward=False)
+            last = _slot(self.dash_times(dash), now_dt, forward=False)
             done = float(self.store.hget(EXPANDED_DASH_KEY, str(dash)) or 0)
             if (last and done < last.timestamp()) or not done:
                 try:
@@ -1775,6 +1901,13 @@ class Refresher:
             self.on_demand_logged = time.time()
             _log(f"{on_demand} Oracle/CEM request(s) not re-queried this run: not opened for {RECENT_DAYS} days and "
                  f"asked on fewer than {REGULAR_DAYS} days of the last {SEEN_DAYS} (B3); their last result is kept")
+        capped = self.__dict__.pop("capped", set()) & set(entries)
+        if capped and (time.time() - getattr(self, "capped_logged", 0)) > 3600:
+            self.capped_logged = time.time()
+            dashes = sorted({entries[fp]["dash"] for fp in capped})
+            _log(f"{len(capped)} request(s) already asked {MAX_TRIES_PER_RUN} times in this run without a fresh result "
+                 f"(dashboard(s) {', '.join(map(str, dashes[:12]))}{' …' if len(dashes) > 12 else ''}): left for the "
+                 "next run, their last result is kept")
         if cut and (time.time() - getattr(self, "cut_logged", 0)) > 3600:
             self.cut_logged = time.time()
             _log(f"{cut} daily request(s) not re-queried before the cut-off ({DAILY_CUTOFF}): yesterday's data kept, "
@@ -1878,6 +2011,8 @@ class Refresher:
             return None
         if st.get("fails", 0) >= DAILY_TRIES and (st.get("failed_at") or 0) >= last.timestamp():
             return None
+        if self.tried_out(st, sched, now):
+            return None                                   # asked MAX_TRIES_PER_RUN times this run: the next one
         if e.get("daily") and st.get("read_at") and not self.wanted(fp, e, sched):
             return None
         return last.timestamp()
@@ -1894,6 +2029,12 @@ class Refresher:
         st = self.state.get(fp) or {}
         return bool(last and (st.get("read_at") or 0) < last.timestamp() and not self.wanted(fp, e, sched))
 
+    @staticmethod
+    def nothing_to_cache(st: dict) -> bool:
+        """Read without error, and Superset gave it no cache key: an answer it makes without the database (a time-grain
+        filter's list of grains, 243's « granularité », 2026-12-17). Ready at any time: counted as in the cache."""
+        return bool(st.get("read_at") and not st.get("keys") and not st.get("failed_at"))
+
     def summarise(self, entries: dict[str, dict], now: float) -> None:
         self.summarised_at = time.time()
         per: dict[int, dict] = {}
@@ -1906,7 +2047,7 @@ class Refresher:
             if e.get("daily") and (self.daily or self.one_at_a_time(e)) and not d.get("daily"):
                 d["daily"], d["sched"] = True, self.schedule_of(e)
             d["charts"] += 1
-            if self.ttl_left(st.get("keys", [])) != -2:
+            if self.ttl_left(st.get("keys", [])) != -2 or self.nothing_to_cache(st):
                 d["cached"] += 1
             if st.get("read_at"):
                 if owed is None and self.kept_on_purpose(fp, e, now):
@@ -1951,7 +2092,9 @@ class Refresher:
     def now_worker(self) -> None:
         """A re-query asked from a dashboard's page or with --now, done AT ONCE, beside the scheduled pass: that pass
         may be hours long (a night of Oracle charts), and a person who clicked is waiting for this one."""
+        self.close_progress(None, "the refresher restarted while it ran")
         while True:
+            progress: dict[int, dict] = {}
             try:
                 asked = set(self.store.smembers(NOW_KEY))
                 if not asked:
@@ -1976,7 +2119,6 @@ class Refresher:
                             or f"ds:{self.dataset_of(e)}" in asked):
                         todo.append((fp, e))
                 todo.sort(key=lambda t: (not t[1].get("daily"), t[1]["dash"]))
-                progress: dict[int, dict] = {}
                 for _, e in todo:
                     if str(e["dash"]) in asked:
                         p = progress.setdefault(e["dash"], {"state": "running", "total": 0, "done": 0, "failed": 0,
@@ -2012,7 +2154,26 @@ class Refresher:
                 time.sleep(10)                                 # the main loop signs in again
             except Exception as exc:  # noqa: BLE001
                 _log(f"re-query now failed: {exc}")
+                # the page must not show « en cours » for ever (2026-12-17: three dashboards did, one since 15/12)
+                self.close_progress(progress, f"stopped: {str(exc)[:120]}")
                 time.sleep(10)
+
+    def close_progress(self, progress: dict | None, why: str) -> None:
+        """Mark as ended the « re-query now » progress rows still « running »: those of this run (progress), or
+        with None every one left by an earlier process (none can still run once the refresher has restarted)."""
+        try:
+            rows = ({str(d): p for d, p in progress.items()} if progress is not None else
+                    {k: json.loads(v) for k, v in self.store.hgetall(PROGRESS_KEY).items()})
+            closed = []
+            for d, p in rows.items():
+                if p.get("state") == "running":
+                    p.update(state="done", finished=time.time(), stopped=why)
+                    self.store.hset(PROGRESS_KEY, d, json.dumps(p))
+                    closed.append(d)
+            if closed:
+                _log(f"re-query now: progress of dashboard(s) {', '.join(sorted(closed))} closed ({why})")
+        except Exception as exc:  # noqa: BLE001 — a convenience for the page
+            _log(f"re-query now: progress not closed ({exc})")
 
     def keep_alive(self) -> None:
         """Every KEEP_EVERY seconds, put every recorded chart's cached result back to KEEP_DATA_S (never shorter).
@@ -2054,7 +2215,8 @@ class Refresher:
         _log(f"devkit refresh: a dashboard follows its tag (refresh:06:30, refresh:30m, refresh:off), otherwise the "
              f"default — {self.default.text()}; between two refreshes the cache is kept and the database is not "
              f"asked; {self.parallel} queries at a time"
-             + "".join(f"; connection « {n} » at {s.at[0]}, one query at a time" for n, s in self.daily_conn.items())
+             + "".join(f"; connection « {n} » at {s.at[0]}, "
+                       + ("one query at a time" if CEM_PARALLEL == 1 else f"{CEM_PARALLEL} queries at a time") for n, s in self.daily_conn.items())
              + (f"; the daily run stops at {DAILY_CUTOFF}" if self.cutoff else ""))
         while True:
             try:

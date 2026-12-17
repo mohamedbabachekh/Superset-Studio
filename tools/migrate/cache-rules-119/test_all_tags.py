@@ -8,8 +8,11 @@ The loop applies the refresher's own decisions in the order pass_once() does (du
 then stretch() and the keep-alive, every 5 minutes. A run writes what Superset would (a result living 900 s). The
 expected run times are computed here independently, from the rules the owner set:
   · local sources (PostgreSQL, SQL Server): every tag as written; no tag = DEVKIT_REFRESH_AT 07:00;
-  · Oracle: a time of day, weekly or monthly as written; an interval or refresh:off is ignored (07:00) — 2026-12-01;
-  · the CEM (DEVKIT_DAILY_CONNECTIONS cem=07:00): its own 07:00 beats a time-of-day tag too; weekly/monthly honoured.
+  · Oracle: a time of day, weekly or monthly as written; an interval of six hours or more as times of the day from
+    midnight (refresh:6h → 00:00, 06:00, 12:00, 18:00 — owner, 2026-12-15); a shorter interval or refresh:off is
+    ignored (07:00) — 2026-12-01;
+  · the CEM (DEVKIT_DAILY_CONNECTIONS cem=07:00): the same (since 2026-12-15, owner: the health checks at 06:00, their
+    CEM charts included).
 """
 from __future__ import annotations
 
@@ -84,7 +87,7 @@ def expected_runs(tag: str, source: str, end: dt.datetime) -> list[dt.datetime]:
         return [t for t in every_day(13, 0) if t.weekday() == 0]
     if tag == "monthly":
         return [t for t in every_day(19, 0) if t.day == 1]
-    if ":" in tag and not (source == "cem"):
+    if ":" in tag:
         h, m = map(int, tag.split(":"))
         return every_day(h, m)
     if tag and tag[-1] in "mh" and tag != "off" and source == "local":
@@ -94,6 +97,10 @@ def expected_runs(tag: str, source: str, end: dt.datetime) -> list[dt.datetime]:
             out.append(t)
             t += dt.timedelta(seconds=n)
         return out
+    if tag.endswith("h") and source != "local" and int(tag[:-1]) * 60 >= d.DAILY_MIN_EVERY_MIN:
+        # Oracle / the CEM: an interval of six hours or more (DEVKIT_DAILY_MIN_EVERY_MIN) as times of the day from midnight (owner, 2026-12-15)
+        n = int(tag[:-1])
+        return sorted(t for h in range(0, 24, n) for t in every_day(h, 0))
     if tag == "off" and source == "local":
         return []
     return every_day(7, 0)                                        # no tag, or what Oracle / the CEM ignore

@@ -77,6 +77,8 @@ services:
       DEVKIT_DAILY_REFRESH_AT: "07:00"
       # 2026-12-08, owner: the CEM read once a day at 07:00, one query at a time, kept until the next run
       DEVKIT_DAILY_CONNECTIONS: "cem=07:00"
+      # 2026-12-15, owner: « CEM queries 3 by 3 » — three CEM lines side by side (each keeps the 15-minute rule)
+      DEVKIT_CEM_PARALLEL: "3"
       # 2026-12-08, owner: only the « admin » account re-queries Oracle and the CEM on demand (everyone is Admin)
       DEVKIT_FORCE_USERS: "admin,fatimaezzahra.chakir,hasnaa.errami,Khawla_Andjar,mustapha.ouadou,Oualid_hramchi,rachida_rachdaoui,youssef_bourass"  # owner 2026-12-10: every Admin person; robots devkit-refresh, cloud-export stay cache-only
       # 2026-12-08: wait for a query until it ends instead of giving up at 330 s while Superset keeps running it
