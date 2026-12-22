@@ -1,0 +1,175 @@
+"""The sources, and what can be seen in them.
+
+A source is NOT configured here. It is a Superset database connection, created the usual way in
+Paramètres ▸ Connexions de bases de données, with its credentials in Superset's own encrypted store. This
+module only looks at what is already connected and asks it what relations it holds — so there is exactly one
+place where a password lives, and it is not ours.
+
+Everything here is read-only introspection. Nothing in this module writes to a source.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+
+from sqlalchemy import inspect, text
+
+log = logging.getLogger("sharpsight.atelier")
+
+# Schemas no client has any business browsing, whatever the source. A belt beside the braces: the real
+# control is that only an explicitly published relation is ever readable.
+HIDDEN_SCHEMAS = {
+    "information_schema", "pg_catalog", "pg_toast", "sys", "mysql", "performance_schema",
+    "INFORMATION_SCHEMA", "db_owner", "db_accessadmin", "guest",
+}
+
+# A type name we are willing to call a number, whatever the backend calls it.
+NUMERIC = re.compile(r"int|numeric|decimal|real|double|float|money|bigint|smallint", re.I)
+TEMPORAL = re.compile(r"date|time|timestamp", re.I)
+
+
+def get_database(database_id: int):
+    from superset.extensions import db
+    from superset.models.core import Database
+
+    return db.session.query(Database).filter_by(id=int(database_id)).one_or_none()
+
+
+def list_databases() -> list[dict]:
+    """Every connection Superset holds. The Atelier does not care which, and never creates one."""
+    from superset.extensions import db
+    from superset.models.core import Database
+
+    out = []
+    for d in db.session.query(Database).order_by(Database.database_name).all():
+        out.append({
+            "id": d.id,
+            "name": d.database_name,
+            "backend": getattr(d, "backend", None),
+        })
+    return out
+
+
+def engine_for(database):
+    """Superset changed this call's shape across versions; accept either."""
+    maker = database.get_sqla_engine
+    result = maker()
+    if hasattr(result, "__enter__"):      # 3.x+ returns a context manager
+        return result
+    class _Wrap:                           # older versions return the engine itself
+        def __enter__(self_inner):
+            return result
+        def __exit__(self_inner, *a):
+            return False
+    return _Wrap()
+
+
+def list_schemas(database_id: int) -> list[str]:
+    database = get_database(database_id)
+    if database is None:
+        return []
+    with engine_for(database) as engine:
+        names = inspect(engine).get_schema_names()
+    return sorted(n for n in names if n not in HIDDEN_SCHEMAS)
+
+
+def list_relations(database_id: int, schema: str) -> list[dict]:
+    """Views first, then tables. Both can be published — but a view is the unit we recommend, because a
+    table has no place to put the joins and the naming a client needs."""
+    database = get_database(database_id)
+    if database is None or schema in HIDDEN_SCHEMAS:
+        return []
+    with engine_for(database) as engine:
+        insp = inspect(engine)
+        views = set(insp.get_view_names(schema=schema))
+        tables = set(insp.get_table_names(schema=schema)) - views
+    out = [{"name": n, "kind": "view"} for n in sorted(views)]
+    out += [{"name": n, "kind": "table"} for n in sorted(tables)]
+    return out
+
+
+def describe(database_id: int, schema: str, name: str) -> dict:
+    """The columns of one relation, already turned into a sensible default configuration: the label is the
+    column name until someone improves it, a numeric column is offered the aggregates that make sense for
+    it, and a dimension is offered none.
+
+    `sum` is NOT offered by default on a column whose name looks like a score, a rate or an average —
+    summing those is the commonest way a self-service tool produces a confident wrong number. Whoever
+    publishes the view can still add it; they just have to mean it.
+    """
+    database = get_database(database_id)
+    if database is None or schema in HIDDEN_SCHEMAS:
+        return {"columns": []}
+    with engine_for(database) as engine:
+        insp = inspect(engine)
+        raw = insp.get_columns(name, schema=schema)
+        kind = "view" if name in set(insp.get_view_names(schema=schema)) else "table"
+        estimate = _estimate(engine, schema, name)
+
+    looks_ratio = re.compile(r"(_pct|_rate|_ratio|score|avg_|_avg|moyenne|taux)", re.I)
+    cols = []
+    for c in raw:
+        tname = str(c.get("type", ""))
+        if NUMERIC.search(tname):
+            ctype = "number"
+            aggs = ["avg", "min", "max"] if looks_ratio.search(c["name"]) else ["sum", "avg", "min", "max"]
+        elif TEMPORAL.search(tname):
+            ctype, aggs = "date", []
+        else:
+            ctype, aggs = "string", []
+        cols.append({
+            "name": c["name"],
+            "type": ctype,
+            "db_type": tname,
+            "label": c["name"],
+            "decimals": 2 if ctype == "number" and not re.search(r"int", tname, re.I) else 0,
+            "unit": None, "scale": None, "note": None,
+            "aggs": aggs,
+            "hidden": False,
+        })
+    return {"kind": kind, "columns": cols, "row_estimate": estimate}
+
+
+def _estimate(engine, schema: str, name: str):
+    """A cheap row estimate. Exact counts on a large relation are exactly the query we are trying to stop
+    people running, so we ask the planner instead and accept that it is approximate."""
+    try:
+        with engine.connect() as conn:
+            if engine.dialect.name != "postgresql":
+                return None
+            # A TABLE carries its own estimate in pg_class.
+            row = conn.execute(text("""
+                select c.reltuples::bigint, c.relkind
+                from pg_class c join pg_namespace n on n.oid = c.relnamespace
+                where n.nspname = :s and c.relname = :t
+            """), {"s": schema, "t": name}).fetchone()
+            if row and row[1] == "r" and row[0] is not None and row[0] >= 0:
+                return int(row[0])
+
+            # A VIEW does not: reltuples is 0 or -1 for one, so the guard that refuses a detailed extract
+            # over a huge relation would never fire — the hole being that the guard matters MOST for views,
+            # since a view is what we publish (measured 2026-12-21: estimate None on both published views).
+            # Ask the planner instead. EXPLAIN runs nothing; it only costs a plan.
+            quoted = f"{quote(engine, schema)}.{quote(engine, name)}"
+            plan = conn.execute(text(f"explain (format json) select * from {quoted}")).scalar()
+            if isinstance(plan, str):
+                import json as _json
+                plan = _json.loads(plan)
+            if plan:
+                rows = plan[0]["Plan"]["Plan Rows"]
+                return int(rows)
+            return None
+    except Exception as exc:  # noqa: BLE001 — an estimate is a nicety, never a reason to fail
+        log.debug("atelier: no row estimate for %s.%s (%s)", schema, name, exc)
+        return None
+
+
+def quote(engine, identifier: str) -> str:
+    """Quote an identifier the way this backend wants it. The identifier has already been matched against
+    the published configuration; this is about mixed case and reserved words, not about safety."""
+    return engine.dialect.identifier_preparer.quote(identifier)
+
+
+# Kept so a caller outside this module never reaches for an underscore.
+_engine = engine_for

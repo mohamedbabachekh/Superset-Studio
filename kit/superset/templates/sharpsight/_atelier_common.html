@@ -1,0 +1,98 @@
+{#  Helpers both pages use, defined once. Exposes window.SSA; the page's own script uses it. #}
+<script nonce="{{ macros.get_nonce() }}">
+window.SSA=(function(){
+  "use strict";
+  var ROOT='/sharpsight/atelier';
+  var CSRF=(document.getElementById('csrf_token')||{}).value||'';
+  function $(id){return document.getElementById(id);}
+  function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+  function ic(n){return '<svg class="ic" aria-hidden="true"><use href="#i-'+n+'"/></svg>';}
+  function fmt(n,d){
+    if(n===null||n===undefined)return '';
+    if(typeof n!=='number')return String(n);
+    var neg=n<0,p=Math.abs(n).toFixed(d||0).split('.');
+    p[0]=p[0].replace(/\B(?=(\d{3})+(?!\d))/g,'\u202f');
+    return (neg&&Number(p.join('.'))!==0?'\u2212':'')+p.join(',');
+  }
+  // A column or view nobody has named yet is made readable rather than shown raw.
+  function nice(label,name){
+    if(label&&label!==name&&label!==String(name).split('.').pop())return label;
+    var s=String(name).split('.').pop().replace(/^v_/,'').replace(/_/g,' ');
+    return s.charAt(0).toUpperCase()+s.slice(1);
+  }
+  function api(path,opt){
+    opt=opt||{};
+    var o={credentials:'same-origin',method:opt.method||(opt.body?'POST':'GET'),headers:{'Accept':'application/json'}};
+    if(o.method!=='GET')o.headers['X-CSRFToken']=CSRF;
+    if(opt.body){o.headers['Content-Type']='application/json';o.body=JSON.stringify(opt.body);}
+    return fetch(ROOT+'/api/'+path,o).then(function(r){
+      // An expired session answers with the sign-in page, not with JSON.
+      if((r.headers.get('Content-Type')||'').indexOf('json')<0)
+        throw new Error(r.status>=500?'Le serveur ne r\u00e9pond pas. R\u00e9essayez dans un instant.'
+                                     :'Votre session a expir\u00e9. Rechargez la page pour vous reconnecter.');
+      return r.json().then(function(j){
+        if(!r.ok)throw new Error(j.error||j.message||'La demande a \u00e9chou\u00e9.');return j;});
+    },function(){throw new Error('Connexion au serveur impossible. V\u00e9rifiez votre r\u00e9seau.');});
+  }
+  function note(kind,m){$('errbox').innerHTML=m?'<div class="note '+kind+'" role="alert">'+ic('warn')+'<span>'+esc(m)+'</span></div>':'';}
+  var tt=null;
+  function toast(m){var t=$('toast');t.textContent=m;t.classList.add('on');clearTimeout(tt);
+    tt=setTimeout(function(){t.classList.remove('on');},2400);}
+  function ask(title,text,yes,danger){
+    return new Promise(function(done){
+      var d=$('dlg');
+      d.innerHTML='<h2>'+esc(title)+'</h2><p class="muted">'+esc(text)+'</p><div class="acts">'
+        +'<button class="b" value="0">Annuler</button><button class="b main'+(danger?' red':'')+'" value="1">'+esc(yes)+'</button></div>';
+      function end(v){d.removeEventListener('click',pick);d.removeEventListener('cancel',no);if(d.open)d.close();done(v);}
+      function pick(e){var b=e.target.closest('button');if(b)end(b.value==='1');}
+      function no(){end(false);}
+      d.addEventListener('click',pick);d.addEventListener('cancel',no);d.showModal();
+    });
+  }
+  // A real form, so the file arrives as an attachment with Superset's CSRF field. A refused export answers
+  // with JSON inside the hidden frame; a good one is a download and never loads there.
+  function download(format,state){
+    var f=$('ss-expform');
+    if(!f){
+      var box=document.createElement('div');box.hidden=true;
+      box.innerHTML='<form id="ss-expform" method="post" target="ss-expframe" action="'+ROOT+'/api/export"><input name="csrf_token"><input name="format"><input name="state"></form><iframe name="ss-expframe" title="Export"></iframe>';
+      $('ss-atelier').appendChild(box);f=$('ss-expform');
+      box.querySelector('iframe').addEventListener('load',function(){var t='';
+        try{t=(this.contentDocument.body||{}).textContent||'';}catch(e){return;}
+        if(!t.trim())return;
+        var m='L\u2019export a échoué. Rechargez la page et réessayez.';try{m=JSON.parse(t).error||m;}catch(e){}
+        note('err',m);});
+    }
+    f.csrf_token.value=CSRF;f.format.value=format;f.state.value=JSON.stringify(state);f.submit();
+    toast('Export en cours de préparation');
+  }
+  function closeMenus(but){document.querySelectorAll('#ss-atelier .menu.open').forEach(function(m){
+    if(m!==but){m.classList.remove('open');var b=m.querySelector('[aria-expanded]');if(b)b.setAttribute('aria-expanded','false');}});}
+  function toggleMenu(b){var m=b.closest('.menu');closeMenus(m);
+    b.setAttribute('aria-expanded',String(m.classList.toggle('open')));}
+
+  // The workspace starts exactly where Superset's bar ends, whatever height that bar has.
+  // In a narrow window that bar wraps and its menu hangs below its own box: start under the menu then.
+  function fit(){var m=$('ss-atelier');if(!m)return;
+    m.style.marginTop='0px';
+    var top=m.getBoundingClientRect().top,over=0;
+    document.querySelectorAll('#app ul[role=menu]').forEach(function(u){over=Math.max(over,u.getBoundingClientRect().bottom-top);});
+    if(over>1)m.style.marginTop=Math.ceil(over)+'px';
+    m.style.setProperty('--top',Math.round(m.getBoundingClientRect().top+window.scrollY)+'px');}
+  if(window.ResizeObserver&&$('app'))new ResizeObserver(fit).observe($('app'));
+  window.addEventListener('resize',fit);fit();
+
+  // Superset's router changes the address without loading a page: when it leaves, what we added goes too.
+  function leave(){
+    if(location.pathname.indexOf(ROOT)===0)return;
+    ['ss-atelier','ss-atelier-style','ss-atelier-icons'].forEach(function(id){var el=$(id);if(el)el.remove();});
+  }
+  ['pushState','replaceState'].forEach(function(n){var o=history[n];
+    history[n]=function(){var r=o.apply(this,arguments);leave();return r;};});
+  window.addEventListener('popstate',leave);
+
+  return {ROOT:ROOT,CSRF:CSRF,$:$,esc:esc,ic:ic,fmt:fmt,nice:nice,api:api,note:note,toast:toast,ask:ask,download:download,
+          closeMenus:closeMenus,toggleMenu:toggleMenu};
+})();
+</script>

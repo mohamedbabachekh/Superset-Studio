@@ -1,0 +1,330 @@
+"""Turning a client's choices into one bounded statement.
+
+WHAT MAKES THIS SAFE IS NOT ESCAPING. Nothing the browser sends ever becomes SQL text:
+
+  * a column name must match, by equality, a column of the published view's own configuration. An unknown
+    name is refused; it is never escaped and passed on.
+  * an aggregate must appear in that column's own `aggs` list. `sum` over a MOS score is refused because
+    the configuration does not offer it, not because somebody remembered to check.
+  * every filter VALUE travels as a bound parameter. Identifiers come from the configuration, values from
+    the driver. A list of values travels as an EXPANDING parameter, which SQLAlchemy renders as one bound
+    placeholder per element — never as a string we joined ourselves.
+  * the row cap is min(asked, the view's cap, the platform ceiling) and lands in the SQL, not in Python.
+
+The statement is therefore assembled from a closed vocabulary, and there is no path by which a client
+string becomes part of the query text.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+AGGREGATES = {"sum", "avg", "min", "max", "count", "count_distinct"}
+
+#: operator → (SQL, how many values it needs)
+OPERATORS: dict[str, tuple[str, int]] = {
+    "=": ("=", 1),
+    "!=": ("<>", 1),
+    ">": (">", 1),
+    ">=": (">=", 1),
+    "<": ("<", 1),
+    "<=": ("<=", 1),
+    "~": ("like", 1),            # contains — the value is wrapped in % here, not by the client
+    "^": ("like", 1),            # starts with
+    "in": ("in", -1),            # a list, expanded by the driver
+    "nin": ("not in", -1),
+    "between": ("between", 2),
+    "null": ("is null", 0),
+    "notnull": ("is not null", 0),
+}
+
+HARD_MAX_ROWS = 10000      # policies.yaml: sql.max_rows; wins over anything a view asks for
+HARD_TIMEOUT_MS = 30000
+MAX_IN_VALUES = 200        # a filter, not a smuggled table
+MAX_COLUMNS = 25
+
+
+class Refused(Exception):
+    """Cannot be compiled. Carries a message the client can act on, in French."""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+@dataclass
+class Compiled:
+    """One statement, ready to run, with everything the caller needs to describe it afterwards.
+
+    `expanding` names the parameters that hold a list. They cannot be bound like the others: SQLAlchemy
+    has to know in advance, or psycopg2 renders a Python list as an ARRAY literal and `col in :p` becomes
+    a type error. `statement()` applies that, so no caller has to remember.
+    """
+
+    sql: str
+    params: dict
+    grouped: bool
+    cap: int
+    expanding: list = field(default_factory=list)
+    measures: list = field(default_factory=list)      # (index, name, agg) of every aggregated column
+    dimensions: list = field(default_factory=list)    # (index, name) of every grouping column
+
+    def statement(self):
+        from sqlalchemy import bindparam, text
+
+        stmt = text(self.sql)
+        if self.expanding:
+            stmt = stmt.bindparams(*[bindparam(k, expanding=True) for k in self.expanding])
+        return stmt
+
+
+def _catalog(view: dict) -> dict:
+    return {c["name"]: c for c in view.get("columns", []) if not c.get("hidden")}
+
+
+def _row_limit(backend: str, cap: int) -> tuple[str, str]:
+    """THE ROW CAP IS NOT `LIMIT` EVERYWHERE. This kit connects to SQL Server and Oracle as well as
+    Postgres, and `limit N` is a syntax error on both. The cap is an integer we computed, never a client
+    value, so placing it in the text is safe — but it has to be the right text."""
+    if backend in ("mssql", "sybase"):
+        return f"top ({cap}) ", ""
+    if backend == "oracle":
+        return "", f"\nfetch first {cap} rows only"
+    return "", f"\nlimit {cap}"                # postgresql, mysql, sqlite, hive, and the rest
+
+
+def _where(view: dict, engine, catalog: dict, filters: list) -> tuple[list, dict, list]:
+    from . import sources
+
+    where: list[str] = []
+    params: dict = {}
+    expanding: list[str] = []
+
+    for i, flt in enumerate(filters or []):
+        name = flt.get("name")
+        if name not in catalog:
+            raise Refused(f"Filtre sur une colonne non publiée : « {name} ».")
+        op = flt.get("op", "=")
+        if op not in OPERATORS:
+            raise Refused(f"Opérateur non reconnu : « {op} ».")
+        sql_op, arity = OPERATORS[op]
+        q = sources.quote(engine, name)
+        is_number = catalog[name].get("type") == "number"
+
+        def cast(raw, col=name, numeric=is_number):
+            if numeric:
+                try:
+                    return float(raw)
+                except (TypeError, ValueError):
+                    raise Refused(f"« {raw} » n’est pas un nombre, et « {col} » en attend un.") from None
+            return str(raw)
+
+        if arity == 0:                                   # is null / is not null take no value at all
+            where.append(f"{q} {sql_op}")
+            continue
+
+        raw = flt.get("value")
+        values = raw if isinstance(raw, list) else [raw]
+        values = [v for v in values if v is not None and str(v).strip() != ""]
+        if not values:
+            continue                                      # an empty filter is not a filter
+
+        if arity == 2:                                    # between
+            if len(values) != 2:
+                raise Refused(f"« entre » demande deux valeurs pour « {name} ».")
+            a, b = f"p{i}a", f"p{i}b"
+            params[a], params[b] = cast(values[0]), cast(values[1])
+            where.append(f"{q} between :{a} and :{b}")
+            continue
+
+        if arity == -1:                                   # in / not in
+            if len(values) > MAX_IN_VALUES:
+                raise Refused(
+                    f"« {name} » : {len(values)} valeurs choisies, {MAX_IN_VALUES} au maximum."
+                )
+            key = f"p{i}"
+            params[key] = [cast(v) for v in values]
+            expanding.append(key)
+            where.append(f"{q} {sql_op} :{key}")
+            continue
+
+        key = f"p{i}"                                     # the one-value operators
+        if op == "~":
+            where.append(f"lower(cast({q} as varchar)) like lower(:{key})")
+            params[key] = f"%{values[0]}%"
+        elif op == "^":
+            where.append(f"lower(cast({q} as varchar)) like lower(:{key})")
+            params[key] = f"{values[0]}%"
+        else:
+            params[key] = cast(values[0])
+            where.append(f"{q} {sql_op} :{key}")
+
+    return where, params, expanding
+
+
+def compile_query(view: dict, engine, columns: list, filters: list, sort=None, limit: int = 0) -> Compiled:
+    """Build the statement a run or an export executes. `engine` is used only to quote identifiers and to
+    name the backend; nothing is sent over it here.
+
+    `sort` may be a single {name, dir} or a list of them — the builder sorts on several columns now, and
+    an older saved report still carries one.
+    """
+    from . import sources
+
+    catalog = _catalog(view)
+    if not columns:
+        raise Refused("Aucune colonne choisie.")
+    if len(columns) > MAX_COLUMNS:
+        raise Refused(f"{MAX_COLUMNS} colonnes au maximum dans un rapport.")
+
+    relation = f'{sources.quote(engine, view["schema_name"])}.{sources.quote(engine, view["object_name"])}'
+
+    select, group, seen = [], [], set()
+    measures, dimensions = [], []
+    for idx, item in enumerate(columns):
+        name = item.get("name")
+        if name not in catalog:
+            raise Refused(f"La colonne « {name} » n’est pas publiée dans cette vue.")
+        if name in seen:
+            raise Refused(f"La colonne « {name} » est choisie deux fois.")
+        seen.add(name)
+        q = sources.quote(engine, name)
+        agg = item.get("agg") or "none"
+        if agg == "none":
+            select.append(q)
+            group.append(q)
+            dimensions.append((idx, name))
+        else:
+            allowed = catalog[name].get("aggs") or []
+            if agg not in AGGREGATES or agg not in allowed:
+                offered = ", ".join(allowed) or "aucun"
+                raise Refused(
+                    f"Le calcul « {agg} » n’est pas proposé pour « {name} » (proposés : {offered})."
+                )
+            expr = f"count(distinct {q})" if agg == "count_distinct" else f"{agg}({q})"
+            select.append(f"{expr} as {q}")
+            measures.append((idx, name, agg))
+
+    # Text and date columns alone are asked for as a list of values ("which regions?"), so they are grouped
+    # too: without it, one column over a daily view comes back as thousands of identical rows.
+    raw_numbers = any(catalog[n].get("type") == "number" for _i, n in dimensions)
+    grouped = bool(measures) or not raw_numbers
+    where, params, expanding = _where(view, engine, catalog, filters)
+
+    # A detailed extract over a very large relation is a full scan, asked for politely through a supported
+    # interface. Refuse it, and say what to do instead.
+    ceiling = view.get("deny_raw_over")
+    estimate = view.get("row_estimate")
+    # A filter does NOT buy an exemption here: `where region is not null` filters nothing, and the scan
+    # is the same size. The ceiling is about the relation, so only an aggregate lifts it.
+    if not grouped and ceiling and estimate and int(estimate) > int(ceiling):
+        pretty = f"{int(estimate):,}".replace(",", "\u202f")
+        raise Refused(
+            f"Cette vue est trop volumineuse pour un extrait détaillé (~{pretty} lignes). "
+            "Choisissez un calcul (somme, moyenne…) pour au moins une colonne numérique et "
+            "retirez les valeurs détaillées."
+        )
+
+    cap = max(1, min(int(limit or view.get("max_rows") or HARD_MAX_ROWS),
+                     int(view.get("max_rows") or HARD_MAX_ROWS), HARD_MAX_ROWS))
+
+    backend = getattr(engine.dialect, "name", "postgresql")
+    top, tail = _row_limit(backend, cap + 1)      # one more than shown: the only way to KNOW it was cut
+
+    sql = f"select {top}\n  " + ",\n  ".join(select) + f"\nfrom {relation}"
+    if where:
+        sql += "\nwhere " + "\n  and ".join(where)
+    if grouped and group:
+        sql += "\ngroup by " + ", ".join(group)
+
+    orders = []
+    for s in (sort if isinstance(sort, list) else [sort] if sort else []):
+        if not s or s.get("name") not in seen:       # sorting on a column that is not shown is an SQL error
+            continue
+        direction = "desc" if str(s.get("dir", "asc")).lower() == "desc" else "asc"
+        orders.append(f"{sources.quote(engine, s['name'])} {direction}")
+    if orders:
+        sql += "\norder by " + ", ".join(orders)
+    elif group and (grouped or estimate):
+        # "The first 1 000 rows" means nothing without an order: left to itself the database returns them
+        # shuffled, and differently each time. Follow the columns as the reader laid them out. A detailed
+        # extract is sorted only when its size is known, since the ceiling above then bounds the sort.
+        sql += "\norder by " + ", ".join(group)
+    elif backend == "oracle":
+        # Oracle's row-limiting clause needs a deterministic order to mean anything at all.
+        sql += f"\norder by {select[0].split(' as ')[0]}"
+    sql += tail
+
+    return Compiled(sql=sql, params=params, grouped=grouped, cap=cap, expanding=expanding,
+                    measures=measures, dimensions=dimensions)
+
+
+def compile_totals(view: dict, engine, columns: list, filters: list) -> Compiled | None:
+    """The same measures over the same filters, with no `group by`: one row, the true total.
+
+    A total added up in the browser is wrong twice over. It is wrong when the result was cut at the cap,
+    because it totals the page and calls it the whole; and an average of averages is wrong even when
+    nothing was cut. So the total is a question for the database, asked once, beside the main one.
+    """
+    catalog = _catalog(view)
+    aggregated = [c for c in columns if (c.get("agg") or "none") != "none"]
+    if not aggregated:
+        return None
+
+    from . import sources
+
+    relation = f'{sources.quote(engine, view["schema_name"])}.{sources.quote(engine, view["object_name"])}'
+    select, measures = [], []
+    for idx, item in enumerate(columns):
+        agg = item.get("agg") or "none"
+        name = item.get("name")
+        if agg == "none" or name not in catalog:
+            continue
+        allowed = catalog[name].get("aggs") or []
+        if agg not in allowed:
+            raise Refused(f"Le calcul « {agg} » n’est pas proposé pour « {name} ».")
+        q = sources.quote(engine, name)
+        expr = f"count(distinct {q})" if agg == "count_distinct" else f"{agg}({q})"
+        select.append(f"{expr} as {q}")
+        measures.append((idx, name, agg))
+
+    where, params, expanding = _where(view, engine, catalog, filters)
+    sql = "select\n  " + ",\n  ".join(select) + f"\nfrom {relation}"
+    if where:
+        sql += "\nwhere " + "\n  and ".join(where)
+    return Compiled(sql=sql, params=params, grouped=False, cap=1, expanding=expanding,
+                    measures=measures, dimensions=[])
+
+
+def compile_values(view: dict, engine, column: str, search: str | None, limit: int = 200) -> Compiled:
+    """The distinct values of one published column, for the filter picker.
+
+    This exists because of a trap we measured: the regions in this data carry the OLD administrative
+    names, so a filter typed from today's map returns nothing at all, with no error and no clue. Offering
+    the values that are actually there turns a silent empty result into a visible choice.
+    """
+    from . import sources
+
+    catalog = _catalog(view)
+    if column not in catalog:
+        raise Refused(f"La colonne « {column} » n’est pas publiée dans cette vue.")
+
+    q = sources.quote(engine, column)
+    relation = f'{sources.quote(engine, view["schema_name"])}.{sources.quote(engine, view["object_name"])}'
+    params: dict = {}
+    sql = f"select distinct {q}\nfrom {relation}\nwhere {q} is not null"
+    if search:
+        params["s"] = f"%{search}%"
+        sql += f"\n  and cast({q} as varchar) ilike :s" if \
+            getattr(engine.dialect, "name", "") == "postgresql" else \
+            f"\n  and lower(cast({q} as varchar)) like lower(:s)"
+    sql += f"\norder by {q}"
+
+    cap = max(1, min(int(limit or 200), 500))
+    backend = getattr(engine.dialect, "name", "postgresql")
+    top, tail = _row_limit(backend, cap + 1)
+    if top:                                   # SQL Server puts its cap right after `select`
+        sql = sql.replace("select distinct", f"select distinct {top}", 1)
+    sql += tail
+    return Compiled(sql=sql, params=params, grouped=False, cap=cap)

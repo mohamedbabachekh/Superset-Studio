@@ -1,0 +1,146 @@
+{#
+  VUES PUBLIÉES — what administrators let clients read. First a list, then one full-width editor.
+
+  It configures exposure, not connections: sources, and their passwords, stay in Superset's own screens.
+#}
+{% extends "superset/spa.html" %}
+{% import "superset/macros.html" as macros %}
+{% block title %}Vues publiées{% endblock %}
+{% block body %}
+{% include "sharpsight/_atelier_css.html" %}
+<div id="app" data-bootstrap="{{ bootstrap_data }}"></div>
+
+<main id="ss-atelier">
+{% if not may_publish %}
+  <div class="blank"><h2>Accès réservé aux administrateurs</h2>
+    <p>Votre compte ne permet pas de publier des vues.</p>
+    <a class="b" href="/sharpsight/atelier/">Ouvrir l’atelier</a></div>
+{% else %}
+  <header class="head" id="head"></header>
+  <div id="errbox"></div>
+  <div class="console"><div id="page"></div></div>
+  <dialog id="dlg"></dialog>
+  <div class="toast" id="toast" role="status"></div>
+{% endif %}
+</main>
+
+{% if may_publish %}
+{% include "sharpsight/_atelier_common.html" %}
+<script nonce="{{ macros.get_nonce() }}">
+(function(){
+  "use strict";
+  var S=window.SSA,$=S.$,esc=S.esc,ic=S.ic,fmt=S.fmt;
+  var AGGS=[['sum','Somme'],['avg','Moyenne'],['min','Minimum'],['max','Maximum'],['count','Nombre'],['count_distinct','Distinctes']];
+  var RATIO=/(_pct|_rate|_ratio|score|avg|taux|moyenne)/i;
+  var views=[],dbs=[],ed=null;          // ed: the view being configured, or null for the list
+  function fail(e){S.note('err',e.message);}
+  function opt(v,l,on){return '<option value="'+esc(v)+'"'+(on?' selected':'')+'>'+esc(l)+'</option>';}
+
+  function list(){
+    ed=null;S.note('');
+    $('head').innerHTML='<h1>Vues publiées</h1><span class="grow"></span><a class="b" href="/sharpsight/atelier/">Ouvrir l’atelier</a>'
+      +'<button class="b main" data-new>'+ic('plus')+'Publier une vue</button>';
+    S.api('published').then(function(j){
+      if(ed)return;views=j.views;
+      $('page').innerHTML=views.length?'<div class="box"><table class="l"><thead><tr><th>Nom</th><th>Vue source</th><th>Connexion</th><th class="num">Colonnes</th><th class="num">Lignes (estimation)</th><th class="num">Rapports</th><th>État</th><th></th></tr></thead><tbody>'
+        +views.map(function(v,i){return '<tr><td><button class="link" data-edit="'+i+'">'+esc(S.nice(v.label,v.view_id))+'</button></td><td><code>'+esc(v.view_id)+'</code></td><td>'+esc(v.database_name||'Connexion supprimée')
+          +'</td><td class="num">'+v.columns.filter(function(c){return !c.hidden;}).length+'</td><td class="num">'+(v.row_estimate==null?'–':fmt(v.row_estimate))+'</td><td class="num">'+v.reports
+          +'</td><td><span class="tag '+(v.enabled?'ok">Publiée':'">Retirée')+'</span></td><td style="text-align:right"><button class="b small" data-toggle="'+i+'">'+(v.enabled?'Retirer':'Republier')+'</button></td></tr>';}).join('')
+        +'</tbody></table></div>'
+        :'<div class="box"><div class="blank"><h2>Aucune vue publiée</h2><p>Publiez une vue pour que vos clients puissent créer des rapports.</p></div></div>';
+    }).catch(fail);
+  }
+
+  function edit(v){
+    ed={db:v?v.database_id:'',schema:v?v.schema_name:'',rel:v?v.object_name:'',known:!!v,cols:null,meta:null};
+    S.note('');head();
+    $('page').innerHTML='<div class="box"><h2>Source</h2><div class="form">'
+      +'<div style="grid-column:span 4"><label class="lab" for="s-db">Connexion</label><select class="in" id="s-db"></select></div>'
+      +'<div style="grid-column:span 3"><label class="lab" for="s-sc">Schéma</label><select class="in" id="s-sc" disabled></select></div>'
+      +'<div style="grid-column:span 5"><label class="lab" for="s-rel">Vue ou table</label><select class="in" id="s-rel" disabled></select></div></div></div><div id="conf"></div>';
+    S.api('sources').then(function(j){dbs=j.databases;$('s-db').innerHTML=opt('','Choisir',!ed.db)+dbs.map(function(d){return opt(d.id,d.name,d.id===ed.db);}).join('');if(ed.db)schemas();}).catch(fail);
+    if(v)describe();
+  }
+  function head(){
+    $('head').innerHTML='<button class="b ghost icon" data-back aria-label="Retour à la liste" title="Retour à la liste">'+ic('left')+'</button><h1>'+(ed.known?esc(S.nice(ed.meta&&ed.meta.label,ed.rel)):'Publier une vue')+'</h1><span class="grow"></span>'
+      +(ed.known?'<a class="b ghost" target="_blank" rel="noopener" href="'+S.ROOT+'/api/published/'+encodeURIComponent(ed.schema+'.'+ed.rel)+'/contract">'+ic('down')+'Contrat YAML</a>':'')
+      +'<button class="b main" data-publish'+(ed.cols?'':' disabled')+'>'+(!ed.known?'Publier':ed.meta&&ed.meta.enabled===false?'Republier':'Enregistrer')+'</button>';
+  }
+  function schemas(){
+    var me=ed,s=$('s-sc');s.disabled=true;s.innerHTML=opt('','Chargement…');$('s-rel').innerHTML='';$('s-rel').disabled=true;
+    S.api('sources/'+ed.db+'/schemas').then(function(j){if(ed!==me)return;s.innerHTML=opt('','Choisir',!ed.schema)+j.schemas.map(function(x){return opt(x,x,x===ed.schema);}).join('');s.disabled=false;if(ed.schema)relations();})
+      .catch(function(e){s.innerHTML='';fail(e);});
+  }
+  function relations(){
+    var me=ed,s=$('s-rel');s.disabled=true;s.innerHTML=opt('','Chargement…');
+    S.api('sources/'+ed.db+'/relations?schema='+encodeURIComponent(ed.schema)).then(function(j){if(ed!==me)return;
+      function grp(k,l){var r=j.relations.filter(function(x){return x.kind===k;});
+        return r.length?'<optgroup label="'+l+'">'+r.map(function(x){return opt(x.name,x.name,x.name===ed.rel);}).join('')+'</optgroup>':'';}
+      s.innerHTML=opt('',j.relations.length?'Choisir':'Aucune vue dans ce schéma',!ed.rel)+grp('view','Vues')+grp('table','Tables');s.disabled=!j.relations.length;})
+      .catch(function(e){s.innerHTML='';fail(e);});
+  }
+  function describe(){
+    var me=ed;ed.cols=null;head();$('conf').innerHTML='<div class="box"><p class="muted" style="padding:16px">Lecture des colonnes…</p></div>';
+    S.api('sources/'+ed.db+'/describe?schema='+encodeURIComponent(ed.schema)+'&name='+encodeURIComponent(ed.rel)).then(function(j){
+      if(ed!==me)return;
+      ed.cols=j.columns;ed.est=j.row_estimate;ed.known=!!j.existing;
+      ed.meta=j.existing||{label:'',description:'',certified:false,max_rows:10000,deny_raw_over:50000,exportable:true};
+      conf();head();
+    }).catch(function(e){$('conf').innerHTML='';fail(e);});
+  }
+  function conf(){
+    var m=ed.meta;
+    $('conf').innerHTML='<div class="box"><h2>Présentation</h2><div class="form">'
+      +'<div style="grid-column:span 5"><label class="lab" for="m-label">Nom affiché</label><input class="in" id="m-label" maxlength="120" value="'+esc(S.nice(m.label,ed.rel))+'"></div>'
+      +'<div style="grid-column:span 7"><label class="lab" for="m-desc">Description</label><textarea class="in" id="m-desc" maxlength="400">'+esc(m.description||'')+'</textarea></div>'
+      +'<div style="grid-column:span 5"><label class="lab" for="m-max">Lignes par rapport, au maximum</label><input class="in" type="number" id="m-max" min="1" max="10000" value="'+(m.max_rows||10000)+'"></div>'
+      +'<div style="grid-column:span 7"><label class="lab" for="m-deny">Exiger un calcul au-delà de</label><input class="in" type="number" id="m-deny" min="0" value="'+(m.deny_raw_over==null?'':m.deny_raw_over)+'"><p class="help">Si la vue dépasse ce nombre de lignes, les valeurs détaillées sont refusées.</p></div>'
+      +'<div style="grid-column:span 12;display:flex;gap:24px"><label class="chk"><input type="checkbox" id="m-exp"'+(m.exportable===false?'':' checked')+'>Autoriser l’export Excel et CSV</label>'
+      +'<label class="chk"><input type="checkbox" id="m-cert"'+(m.certified?' checked':'')+'>Vue certifiée</label></div></div></div>'
+      +'<div class="box"><h2>Colonnes</h2><table class="l" style="margin-top:6px"><thead><tr><th>Visible</th><th>Colonne</th><th style="width:20%">Nom affiché</th><th style="width:90px">Unité</th><th style="width:92px">Décimales</th><th>Calculs autorisés</th></tr></thead><tbody>'
+      +ed.cols.map(function(c,i){var num=c.type==='number';
+        return '<tr class="'+(c.hidden?'off':'')+'"><td><input type="checkbox" data-c="'+i+'" data-k="vis"'+(c.hidden?'':' checked')+' aria-label="Rendre '+esc(c.name)+' visible"></td><td><code>'+esc(c.name)+'</code></td>'
+          +'<td><input class="in" data-c="'+i+'" data-k="label" value="'+esc(S.nice(c.label,c.name))+'" aria-label="Nom affiché de '+esc(c.name)+'"></td>'
+          +(num?'<td><input class="in" data-c="'+i+'" data-k="unit" maxlength="12" value="'+esc(c.unit||'')+'" aria-label="Unité de '+esc(c.name)+'"></td><td><input class="in" type="number" min="0" max="4" data-c="'+i+'" data-k="decimals" value="'+(c.decimals||0)+'" aria-label="Décimales de '+esc(c.name)+'"></td>'
+            +'<td><div class="calc">'+AGGS.map(function(a){return '<label class="chk"'+(a[0]==='sum'&&RATIO.test(c.name)?' title="Additionner un taux ou un score donne un résultat faux"':'')+'><input type="checkbox" data-c="'+i+'" data-k="agg" value="'+a[0]+'"'+((c.aggs||[]).indexOf(a[0])>=0?' checked':'')+'>'+a[1]+'</label>';}).join('')+'</div></td>'
+            :'<td></td><td></td><td></td>')+'</tr>';}).join('')+'</tbody></table></div>';
+  }
+  function publish(btn){
+    var cols=ed.cols.map(function(c,i){
+      function g(k){return document.querySelector('#conf [data-c="'+i+'"][data-k="'+k+'"]');}
+      var o=Object.assign({},c);o.hidden=!g('vis').checked;o.label=g('label').value.trim()||c.name;
+      if(c.type==='number'){o.unit=g('unit').value.trim()||null;o.decimals=Math.max(0,Math.min(4,+g('decimals').value||0));
+        o.aggs=Array.prototype.map.call(document.querySelectorAll('#conf [data-c="'+i+'"][data-k="agg"]:checked'),function(x){return x.value;});}
+      return o;});
+    var was=ed.known,deny=$('m-deny').value.trim();btn.disabled=true;
+    S.api('published',{body:{database_id:+ed.db,schema_name:ed.schema,object_name:ed.rel,label:$('m-label').value.trim()||ed.rel,description:$('m-desc').value.trim()||null,
+      certified:$('m-cert').checked,exportable:$('m-exp').checked,max_rows:+$('m-max').value||10000,deny_raw_over:deny===''?null:+deny,row_estimate:ed.est,columns:cols}})
+      .then(function(){S.toast(was?'Modifications enregistrées':'Vue publiée');list();}).catch(function(e){btn.disabled=false;fail(e);});
+  }
+
+  var root=$('ss-atelier');
+  root.addEventListener('click',function(e){
+    var t=e.target,a;
+    if(t.closest('[data-new]')){edit(null);return;}
+    if(t.closest('[data-back]')){list();return;}
+    if((a=t.closest('[data-publish]'))){publish(a);return;}
+    if((a=t.closest('[data-edit]'))){edit(views[+a.getAttribute('data-edit')]);return;}
+    if((a=t.closest('[data-toggle]'))){
+      var v=views[+a.getAttribute('data-toggle')];
+      var go=function(){S.api('published/'+encodeURIComponent(v.view_id)+'/enabled',{body:{enabled:!v.enabled}}).then(function(){S.toast(v.enabled?'Vue retirée':'Vue republiée');list();}).catch(fail);};
+      if(!v.enabled){go();return;}
+      S.ask('Retirer cette vue ?','« '+S.nice(v.label,v.view_id)+' » ne sera plus accessible aux clients. '+(v.reports?(v.reports>1?v.reports+' rapports enregistrés l\u2019utilisent et ne s\u2019ouvriront plus.':'1 rapport enregistré l\u2019utilise et ne s\u2019ouvrira plus.'):'Aucun rapport enregistré ne l\u2019utilise.'),'Retirer',true).then(function(y){if(y)go();});
+    }
+  });
+  root.addEventListener('change',function(e){
+    var t=e.target;
+    if(t.id==='s-db'){ed.db=+t.value||'';ed.schema=ed.rel='';ed.cols=null;ed.known=false;$('conf').innerHTML='';head();if(ed.db)schemas();return;}
+    if(t.id==='s-sc'){ed.schema=t.value;ed.rel='';ed.cols=null;ed.known=false;$('conf').innerHTML='';head();if(ed.schema)relations();return;}
+    if(t.id==='s-rel'){ed.rel=t.value;ed.known=false;if(ed.rel)describe();return;}
+    if(t.getAttribute('data-k')==='vis')t.closest('tr').className=t.checked?'':'off';
+  });
+  list();
+})();
+</script>
+{% endif %}
+{% endblock %}

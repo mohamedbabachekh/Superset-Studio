@@ -1,0 +1,82 @@
+# The first PUBLISHED VIEW for the Atelier de rapports.
+#
+# A published view is not a dataset. A dataset describes something that exists so the planner can reason about
+# it; a published view is a promise made to a client: these columns, these names, this grain, nothing else
+# reachable. The client composes WITHIN one view and never across two, so every join and every derived measure
+# is resolved here, where it is reviewed, and not in an interface where it would be guessed.
+#
+# Created 2026-12-21 in the dev kit (devkit-db, database `devkit`), over bi.mart_cem_qoe_daily.
+# SQL: rapports.v_qualite_region_jour — see the view's own COMMENT in the database.
+view:
+  id: rapports.v_qualite_region_jour
+  label: Qualité par région et par jour
+  relation: rapports.v_qualite_region_jour
+  source: bi.mart_cem_qoe_daily
+  owner: CEM
+  certified: false                 # demo data (ADR 0027), not production truth
+  grain: [date, region, rat]
+  time_column: date
+  rows: 5760                       # measured 2026-12-21, not estimated
+  coverage: 2026-07-27 .. 2026-10-24
+  as_of: loaded_at 2026-10-25 02:44 UTC
+  refresh: after-pass              # never a clock time: the 8 Dec Oracle pass ran 00:30 → past 10:40
+  tags: [cem, qoe, region, atelier]
+  description: >
+    Qualité de service par région, technologie et jour. Score QoE sur une échelle 1–5 (MOS).
+    Découpage administratif à seize régions (MA-01 … MA-16), pas les douze régions actuelles.
+
+# WHAT THE CLIENT SEES. `label` is what the Atelier prints as a column header; `agg` is the closed list of
+# aggregates offered for that column, and nothing outside it is compilable.
+columns:
+  - name: date
+    type: date
+    label: Date
+    classification: public
+  - name: region
+    type: string
+    label: Région
+    classification: public
+    note: Seize régions. Un filtre écrit pour les douze régions actuelles ne ramènera rien.
+  - name: rat
+    type: string
+    label: Technologie
+    classification: public
+    values: [2G, 3G, 4G, 5G]
+  - name: qoe_score
+    type: number
+    label: Score QoE
+    classification: internal
+    decimals: 2
+    scale: "1–5 (MOS)"            # measured range 2.71 – 4.79; NOT a percentage, NOT 0–100
+    agg: [avg, min, max]          # deliberately no `sum`: summing a MOS score is meaningless
+  - name: active_users
+    type: number
+    label: Clients actifs
+    classification: internal
+    decimals: 0
+    agg: [sum, avg, max]
+  - name: degraded_users
+    type: number
+    label: Clients dégradés
+    classification: internal
+    decimals: 0
+    agg: [sum, avg, max]
+  - name: degraded_rate_pct
+    type: number
+    label: Taux de dégradation
+    classification: internal
+    decimals: 2
+    unit: "%"
+    agg: [avg, max]
+    note: >
+      Calculé dans la vue. Attention : la moyenne de ce taux n'est pas le taux global.
+      Pour un vrai taux agrégé, prendre somme(clients dégradés) ÷ somme(clients actifs).
+
+# NOT EXPOSED, on purpose:
+#   region_iso  — a join key; it means nothing to a reader and invites a join we do not allow.
+#   loaded_at   — replaced by `as_of` above, which is a sentence rather than a timestamp.
+
+limits:
+  max_rows: 10000                  # policies.yaml says 10 000 and wins over anything written here
+  timeout_ms: 30000
+  deny_raw_over: 50000             # above this, an aggregate is required rather than a full scan

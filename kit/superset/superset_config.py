@@ -60,6 +60,17 @@ def FLASK_APP_MUTATOR(app):  # noqa: N802  (Superset calls this hook with the bu
         app.jinja_loader,
     ])
 
+    # THE ATELIER DE RAPPORTS — the client's reporting layer, over published views only (atelier/__init__.py says why
+    # it exists and what makes it safe). It is deliberately the LAST thing installed and it is wrapped: a
+    # reporting layer that fails to load must cost its own page and nothing else. Superset starting is worth
+    # more than any feature of ours, and this hook runs on someone's working instance at every restart.
+    try:
+        import atelier
+
+        atelier.install(app)
+    except Exception:  # noqa: BLE001 — never let our own page stop Superset from starting
+        app.logger.exception("atelier: NOT installed — Superset starts without it")
+
 # ── identity ──────────────────────────────────────────────────────────────────────────────────────────────────
 # A real login, with Superset's own user store in its own metadata database. The admin is created by the init
 # step (docker-compose.yaml) from DEVKIT_ADMIN_* — change the password there, not here.

@@ -1,0 +1,259 @@
+/*  A screenshot of the Atelier, taken through the local Chrome.
+ *
+ *  WHY this exists: every check we ran on the pages was a grep for a marker in the HTML, and every
+ *  complaint we got back was about how the page LOOKS. A marker cannot answer that. This drives the
+ *  Chrome already installed on the machine over the DevTools protocol — Node 22 speaks WebSocket on
+ *  its own, so nothing is installed and nothing is added to the image.
+ *
+ *  node tools/atelier/shot.mjs <out-dir> [steps]
+ *      steps: "plain"  — the two pages as they load
+ *             "built"  — a report built, filtered, saved, reopened, printed; the console's list and editor
+ */
+import { spawn } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const OUT = process.argv[2] || ".";
+const STEPS = process.argv[3] || "plain";
+const BASE = "http://127.0.0.1:3002";
+const USER = process.env.DEVKIT_ADMIN_USER || "admin";
+const PASS = process.env.DEVKIT_ADMIN_PASSWORD || "";
+const CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe";
+
+mkdirSync(OUT, { recursive: true });
+const profile = mkdtempSync(join(tmpdir(), "ss-shot-"));
+// A port of this run's own. A fixed 9222 is captured by any Chrome left behind by an earlier run, and
+// the script then drives a browser it did not start and cannot steer — it simply hangs.
+const PORT = 9800 + Math.floor(Math.random() * 180);
+const chrome = spawn(CHROME, [
+  "--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
+  "--no-first-run", "--no-default-browser-check", "--disable-gpu",
+  "--window-size=1600,1000", "about:blank",
+], { stdio: "ignore" });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function target() {
+  for (let i = 0; i < 40; i++) {
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
+      const page = list.find((t) => t.type === "page");
+      if (page) return page.webSocketDebuggerUrl;
+    } catch { /* chrome is still coming up */ }
+    await sleep(250);
+  }
+  throw new Error("Chrome never opened its debugging port");
+}
+
+const ws = new WebSocket(await target());
+await new Promise((r) => ws.addEventListener("open", r, { once: true }));
+
+let id = 0;
+const waiting = new Map();
+const events = [];
+const dialogs = [];
+ws.addEventListener("message", (m) => {
+  const msg = JSON.parse(m.data);
+  if (msg.id && waiting.has(msg.id)) { waiting.get(msg.id)(msg); waiting.delete(msg.id); }
+  else if (msg.method === "Page.javascriptDialogOpening") {
+    // A confirm() stops the renderer dead until something answers it, and every later evaluate waits
+    // for ever behind it. Answer it here — and keep what it said, because a dialog the page did not
+    // expect is itself a finding.
+    dialogs.push(msg.params.message);
+    ws.send(JSON.stringify({ id: ++id, method: "Page.handleJavaScriptDialog", params: { accept: true } }));
+  }
+  else if (msg.method === "Runtime.exceptionThrown") console.log("  PAGE ERROR:", msg.params.exceptionDetails.exception?.description?.slice(0, 300));
+  else if (msg.method) events.push(msg.method);
+});
+// Every call gets a deadline. A DevTools call whose answer never comes — a renderer that went away
+// mid-evaluate — leaves the promise pending for ever, and the whole run simply stops with no error and
+// no screenshot. A harness that can hang is worse than no harness: it looks like the page is slow.
+const send = (method, params = {}, ms = 20000) =>
+  new Promise((res, rej) => {
+    const n = ++id;
+    const timer = setTimeout(() => {
+      waiting.delete(n);
+      rej(new Error(`${method}: no answer from Chrome after ${ms} ms`));
+    }, ms);
+    waiting.set(n, (m) => {
+      clearTimeout(timer);
+      m.error ? rej(new Error(method + ": " + m.error.message)) : res(m.result);
+    });
+    ws.send(JSON.stringify({ id: n, method, params }));
+  });
+
+const js = async (expr) => {
+  const r = await send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
+  if (r.exceptionDetails) throw new Error(expr.slice(0, 60) + " → " + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
+  return r.result.value;
+};
+
+/** Wait until an expression is true, rather than sleeping and hoping. */
+async function until(expr, label, ms = 15000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    if (await js(`!!(${expr})`)) return Date.now() - t0;
+    await sleep(200);
+  }
+  const said = await js(`(document.getElementById('errbox')||{}).textContent||''`).catch(() => "");
+  await shot("zz-timeout-" + label.replace(/[^a-z]+/gi, "-")).catch(() => {});
+  throw new Error(`timed out waiting for ${label}${said ? " — the page says: " + said.trim() : ""}`);
+}
+
+async function go(url) {
+  await send("Page.navigate", { url });
+  await until("document.readyState==='complete'", "load of " + url);
+}
+
+async function shot(name, full = true) {
+  const { data } = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: full });
+  const file = join(OUT, name + ".png");
+  writeFileSync(file, Buffer.from(data, "base64"));
+  const h = await js("document.documentElement.scrollHeight");
+  console.log(`  ${name}.png  (page ${h}px)`);
+}
+
+const giveUp = setTimeout(() => {
+  console.log("the run exceeded its own deadline — stopping");
+  try { chrome.kill(); } catch {}
+  process.exit(3);
+}, 150000);
+
+try {
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride",
+    { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
+
+  // Sign in over HTTP and hand Chrome the cookie. Superset 6 draws its sign-in form in React, so
+  // filling it by script is a race against the bundle; the cookie is the same session either way.
+  const jar = {};
+  const keep = (res) => {
+    for (const c of (res.headers.getSetCookie?.() || [])) {
+      const [kv] = c.split(";");
+      const i = kv.indexOf("=");
+      jar[kv.slice(0, i).trim()] = kv.slice(i + 1).trim();
+    }
+  };
+  const cookie = () => Object.entries(jar).map(([k, v]) => `${k}=${v}`).join("; ");
+
+  const lp = await fetch(BASE + "/login/", { redirect: "manual" });
+  keep(lp);
+  const html = await lp.text();
+  const tok = html.match(/name="csrf_token"[\s\S]{0,80}?value="([^"]+)"/);
+  if (!tok) throw new Error("no csrf token on the sign-in page");
+  const post = await fetch(BASE + "/login/", {
+    method: "POST", redirect: "manual", headers: {
+      "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie(),
+    },
+    body: new URLSearchParams({ csrf_token: tok[1], username: USER, password: PASS }).toString(),
+  });
+  keep(post);
+  if (post.status !== 302) throw new Error("sign-in refused: HTTP " + post.status);
+  await send("Network.enable");
+  for (const [name, value] of Object.entries(jar)) {
+    await send("Network.setCookie", { name, value, domain: "127.0.0.1", path: "/" });
+  }
+  console.log("signed in as", USER, "— cookies:", Object.keys(jar).join(", "));
+
+  const click = (sel) => js(`(function(){var e=document.querySelector(${JSON.stringify("#ss-atelier " + sel)});
+      if(!e)throw new Error("not on the page"); e.click(); return 1;})()`);
+  const set = (sel, value) => js(`(function(){var e=document.querySelector(${JSON.stringify("#ss-atelier " + sel)});
+      e.value=${JSON.stringify(value)}; e.dispatchEvent(new Event('input',{bubbles:true}));
+      e.dispatchEvent(new Event('change',{bubbles:true})); return 1;})()`);
+  const settled = async () => { await sleep(150);
+    await until("!document.querySelector('#ss-atelier .res.busy')", "the result"); await sleep(100); };
+  const say = async (what, expr) => console.log("  " + what + ":", JSON.stringify(await js(expr)));
+
+  await go(BASE + "/sharpsight/atelier/");
+  await until("document.querySelector('#ss-atelier .f')", "the column list");
+  await sleep(1500);                        // let Superset's own bar finish mounting
+  await say("page height / window", "[document.documentElement.scrollHeight, innerHeight]");
+  await say("label font", "(function(){var c=getComputedStyle(document.querySelector('#ss-atelier .lab'));return c.fontSize+' '+c.fontFamily})()");
+  if (STEPS !== "client") await shot("01-empty", false);
+
+  if (STEPS === "built") {
+    await set("#view", process.env.WANT || "rapports.v_qualite_region_jour");
+    for (const c of ["region", "active_users", "qoe_score", "degraded_rate_pct"]) await click(`[data-tick="${c}"]`);
+    await settled();
+    await say("chips", "[...document.querySelectorAll('#ss-atelier #cols .chip')].map(x=>x.textContent)");
+    await click('[data-th="1"]'); await click('[data-th="1"]'); await settled();
+    await click('[data-col="1"]'); await click("#p-bar"); await sleep(200);
+    await shot("02-report", false);
+    await click('[data-fadd="rat"]');
+    await until("document.querySelector('#ss-atelier .vals input')", "the filter's values");
+    await click('.vals [data-v="4G"]'); await click('.vals [data-v="5G"]');
+    await shot("03-filter", false);
+    await click("[data-fapply]"); await settled();
+    await say("filter chip", "document.querySelector('#ss-atelier #flts').textContent");
+    await say("first row and total", "['tbody tr','tfoot'].map(s=>document.querySelector('#ss-atelier table.r '+s).innerText)");
+    await click("[data-close]");
+    await set("#rname", "Contrôle écran"); await click("#btn-save");
+    await until("/rapport=/.test(location.search)", "the saved report's address");
+    await say("state after save", "document.getElementById('state').textContent");
+    const saved = await js("location.href");
+    await go(saved);
+    await until("document.querySelector('#ss-atelier table.r tbody tr')", "the reopened report");
+    await say("reopened", "[document.getElementById('rname').value, document.getElementById('state').textContent, document.querySelector('#flts').textContent]");
+    await sleep(900);
+    await click("#btn-open"); await sleep(200); await shot("04-reports", false);
+    await go(BASE + "/sharpsight/atelier/rapports/");
+    await until("document.querySelector('#ss-atelier #list tbody tr')", "the list of reports");
+    await sleep(1200); await shot("13-all-reports", false);
+    await set("#q", "zzz"); await say("no match", "document.querySelector('#list').textContent");
+    await set("#q", "contrôle"); await say("found", "document.querySelector('#list tbody').innerText");
+    await click("[data-copy]"); await until("document.querySelectorAll('#ss-atelier #list tbody tr').length===2", "the copy");
+    await js("[...document.querySelectorAll('#ss-atelier #list tbody tr')].filter(r=>r.innerText.indexOf('(copie)')>=0)[0].querySelector('[data-kill]').click()");
+    await click('#dlg [value="1"]'); await until("document.querySelectorAll('#ss-atelier #list tbody tr').length===1", "the copy to go");
+    await click("#list a.link"); await until("document.querySelector('#ss-atelier table.r tbody tr')", "the report opened from the list");
+    await sleep(900); await click("#btn-open"); await sleep(200);
+    await click('[data-killr]'); await sleep(200); await shot("05-dialog", false);
+    await click('#dlg [value="0"]');
+    const slug = await js("new URLSearchParams(location.search).get('rapport')");
+    await js(`window.SSA.api('reports/${slug}',{method:'DELETE'}).then(function(){return 1})`);
+    // Paging, and a long detailed table.
+    await click('[data-do="new"]'); await sleep(200);
+    for (const c of ["date", "region", "rat", "active_users"]) await click(`[data-tick="${c}"]`);
+    await settled(); await shot("06-long", false);
+    await say("pager", "document.getElementById('foot').textContent");
+    // What the printer gets: every row, not the page on screen.
+    await js("window.__n=0;window.print=function(){window.__n=document.querySelectorAll('#ss-atelier table.r tbody tr').length};1");
+    await click('[data-export="print"]'); await say("rows printed", "window.__n");
+    await send("Emulation.setDeviceMetricsOverride", { width: 1100, height: 720, deviceScaleFactor: 1, mobile: false });
+    await click('[data-col="0"]'); await sleep(300); await shot("07-narrow", false);
+    await send("Emulation.setDeviceMetricsOverride", { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
+    await js("document.querySelector('#ss-atelier').querySelectorAll('[data-tick]:checked').forEach(function(x){x.click()});1");
+  }
+
+  if (STEPS === "client") {                 // the same screen for someone who may not publish
+    await click('[data-do="all"]'); await settled();
+    await click("#btn-more"); await sleep(200); await shot("11-client", false);
+    await say("client menu", "[...document.querySelectorAll('#ss-atelier .menu.open .it')].map(x=>x.textContent)");
+    await say("sql in the answer", "window.SSA.api('run',{body:{view:document.getElementById('view').value,columns:[{name:'region'}]}}).then(function(j){return [j.rows.length,j.sql,j.params]})");
+    await say("console api", "fetch('/sharpsight/atelier/api/published').then(function(r){return r.status})");
+    await click('#ss-atelier [data-tick]:checked'.replace("#ss-atelier ", "")); await sleep(300);
+    await js("[...document.querySelectorAll('#ss-atelier [data-tick]:checked')].length");
+    await go(BASE + "/sharpsight/atelier/config/"); await sleep(1500); await shot("12-client-console", false);
+  } else {
+  await go(BASE + "/sharpsight/atelier/config/");
+  await until("document.querySelector('#ss-atelier table.l')", "the published views");
+  await sleep(1200);
+  await shot("08-console", false);
+  if (STEPS === "built") {
+    await js("[...document.querySelectorAll('#ss-atelier [data-edit]')].filter(b=>b.textContent.indexOf('région')>=0)[0].click()");
+    await until("document.querySelector('#ss-atelier #m-label')", "the editor");
+    await until("document.querySelector('#ss-atelier #s-rel').value", "the source selects");
+    await sleep(300); await shot("09-editor", false);
+    await click("[data-back]"); await until("document.querySelector('#ss-atelier [data-toggle]')", "the list");
+    await click("[data-toggle]"); await sleep(200); await shot("10-withdraw", false);
+    await click('#dlg [value="0"]');
+  }
+  }
+
+  if (dialogs.length) console.log("  dialogs answered:", dialogs.join(" | "));
+} finally {
+  clearTimeout(giveUp);
+  try { ws.close(); } catch {}
+  chrome.kill();                       // only the browser this run started; nobody else's
+}

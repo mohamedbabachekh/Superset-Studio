@@ -176,6 +176,14 @@ services:
       - devkit-home:/app/superset_home
       # The JDBC driver is MOUNTED, never baked — the same rule the platform follows for the Yacht jar.
       - ./kit/driver-jars:/app/driver-jars:ro
+      # THE ATELIER, BOUND NOT BAKED — while it is being built. A bind mount means a change to the page or to
+      # the compiler is one container restart away instead of an image rebuild.
+      # Published views are NOT read from files: they live in the atelier_published_view table and are
+      # configured in SharpSight ▸ Vues publiées. The console can export one as a registry YAML.
+      # When it settles, these move into the Dockerfile's COPY and the mounts come out.
+      - ./kit/superset/superset_config.py:/app/pythonpath/superset_config.py:ro
+      - ./kit/superset/atelier:/app/pythonpath/atelier:ro
+      - ./kit/superset/templates:/app/pythonpath/templates:ro
       # AND THE CEM'S SETTINGS AS A FILE — through a VOLUME, not a bind mount. env_file above is a
       # convenience; it is NOT safe for a password, because compose interpolates those values too (measured
       # 2026-09-28: `p$aS#sw0rd${NOPE}end` in the file arrived as `p#sw0rded`, and the cluster refused an

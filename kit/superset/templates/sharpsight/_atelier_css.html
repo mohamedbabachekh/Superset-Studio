@@ -1,0 +1,269 @@
+{#
+  The Atelier's stylesheet and icons, shared by the builder and the console.
+
+  - It draws no navigation: Superset's own bar is above it.
+  - Colours and font come from Superset's theme (`theme_tokens`). The font needs `| safe`: it contains quotes,
+    Jinja escapes them to `&#39;`, and inside <style> that is not a quote — it silently cancelled every
+    `font:` rule on the page until 2026-12-22, and all the small text rendered at 16px.
+  - One control height (32px), one radius, one filled button per screen.
+  - Everything is scoped under #ss-atelier.
+#}
+{% set t = theme_tokens | default({}) %}
+<style id="ss-atelier-style">
+  html, body { height: auto !important; }
+  #app { height: auto !important; min-height: 0 !important; flex: none !important; }
+
+  #ss-atelier {
+    --ink:     {{ t.colorText            | default('#1D2433') | safe }};
+    --muted:   {{ t.colorTextSecondary   | default('#566074') | safe }};
+    --surface: {{ t.colorBgContainer     | default('#FFFFFF') | safe }};
+    --page:    {{ t.colorBgLayout        | default('#F5F7FA') | safe }};
+    --border:  {{ t.colorBorder          | default('#D5DBE5') | safe }};
+    --line:    {{ t.colorBorderSecondary | default('#E8ECF2') | safe }};
+    --primary: {{ t.colorPrimary         | default('#0972BC') | safe }};
+    --err:     {{ t.colorError           | default('#D64545') | safe }};
+    --ok:      #1F7A44;
+    --warn:    #855700;
+    --font:    {{ t.fontFamily           | default("Inter, 'Segoe UI', sans-serif") | safe }};
+    --mono:    {{ t.fontFamilyCode       | default("Consolas, monospace") | safe }};
+    --hover:   color-mix(in srgb, var(--ink) 5%, transparent);
+    --wash:    color-mix(in srgb, var(--primary) 9%, var(--surface));
+    --r: 6px;
+    --top: 60px;
+    font: 400 13px/1.45 var(--font); color: var(--ink); background: var(--page);
+    height: calc(100vh - var(--top)); min-height: 480px;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  #ss-atelier *, #ss-atelier *::before, #ss-atelier *::after { box-sizing: border-box; }
+  #ss-atelier [hidden] { display: none !important; }
+  #ss-atelier p, #ss-atelier h1, #ss-atelier h2, #ss-atelier h3 { margin: 0; color: inherit; }
+  #ss-atelier .grow { flex: 1 1 auto; min-width: 0; }
+  #ss-atelier .muted { color: var(--muted); }
+  #ss-atelier .ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
+    stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* ── controls ── */
+  #ss-atelier .b {
+    font: 500 13px/1 var(--font); height: 32px; padding: 0 12px; border-radius: var(--r);
+    border: 1px solid var(--border); background: var(--surface); color: var(--ink);
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    white-space: nowrap; cursor: pointer; text-decoration: none; margin: 0; flex: none;
+  }
+  #ss-atelier .b:hover { background: color-mix(in srgb, var(--ink) 4%, var(--surface)); }
+  #ss-atelier .b:active { background: color-mix(in srgb, var(--ink) 8%, var(--surface)); }
+  #ss-atelier .b.main { background: var(--primary); border-color: var(--primary); color: #fff; }
+  #ss-atelier .b.main:hover { background: color-mix(in srgb, var(--primary) 88%, #000); }
+  #ss-atelier .b.ghost { border-color: transparent; background: transparent; }
+  #ss-atelier .b.ghost:hover { background: var(--hover); }
+  #ss-atelier .b.icon { width: 32px; padding: 0; }
+  #ss-atelier .b.small { height: 26px; font-size: 12px; padding: 0 8px; }
+  #ss-atelier .b.small.icon { width: 26px; padding: 0; }
+  #ss-atelier .b.red { color: var(--err); }
+  #ss-atelier .b.main.red { background: var(--err); border-color: var(--err); color: #fff; }
+  #ss-atelier .b:disabled { opacity: .45; cursor: default; pointer-events: none; }
+  #ss-atelier .in {
+    font: 400 13px/1.3 var(--font); height: 32px; width: 100%; padding: 0 10px; margin: 0;
+    border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); color: var(--ink);
+  }
+  #ss-atelier textarea.in { height: 56px; padding: 7px 10px; resize: vertical; }
+  #ss-atelier td > input[type=checkbox] { display: block; }
+  #ss-atelier select.in { padding-right: 4px; cursor: pointer; }
+  #ss-atelier .in::placeholder { color: var(--muted); opacity: 1; }
+  #ss-atelier input[type=checkbox] { width: 15px; height: 15px; margin: 0; accent-color: var(--primary); cursor: pointer; flex: none; }
+  #ss-atelier :is(button, a, input, select, th, .f):focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+  #ss-atelier .lab { display: block; font: 500 12px/1.3 var(--font); color: var(--muted); margin: 0 0 5px; }
+  #ss-atelier .tag { font: 500 11px/1 var(--font); padding: 4px 6px; border-radius: 4px; background: var(--hover); color: var(--muted); white-space: nowrap; }
+  #ss-atelier .tag.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 11%, transparent); }
+  #ss-atelier .tag.warn { color: var(--warn); background: color-mix(in srgb, #F2B72D 22%, transparent); }
+
+  /* ── header ── */
+  #ss-atelier .head { display: flex; align-items: center; gap: 8px; padding: 12px 20px; background: var(--surface);
+    border-bottom: 1px solid var(--line); flex: none; }
+  #ss-atelier .head h1 { font: 600 18px/1.3 var(--font); }
+  #ss-atelier .title { font: 600 18px/1.3 var(--font); color: var(--ink); height: 32px; border: 1px solid transparent;
+    border-radius: var(--r); background: transparent; padding: 0 8px; margin: 0 0 0 -8px; width: 340px; max-width: 40vw; min-width: 120px; text-overflow: ellipsis; }
+  @supports (field-sizing: content) { #ss-atelier .title { width: auto; field-sizing: content; } }
+  #ss-atelier .title:hover { border-color: var(--border); }
+  #ss-atelier .title:focus { border-color: var(--primary); background: var(--surface); }
+
+  /* ── menus and popovers ── */
+  #ss-atelier .menu { position: relative; display: inline-flex; }
+  #ss-atelier .sheet { position: absolute; z-index: 50; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; box-shadow: 0 8px 28px rgba(20, 30, 50, .16); padding: 5px; min-width: 230px; }
+  #ss-atelier .menu > .sheet { right: 0; top: calc(100% + 5px); display: none; }
+  #ss-atelier .shelf .menu > .sheet { right: auto; left: 0; max-height: 320px; overflow: auto; }
+  #ss-atelier .shelf .b.small { height: 30px; color: var(--muted); }
+  #ss-atelier .menu.open > .sheet { display: block; }
+  #ss-atelier .it { font: 400 13px/1.35 var(--font); width: 100%; min-height: 34px; padding: 6px 9px; border: 0; margin: 0;
+    background: transparent; color: var(--ink); border-radius: 5px; display: flex; align-items: center; gap: 9px;
+    text-align: left; cursor: pointer; text-decoration: none; }
+  #ss-atelier .it:hover { background: var(--hover); color: var(--ink); }
+  #ss-atelier .it .ic { color: var(--muted); }
+  #ss-atelier .it small { display: block; font-size: 11.5px; color: var(--muted); }
+  #ss-atelier .sheet hr { border: 0; border-top: 1px solid var(--line); margin: 5px 0; }
+  #ss-atelier .sheet .pad { padding: 8px 9px; }
+  #ss-atelier .rep { display: flex; align-items: center; }
+  #ss-atelier .rep .it { flex: 1 1 auto; min-width: 0; }
+  #ss-atelier .rep .it b { font-weight: 500; }
+
+  /* ── messages ── */
+  #ss-atelier .note { display: flex; align-items: center; gap: 9px; padding: 9px 12px; margin: 12px 20px 0; border-radius: var(--r);
+    border: 1px solid; flex: none; }
+  #ss-atelier .note.err { color: color-mix(in srgb, var(--err) 80%, #000); background: color-mix(in srgb, var(--err) 7%, var(--surface)); border-color: color-mix(in srgb, var(--err) 30%, transparent); }
+  #ss-atelier .note.warn { color: var(--warn); background: color-mix(in srgb, #F2B72D 12%, var(--surface)); border-color: color-mix(in srgb, #F2B72D 50%, transparent); }
+  #ss-atelier .toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 90; background: #1D2433;
+    color: #fff; padding: 10px 16px; border-radius: var(--r); opacity: 0; pointer-events: none; transition: opacity .15s; }
+  #ss-atelier .toast.on { opacity: 1; }
+  #ss-atelier dialog { border: 1px solid var(--border); border-radius: 10px; padding: 20px; width: 420px; max-width: 92vw;
+    color: var(--ink); background: var(--surface); box-shadow: 0 16px 48px rgba(20, 30, 50, .25); margin: auto; }
+  #ss-atelier dialog::backdrop { background: rgba(20, 30, 50, .35); }
+  #ss-atelier dialog h2 { font: 600 16px/1.35 var(--font); margin-bottom: 8px; }
+  #ss-atelier dialog .acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+
+  /* ── builder ── */
+  #ss-atelier .work { flex: 1 1 auto; min-height: 0; display: flex; gap: 12px; padding: 12px 20px 16px; }
+  #ss-atelier .card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column; min-height: 0; }
+  #ss-atelier .side { width: 264px; flex: none; }
+  #ss-atelier .insp { width: 264px; flex: none; }
+  #ss-atelier .side .fixed { padding: 14px 14px 10px; flex: none; }
+  #ss-atelier .scroll { overflow: auto; flex: 1 1 auto; min-height: 0; }
+  #ss-atelier .about { font-size: 12px; color: var(--muted); margin: 8px 0 12px; }
+  #ss-atelier .find { position: relative; margin-top: 10px; }
+  #ss-atelier #count:empty { display: none; }
+  #ss-atelier .find .ic { position: absolute; left: 9px; top: 8px; color: var(--muted); pointer-events: none; }
+  #ss-atelier .find .in { padding-left: 31px; }
+  #ss-atelier .grp { font: 600 12px/1 var(--font); padding: 12px 14px 6px; color: var(--muted); }
+  #ss-atelier .f { display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 6px 0 14px; cursor: grab; }
+  #ss-atelier .f:hover { background: var(--hover); }
+  #ss-atelier .f label { flex: 1 1 auto; min-width: 0; display: flex; gap: 9px; align-items: center; cursor: pointer; margin: 0; font: inherit; color: inherit; }
+  #ss-atelier .f label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #ss-atelier .f .b { opacity: 0; color: var(--muted); }
+  #ss-atelier .f:hover .b, #ss-atelier .f .b:focus-visible, #ss-atelier .f .b.on { opacity: 1; }
+  #ss-atelier .f .b.on { color: var(--primary); }
+
+  #ss-atelier .main-pane { flex: 1 1 auto; min-width: 0; }
+  #ss-atelier .shelf { display: flex; gap: 12px; padding: 8px 14px; border-bottom: 1px solid var(--line); flex: none; min-height: 47px; }
+  #ss-atelier .shelf > b { font: 500 12px/30px var(--font); color: var(--muted); width: 58px; flex: none; }
+  #ss-atelier .shelf.over { background: var(--wash); }
+  #ss-atelier .chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; flex: 1 1 auto; min-width: 0; }
+  #ss-atelier .chip { display: inline-flex; align-items: center; height: 30px; border: 1px solid var(--border); border-radius: var(--r);
+    background: var(--surface); max-width: 340px; }
+  #ss-atelier .chip.sel { border-color: var(--primary); background: var(--wash); }
+  #ss-atelier .chip.drag { opacity: .4; }
+  #ss-atelier .chip.into { box-shadow: -3px 0 0 var(--primary); }
+  #ss-atelier .chip > button { font: 500 13px/1 var(--font); height: 100%; border: 0; background: transparent; color: var(--ink); cursor: pointer; margin: 0;
+    padding: 0 2px 0 10px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-radius: var(--r); }
+  #ss-atelier .chip > button i { font-style: normal; font-weight: 400; color: var(--muted); }
+  #ss-atelier .chip > button.x { padding: 0 7px; color: var(--muted); display: inline-flex; align-items: center; flex: none; }
+  #ss-atelier .chip > button.x:hover { color: var(--err); }
+  #ss-atelier .chip .ic { width: 14px; height: 14px; }
+  #ss-atelier .shelf .hint { color: var(--muted); }
+
+  #ss-atelier .bar { display: flex; align-items: center; gap: 8px; padding: 7px 14px; flex: none; min-height: 45px; }
+  #ss-atelier .res { flex: 1 1 auto; min-height: 0; overflow: auto; border-top: 1px solid var(--line); position: relative; }
+  #ss-atelier .res.busy { opacity: .5; }
+  #ss-atelier .foot { display: flex; align-items: center; gap: 8px; padding: 6px 14px; border-top: 1px solid var(--line); flex: none; }
+
+  #ss-atelier table.r { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13px; }
+  #ss-atelier table.r th { position: sticky; top: 0; z-index: 2; background: var(--surface); text-align: left; padding: 0 14px; height: 38px;
+    font: 600 12.5px/1.3 var(--font); color: var(--ink); white-space: nowrap; border-bottom: 1px solid var(--border); cursor: pointer; user-select: none; }
+  #ss-atelier table.r th:hover, #ss-atelier table.r th.sel { background: var(--wash); }
+  #ss-atelier table.r th small { font-weight: 400; font-size: 12px; color: var(--muted); }
+  #ss-atelier table.r th .ic { width: 13px; height: 13px; vertical-align: -2px; color: var(--primary); }
+  #ss-atelier table.r td { padding: 0 14px; height: 34px; border-bottom: 1px solid var(--line); white-space: nowrap; max-width: 380px; overflow: hidden; text-overflow: ellipsis; }
+  #ss-atelier table.r.tight td { height: 27px; }
+  #ss-atelier table.r .num { text-align: right; font-variant-numeric: tabular-nums; }
+  #ss-atelier table.r tbody tr:hover td { background: var(--hover); }
+  #ss-atelier table.r td.gauge { background-image: linear-gradient(var(--wash), var(--wash)); background-repeat: no-repeat;
+    background-position: right center; background-size: var(--w, 0%) 72%; }
+  #ss-atelier table.r tfoot td { position: sticky; bottom: 0; background: var(--page); font-weight: 600; border-top: 1px solid var(--border); border-bottom: 0; height: 38px; }
+  #ss-atelier pre { margin: 0; padding: 16px; font: 400 12.5px/1.6 var(--mono); white-space: pre-wrap; background: transparent; border: 0; color: var(--ink); }
+  #ss-atelier .blank { height: 100%; min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; padding: 24px; }
+  #ss-atelier .blank h2 { font: 600 15px/1.4 var(--font); }
+  #ss-atelier .blank p { color: var(--muted); max-width: 400px; }
+  #ss-atelier .blank .b { margin-top: 12px; }
+
+  #ss-atelier .insp .top { display: flex; align-items: center; padding: 10px 8px 10px 14px; border-bottom: 1px solid var(--line); }
+  #ss-atelier .insp .top h2 { font: 600 14px/1.3 var(--font); overflow: hidden; text-overflow: ellipsis; }
+  #ss-atelier .insp .body { padding: 14px; display: flex; flex-direction: column; gap: 14px; overflow: auto; }
+  #ss-atelier .chk { display: flex; align-items: center; gap: 8px; cursor: pointer; font: inherit; color: inherit; margin: 0; }
+  #ss-atelier .pair { display: flex; gap: 6px; }
+  #ss-atelier .pair > * { flex: 1 1 0; min-width: 0; }
+  #ss-atelier .pair .on { border-color: var(--primary); color: var(--primary); background: var(--wash); }
+
+  #ss-atelier .fp { width: 290px; padding: 12px; display: flex; flex-direction: column; gap: 9px; position: fixed; }
+  #ss-atelier .fp h3 { font: 600 13px/1.3 var(--font); }
+  #ss-atelier .fp .vals { max-height: 218px; overflow: auto; border: 1px solid var(--line); border-radius: var(--r); padding: 4px; }
+  #ss-atelier .fp .vals label { display: flex; gap: 8px; align-items: center; padding: 5px 7px; border-radius: 4px; cursor: pointer; margin: 0; font: inherit; color: inherit; }
+  #ss-atelier .fp .vals label:hover { background: var(--hover); }
+
+  /* ── console ── */
+  #ss-atelier .console { overflow: auto; flex: 1 1 auto; padding: 20px; }
+  #ss-atelier .console > div { max-width: 1400px; margin: 0 auto; }
+  #ss-atelier .box { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 16px; }
+  #ss-atelier .box > h2 { font: 600 14px/1.3 var(--font); padding: 14px 16px 0; }
+  #ss-atelier .form { display: grid; grid-template-columns: repeat(12, 1fr); gap: 14px 16px; padding: 14px 16px 16px; }
+  #ss-atelier .help { font-size: 12px; color: var(--muted); margin-top: 5px; }
+  #ss-atelier table.l { width: 100%; border-collapse: collapse; }
+  #ss-atelier table.l th { text-align: left; font: 500 12px/1.3 var(--font); color: var(--muted); padding: 10px 16px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  #ss-atelier table.l td { padding: 9px 16px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  #ss-atelier table.l tr:last-child td { border-bottom: 0; }
+  #ss-atelier table.l .num { text-align: right; font-variant-numeric: tabular-nums; }
+  #ss-atelier table.l code { font: 400 12px/1.4 var(--mono); color: var(--muted); background: none; padding: 0; border: 0; }
+  #ss-atelier table.l tr.off td { opacity: .5; }
+  #ss-atelier table.l tr.off td:first-child { opacity: 1; }
+  #ss-atelier .link { font: 500 13px/1.4 var(--font); color: var(--primary); background: none; border: 0; padding: 0; margin: 0; cursor: pointer; text-align: left; }
+  #ss-atelier .tools { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+  #ss-atelier .sort { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; display: inline-flex; gap: 4px; align-items: center; }
+  #ss-atelier .sort:hover { color: var(--ink); }
+  #ss-atelier .sort .ic { width: 13px; height: 13px; color: var(--primary); }
+  #ss-atelier .link:hover { text-decoration: underline; }
+  #ss-atelier .calc { display: flex; gap: 4px 12px; flex-wrap: wrap; }
+  #ss-atelier .calc .chk { font-size: 12.5px; gap: 6px; }
+
+  @media (max-width: 1180px) {
+    #ss-atelier .side { width: 226px; }
+    #ss-atelier .insp { position: absolute; right: 20px; bottom: 16px; top: auto; z-index: 20; box-shadow: 0 8px 28px rgba(20, 30, 50, .16); }
+    #ss-atelier .title { width: 220px; }
+  }
+  #ss-atelier .paper { display: none; }
+  @media print {
+    @page { margin: 14mm; }
+    body * { visibility: hidden; }
+    #app { display: none !important; }
+    #ss-atelier, #ss-atelier .paper, #ss-atelier .paper *, #ss-atelier .res, #ss-atelier .res * { visibility: visible; }
+    #ss-atelier .head, #ss-atelier .side, #ss-atelier .insp, #ss-atelier .shelf, #ss-atelier .bar, #ss-atelier .foot,
+    #ss-atelier .toast, #ss-atelier #errbox { display: none !important; }
+    #ss-atelier { height: auto; overflow: visible; background: #fff; }
+    #ss-atelier .work, #ss-atelier .card { display: block; padding: 0; border: 0; }
+    #ss-atelier .res { overflow: visible; border: 0; }
+    #ss-atelier .paper { display: block; margin-bottom: 12px; }
+    #ss-atelier .paper h1 { font: 600 18px/1.3 var(--font); }
+    #ss-atelier table.r th, #ss-atelier table.r tfoot td { position: static; }
+    #ss-atelier table.r td { white-space: normal; height: auto; padding: 5px 10px; }
+    #ss-atelier table.r tfoot { display: table-row-group; }
+    #ss-atelier table.r tr { break-inside: avoid; }
+  }
+</style>
+<svg id="ss-atelier-icons" width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M4 20h16"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-find" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 5h16l-6 8v5l-4 2v-7z"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 6.7M20 5v6h-6"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5M16 7l5 5-5 5"/></symbol>
+  <symbol id="i-cog" viewBox="0 0 24 24"><path d="M4 7h10m4 0h2M4 17h2m4 0h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+  <symbol id="i-sheet" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 10h16M4 15h16M10 10v10"/></symbol>
+  <symbol id="i-print" viewBox="0 0 24 24"><path d="M7 9V4h10v5M7 17H4v-7h16v7h-3M7 14h10v6H7z"/></symbol>
+  <symbol id="i-bin" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+  <symbol id="i-dn" viewBox="0 0 24 24"><path d="M12 5v14m6-6-6 6-6-6"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4 2.5 20h19zM12 10v4M12 17h.01"/></symbol>
+</svg>

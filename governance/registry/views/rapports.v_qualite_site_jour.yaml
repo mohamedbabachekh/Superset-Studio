@@ -1,0 +1,85 @@
+# The site-level published view. It exists for two reasons: a client who sees the region view asks for this
+# one within the hour, and without a second view the "one view per report" rule cannot be exercised at all.
+#
+# Created 2026-12-21 in the dev kit (devkit-db, database `devkit`), over cem_landing.site_kpi_daily.
+view:
+  id: rapports.v_qualite_site_jour
+  label: Qualité par site et par jour
+  relation: rapports.v_qualite_site_jour
+  source: cem_landing.site_kpi_daily
+  owner: CEM
+  certified: false                 # demo data (ADR 0027), not production truth
+  grain: [date, site_id, rat]
+  time_column: date
+  rows: 23040                      # measured 2026-12-21: 64 sites × 4 rat × 90 jours
+  coverage: 2026-07-27 .. 2026-10-24
+  refresh: after-pass
+  tags: [cem, qoe, site, atelier]
+  description: >
+    Qualité par site, technologie et jour. 64 sites répartis sur seize régions (MA-01 … MA-16).
+    Pas de score QoE à ce niveau : il n'existe qu'agrégé par région.
+
+columns:
+  - name: date
+    type: date
+    label: Date
+    classification: public
+  - name: site_id
+    type: string
+    label: Site
+    classification: internal
+  - name: site_name
+    type: string
+    label: Nom du site
+    classification: internal
+  - name: region
+    type: string
+    label: Région
+    classification: public
+    note: Seize régions. Un filtre écrit pour les douze régions actuelles ne ramènera rien.
+  - name: rat
+    type: string
+    label: Technologie
+    classification: public
+    values: [2G, 3G, 4G, 5G]
+  - name: active_users
+    type: number
+    label: Clients actifs
+    classification: internal
+    decimals: 0
+    agg: [sum, avg, max]
+  - name: degraded_users
+    type: number
+    label: Clients dégradés
+    classification: internal
+    decimals: 0
+    agg: [sum, avg, max]
+  - name: avg_throughput_mbps
+    type: number
+    label: Débit moyen
+    classification: internal
+    decimals: 2
+    unit: "Mb/s"
+    agg: [avg, max]                # no sum: averaging throughputs is already a simplification, summing is wrong
+  - name: avg_latency_ms
+    type: number
+    label: Latence moyenne
+    classification: internal
+    decimals: 0
+    unit: "ms"
+    agg: [avg, max]
+  - name: drop_rate_pct
+    type: number
+    label: Taux de coupure
+    classification: internal
+    decimals: 2
+    unit: "%"
+    agg: [avg, max]
+    note: >
+      La moyenne de ce taux n'est pas le taux global : elle pondère chaque site également,
+      quelle que soit sa taille.
+
+limits:
+  max_rows: 10000
+  timeout_ms: 30000
+  deny_raw_over: 50000             # 23 040 rows is under it, so a detailed extract stays allowed here
