@@ -126,6 +126,8 @@ def install(app) -> None:  # noqa: ANN001
     def page_config():
         if not signed_in():
             return redirect(f"{appbuilder.get_url_for_login}?next={request.path}")
+        if not may_publish():
+            return redirect("/sharpsight/atelier/")
         return render_template("sharpsight/atelier_config.html", **spa_context(),
                                may_publish=may_publish())
 
@@ -543,7 +545,7 @@ def install(app) -> None:  # noqa: ANN001
             log.exception("atelier: its table could not be prepared — the pages will not work")
             published = 0
 
-        from . import CATEGORY, MENU
+        from . import CATEGORY, CLIENT_ROLES, MENU
 
         def already_there(entry_name: str) -> bool:
             for cat in (appbuilder.menu.menu or []):
@@ -551,7 +553,7 @@ def install(app) -> None:  # noqa: ANN001
                     return any(child.name == entry_name for child in (cat.childs or []))
             return False
 
-        for name, label, href in MENU:
+        for name, label, href, _who in MENU:
             if not already_there(name):
                 appbuilder.add_link(name, href=href, label=label,
                                     category=CATEGORY, category_label=CATEGORY)
@@ -561,20 +563,41 @@ def install(app) -> None:  # noqa: ANN001
         # 2026-12-21, the two entries appeared in the menu object and in no role, so even Admin saw nothing.
         # The kit's other add-on (studio/addon/sharpsight_bi.py) reconciles the same way, for the same
         # reason. Idempotent: FAB returns the existing rows when they are already there.
+        #
+        # WHO GETS WHICH ENTRY. Granting only Admin, as this did until 2026-12-23, means the layer built
+        # for clients is visible to nobody but us. The two client entries therefore also go to every role
+        # named in SHARPSIGHT_ATELIER_ROLES; « Vues publiées » does not, because that page decides what
+        # the whole client audience may read. A menu entry is all a role receives: the pages themselves
+        # check `may_publish()` on every administrative call, so a stray grant exposes a link, not data.
+        granted = []
         try:
             sm = appbuilder.sm
             admin = sm.find_role("Admin")
-            for name, _label, _href in (*MENU, (CATEGORY, None, None)):
+            readers = [(n, sm.find_role(n)) for n in CLIENT_ROLES]
+            for name, _label, _href, who in (*MENU, (CATEGORY, None, None, "client")):
                 pv = sm.add_permission_view_menu("menu_access", name)
-                if pv is not None and admin is not None:
+                if pv is None:
+                    continue
+                if admin is not None:
                     sm.add_permission_role(admin, pv)
+                if who != "client":
+                    continue
+                for role_name, role in readers:
+                    if role is None:
+                        continue
+                    sm.add_permission_role(role, pv)
+                    granted.append(role_name)
             # FAB commits each grant itself; Superset 6.1's security manager has no `get_session`
             # (AttributeError, measured 2026-12-21) and asking for one is how this line used to fail.
             from superset.extensions import db as _db
 
             _db.session.commit()
         except Exception:  # noqa: BLE001
-            log.exception("atelier: the menu entries exist but could not be granted to Admin")
+            log.exception("atelier: the menu entries exist but could not be granted")
+
+        missing = [n for n in CLIENT_ROLES if n not in granted]
+        if missing:
+            log.info("atelier: no such role, so nothing was granted to it: %s", ", ".join(missing))
 
     log.info("atelier: installed — %d menu entries under \u00ab %s \u00bb, %d published view(s)",
              len(MENU), CATEGORY, published)

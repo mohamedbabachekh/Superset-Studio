@@ -102,7 +102,7 @@ async function until(expr, label, ms = 15000) {
 }
 
 async function go(url) {
-  await send("Page.navigate", { url });
+  await send("Page.navigate", { url }, 60000);
   await until("document.readyState==='complete'", "load of " + url);
 }
 
@@ -175,6 +175,8 @@ try {
 
   if (STEPS === "built") {
     await set("#view", process.env.WANT || "rapports.v_qualite_region_jour");
+    // Changing the view reloads the column list; clicking before it lands hits nodes that are gone.
+    await until(`document.querySelector('#ss-atelier [data-tick="region"]')`, "the view's columns");
     for (const c of ["region", "active_users", "qoe_score", "degraded_rate_pct"]) await click(`[data-tick="${c}"]`);
     await settled();
     await say("chips", "[...document.querySelectorAll('#ss-atelier #cols .chip')].map(x=>x.textContent)");
@@ -246,7 +248,10 @@ try {
     await until("document.querySelector('#ss-atelier #s-rel').value", "the source selects");
     await sleep(300); await shot("09-editor", false);
     await click("[data-back]"); await until("document.querySelector('#ss-atelier [data-toggle]')", "the list");
-    await click("[data-toggle]"); await sleep(200); await shot("10-withdraw", false);
+    // A withdrawn view's button says « Republier » and asks nothing, so aim at a published row.
+    await js("[...document.querySelectorAll('#ss-atelier [data-toggle]')].filter(b=>b.textContent.trim()==='Retirer')[0].click()");
+    await until("document.querySelector('#ss-atelier #dlg')", "the withdrawal dialog");
+    await sleep(200); await shot("10-withdraw", false);
     await click('#dlg [value="0"]');
   }
   }

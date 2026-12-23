@@ -23,10 +23,25 @@ import logging
 log = logging.getLogger("sharpsight.atelier")
 
 CATEGORY = "SharpSight"
+
+#: name, label, href, and who the entry is for. "client" entries are granted to every role named in
+#: SHARPSIGHT_ATELIER_ROLES; "admin" entries stay with Admin, because the page behind one decides what
+#: the whole client audience is allowed to read.
 MENU = (
-    ("Atelier de rapports", "Atelier de rapports", "/sharpsight/atelier/"),
-    ("Rapports", "Rapports", "/sharpsight/atelier/rapports/"),
-    ("Vues publiées", "Vues publiées", "/sharpsight/atelier/config/"),
+    ("Atelier de rapports", "Atelier de rapports", "/sharpsight/atelier/", "client"),
+    ("Rapports", "Rapports", "/sharpsight/atelier/rapports/", "client"),
+    ("Vues publiées", "Vues publiées", "/sharpsight/atelier/config/", "admin"),
+)
+
+#: Roles that see the two client entries. A role named here and absent from the database is skipped, so
+#: the same value is safe on the dev kit and on .119. Nothing else is granted: the role keeps whatever
+#: permissions it already has, and in particular gains no `datasource_access`, `schema_access` or
+#: `can_sqllab` — which is the reason this layer exists at all.
+import os
+
+CLIENT_ROLES = tuple(
+    r.strip() for r in os.environ.get("SHARPSIGHT_ATELIER_ROLES", "Gamma,sharpsight_reader").split(",")
+    if r.strip()
 )
 
 

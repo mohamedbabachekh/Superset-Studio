@@ -42,12 +42,12 @@
       +'<button class="b main" data-new>'+ic('plus')+'Publier une vue</button>';
     S.api('published').then(function(j){
       if(ed)return;views=j.views;
-      $('page').innerHTML=views.length?'<div class="box"><table class="l"><thead><tr><th>Nom</th><th>Vue source</th><th>Connexion</th><th class="num">Colonnes</th><th class="num">Lignes (estimation)</th><th class="num">Rapports</th><th>État</th><th></th></tr></thead><tbody>'
+      $('page').innerHTML=views.length?'<div class="box fill"><div class="wrap"><table class="l"><thead><tr><th>Nom</th><th>Vue source</th><th>Connexion</th><th class="num">Colonnes</th><th class="num">Lignes (estimation)</th><th class="num">Rapports</th><th>État</th><th></th></tr></thead><tbody>'
         +views.map(function(v,i){return '<tr><td><button class="link" data-edit="'+i+'">'+esc(S.nice(v.label,v.view_id))+'</button></td><td><code>'+esc(v.view_id)+'</code></td><td>'+esc(v.database_name||'Connexion supprimée')
           +'</td><td class="num">'+v.columns.filter(function(c){return !c.hidden;}).length+'</td><td class="num">'+(v.row_estimate==null?'–':fmt(v.row_estimate))+'</td><td class="num">'+v.reports
           +'</td><td><span class="tag '+(v.enabled?'ok">Publiée':'">Retirée')+'</span></td><td style="text-align:right"><button class="b small" data-toggle="'+i+'">'+(v.enabled?'Retirer':'Republier')+'</button></td></tr>';}).join('')
-        +'</tbody></table></div>'
-        :'<div class="box"><div class="blank"><h2>Aucune vue publiée</h2><p>Publiez une vue pour que vos clients puissent créer des rapports.</p></div></div>';
+        +'</tbody></table></div></div>'
+        :'<div class="box fill"><div class="blank"><h2>Aucune vue publiée</h2><p>Publiez une vue pour que vos clients puissent créer des rapports.</p></div></div>';
     }).catch(fail);
   }
 

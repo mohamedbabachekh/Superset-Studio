@@ -28,7 +28,11 @@
     --mono:    {{ t.fontFamilyCode       | default("Consolas, monospace") | safe }};
     --hover:   color-mix(in srgb, var(--ink) 5%, transparent);
     --wash:    color-mix(in srgb, var(--primary) 9%, var(--surface));
+    --tint:    color-mix(in srgb, var(--primary) 11%, var(--surface));  /* Superset's secondary fill */
+    --off:     color-mix(in srgb, var(--ink) 5%, var(--surface));       /* a disabled control */
+    --offink:  color-mix(in srgb, var(--ink) 32%, var(--surface));
     --r: 6px;
+    --rb: 10px;   /* buttons, measured off Superset's own */
     --top: 60px;
     font: 400 13px/1.45 var(--font); color: var(--ink); background: var(--page);
     height: calc(100vh - var(--top)); min-height: 480px;
@@ -42,25 +46,40 @@
   #ss-atelier .ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
     stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 
-  /* ── controls ── */
+  /* ── controls ──────────────────────────────────────────────────────────────────────────────────
+     The geometry is Superset's own, read off its dashboard list page in this very build (2026-12-23):
+     height 32px, padding 0 18px, radius 10px, text 12px/500. We used 13px text, 12px padding and a 6px
+     radius, and every button sat a little wrong beside the product's. Three weights, and no more:
+       .b        neutral     — the ordinary action
+       .b.tint   emphasised  — Superset's own secondary fill, for the action beside the main one
+       .b.main   primary     — one per screen
+     A disabled button is greyed the way Ant Design greys one (fill + text), never a faded primary:
+     `opacity:.45` over blue reads as a broken button, which is how « Enregistrer » looked on the empty
+     screen. */
   #ss-atelier .b {
-    font: 500 13px/1 var(--font); height: 32px; padding: 0 12px; border-radius: var(--r);
+    font: 500 12px/1 var(--font); height: 32px; padding: 0 18px; border-radius: var(--rb);
     border: 1px solid var(--border); background: var(--surface); color: var(--ink);
     display: inline-flex; align-items: center; justify-content: center; gap: 7px;
     white-space: nowrap; cursor: pointer; text-decoration: none; margin: 0; flex: none;
+    transition: background .12s ease, border-color .12s ease, color .12s ease;
   }
-  #ss-atelier .b:hover { background: color-mix(in srgb, var(--ink) 4%, var(--surface)); }
+  #ss-atelier .b:hover { background: color-mix(in srgb, var(--ink) 4%, var(--surface)); border-color: var(--muted); }
   #ss-atelier .b:active { background: color-mix(in srgb, var(--ink) 8%, var(--surface)); }
+  #ss-atelier .b.tint { background: var(--tint); border-color: transparent; color: var(--primary); }
+  #ss-atelier .b.tint:hover { background: color-mix(in srgb, var(--primary) 18%, var(--surface)); border-color: transparent; }
   #ss-atelier .b.main { background: var(--primary); border-color: var(--primary); color: #fff; }
-  #ss-atelier .b.main:hover { background: color-mix(in srgb, var(--primary) 88%, #000); }
-  #ss-atelier .b.ghost { border-color: transparent; background: transparent; }
-  #ss-atelier .b.ghost:hover { background: var(--hover); }
+  #ss-atelier .b.main:hover { background: color-mix(in srgb, var(--primary) 86%, #000); border-color: transparent; }
+  #ss-atelier .b.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+  #ss-atelier .b.ghost:hover { background: var(--hover); border-color: transparent; color: var(--ink); }
   #ss-atelier .b.icon { width: 32px; padding: 0; }
-  #ss-atelier .b.small { height: 26px; font-size: 12px; padding: 0 8px; }
+  #ss-atelier .b.small { height: 26px; font-size: 12px; padding: 0 10px; border-radius: 8px; }
   #ss-atelier .b.small.icon { width: 26px; padding: 0; }
   #ss-atelier .b.red { color: var(--err); }
+  #ss-atelier .b.red:hover { background: color-mix(in srgb, var(--err) 8%, var(--surface)); border-color: color-mix(in srgb, var(--err) 45%, transparent); color: var(--err); }
   #ss-atelier .b.main.red { background: var(--err); border-color: var(--err); color: #fff; }
-  #ss-atelier .b:disabled { opacity: .45; cursor: default; pointer-events: none; }
+  #ss-atelier .b:disabled, #ss-atelier .b[aria-disabled=true] {
+    background: var(--off); border-color: transparent; color: var(--offink); cursor: default; pointer-events: none;
+  }
   #ss-atelier .in {
     font: 400 13px/1.3 var(--font); height: 32px; width: 100%; padding: 0 10px; margin: 0;
     border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); color: var(--ink);
@@ -179,6 +198,9 @@
   #ss-atelier table.r tfoot td { position: sticky; bottom: 0; background: var(--page); font-weight: 600; border-top: 1px solid var(--border); border-bottom: 0; height: 38px; }
   #ss-atelier pre { margin: 0; padding: 16px; font: 400 12.5px/1.6 var(--mono); white-space: pre-wrap; background: transparent; border: 0; color: var(--ink); }
   #ss-atelier .blank { height: 100%; min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; padding: 24px; }
+  #ss-atelier .blank .ill { width: 44px; height: 44px; border-radius: 12px; background: var(--tint); color: var(--primary);
+    display: flex; align-items: center; justify-content: center; margin-bottom: 10px; }
+  #ss-atelier .blank .ill svg { width: 22px; height: 22px; }
   #ss-atelier .blank h2 { font: 600 15px/1.4 var(--font); }
   #ss-atelier .blank p { color: var(--muted); max-width: 400px; }
   #ss-atelier .blank .b { margin-top: 12px; }
@@ -187,9 +209,21 @@
   #ss-atelier .insp .top h2 { font: 600 14px/1.3 var(--font); overflow: hidden; text-overflow: ellipsis; }
   #ss-atelier .insp .body { padding: 14px; display: flex; flex-direction: column; gap: 14px; overflow: auto; }
   #ss-atelier .chk { display: flex; align-items: center; gap: 8px; cursor: pointer; font: inherit; color: inherit; margin: 0; }
-  #ss-atelier .pair { display: flex; gap: 6px; }
+  /* A choice between two options is a segmented control: one track, the chosen half raised. Two
+     separate buttons with the selected one coloured in gave the inspector two blue blocks per
+     column, and the eye read them as actions waiting to be pressed. */
+  #ss-atelier .pair { display: flex; gap: 2px; padding: 2px; background: var(--off); border-radius: var(--rb); }
   #ss-atelier .pair > * { flex: 1 1 0; min-width: 0; }
-  #ss-atelier .pair .on { border-color: var(--primary); color: var(--primary); background: var(--wash); }
+  #ss-atelier .pair .b { height: 26px; border-color: transparent; background: transparent; color: var(--muted); border-radius: 8px; padding: 0 8px; }
+  #ss-atelier .pair .b:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); border-color: transparent; color: var(--ink); }
+  #ss-atelier .pair .b.on { background: var(--surface); border-color: transparent; color: var(--ink);
+    box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 16%, transparent); }
+  #ss-atelier .pair .b:disabled { background: transparent; color: color-mix(in srgb, var(--ink) 25%, transparent); }
+  /* Two side-by-side actions, not a choice between two states: no track, no selected half. Moving a
+     column left is something you do, and dressing it as a segment invited the reader to look for which
+     of the two was currently « on ». */
+  #ss-atelier .duo { display: flex; gap: 6px; }
+  #ss-atelier .duo > * { flex: 1 1 0; min-width: 0; }
 
   #ss-atelier .fp { width: 290px; padding: 12px; display: flex; flex-direction: column; gap: 9px; position: fixed; }
   #ss-atelier .fp h3 { font: 600 13px/1.3 var(--font); }
@@ -199,8 +233,12 @@
 
   /* ── console ── */
   #ss-atelier .console { overflow: auto; flex: 1 1 auto; padding: 20px; }
-  #ss-atelier .console > div { max-width: 1400px; margin: 0 auto; }
+  #ss-atelier .console > div { max-width: 1400px; margin: 0 auto; min-height: 100%; display: flex; flex-direction: column; }
   #ss-atelier .box { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 16px; }
+  /* The last card on a list page takes the leftover height, so a short table does not sit on top of
+     half a screen of empty grey. */
+  #ss-atelier .console > div > .box.fill { flex: 1 1 auto; margin-bottom: 0; display: flex; flex-direction: column; }
+  #ss-atelier .console > div > .box.fill > .wrap { flex: 1 1 auto; overflow: auto; }
   #ss-atelier .box > h2 { font: 600 14px/1.3 var(--font); padding: 14px 16px 0; }
   #ss-atelier .form { display: grid; grid-template-columns: repeat(12, 1fr); gap: 14px 16px; padding: 14px 16px 16px; }
   #ss-atelier .help { font-size: 12px; color: var(--muted); margin-top: 5px; }

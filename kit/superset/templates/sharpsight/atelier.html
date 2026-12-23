@@ -190,7 +190,7 @@
     if(d.type==='number')h+='<div><label class="lab" for="p-dec">Décimales</label><select class="in" id="p-dec">'
       +[0,1,2,3,4].map(function(n){return '<option'+(n===dec(c)?' selected':'')+'>'+n+'</option>';}).join('')+'</select></div>'
       +'<label class="chk"><input type="checkbox" id="p-bar"'+(c.bar?' checked':'')+'>Barres de comparaison</label>';
-    h+='<div><span class="lab">Position</span><div class="pair"><button class="b" data-move="-1"'+(st.sel===0?' disabled':'')+'>'+ic('left')+'Gauche</button>'
+    h+='<div><span class="lab">Position</span><div class="duo"><button class="b" data-move="-1"'+(st.sel===0?' disabled':'')+'>'+ic('left')+'Gauche</button>'
       +'<button class="b" data-move="1"'+(st.sel===st.cols.length-1?' disabled':'')+'>Droite'+ic('right')+'</button></div></div>'
       +'<button class="b ghost red" data-del="'+st.sel+'">'+ic('bin')+'Retirer du rapport</button></div>';
     p.innerHTML=h;
@@ -248,7 +248,10 @@
   }
 
   // ── result ──
-  function blank(t,p,btn){$('res').innerHTML='<div class="blank"><h2>'+esc(t)+'</h2>'+(p?'<p>'+esc(p)+'</p>':'')+(btn||'')+'</div>';$('foot').hidden=true;}
+  // An empty result keeps a mark at the top, so the screen reads as a state of the tool rather than as
+  // a page that failed to draw.
+  function blank(t,p,btn,icon){$('res').innerHTML='<div class="blank">'+(icon===null?'':'<span class="ill">'+ic(icon||'sheet')+'</span>')
+    +'<h2>'+esc(t)+'</h2>'+(p?'<p>'+esc(p)+'</p>':'')+(btn||'')+'</div>';$('foot').hidden=true;}
   function render(all){
     var L=st.last,n=L?L.rows.length:0;
     $('cut').hidden=!(L&&L.truncated);
@@ -257,7 +260,7 @@
     chrome();
     if(!L)return;
     if(st.sql){$('res').innerHTML='<pre>'+esc(L.sql||'')+(L.params&&Object.keys(L.params).length?'\n\n-- '+esc(JSON.stringify(L.params)):'')+'</pre>';$('foot').hidden=true;return;}
-    if(!n){blank('Aucun résultat','Aucune ligne ne correspond à ces filtres.');return;}
+    if(!n){blank('Aucun résultat','Aucune ligne ne correspond à ces filtres.',null,'filter');return;}
     var rows=all?L.rows:L.rows.slice(st.page*PAGE,(st.page+1)*PAGE);
     var max=st.cols.map(function(c,j){return c.bar?L.rows.reduce(function(m,r){return Math.max(m,Math.abs(r[j])||0);},0):0;});
     var h='<table class="r '+st.dens+'"><thead><tr>';
@@ -284,15 +287,15 @@
     var mine=++seq;                                  // only the latest question may draw its answer
     if(!st.cols.length){
       st.last=null;S.note('');render();$('res').classList.remove('busy');
-      if(!view())blank('Aucune donnée disponible','Votre administrateur n\u2019a encore publié aucune vue.');
-      else blank('Choisissez les colonnes du rapport','Cochez-les dans la liste de gauche. Le tableau se met à jour à chaque changement.','<button class="b" data-do="all">Ajouter toutes les colonnes</button>');
+      if(!view())blank('Aucune donnée disponible','Votre administrateur n\u2019a encore publié aucune vue.',null,'warn');
+      else blank('Choisissez les colonnes du rapport','Cochez-les dans la liste de gauche. Le tableau se met à jour à chaque changement.','<button class="b main" data-do="all">'+ic('plus')+'Ajouter toutes les colonnes</button>');
       return;
     }
-    $('res').classList.add('busy');if(!st.last)blank('Chargement…');
+    $('res').classList.add('busy');if(!st.last)blank('Chargement…','',null,null);
     S.api('run',{body:{view:st.view,columns:st.cols,filters:st.flts.filter(ready),sort:st.sort,limit:st.limit,totals:st.totals}})
       .then(function(j){if(mine!==seq)return;$('res').classList.remove('busy');S.note('');st.last=j;st.page=0;render();$('res').scrollTop=0;})
       .catch(function(e){if(mine!==seq)return;$('res').classList.remove('busy');st.last=null;render();
-        blank('Le tableau n\u2019a pas pu être calculé',e.message,'<button class="b" data-do="run">Réessayer</button>');});
+        blank('Le tableau n\u2019a pas pu être calculé',e.message,'<button class="b" data-do="run">'+ic('redo')+'Réessayer</button>','warn');});
   }
   function redraw(){closeFilter();chrome();panel();shelves();inspector();run();}
 
