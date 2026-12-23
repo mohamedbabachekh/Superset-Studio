@@ -33,14 +33,19 @@ MENU = (
     ("Vues publiées", "Vues publiées", "/sharpsight/atelier/config/", "admin"),
 )
 
-#: Roles that see the two client entries. A role named here and absent from the database is skipped, so
-#: the same value is safe on the dev kit and on .119. Nothing else is granted: the role keeps whatever
-#: permissions it already has, and in particular gains no `datasource_access`, `schema_access` or
-#: `can_sqllab` — which is the reason this layer exists at all.
+#: Roles that may use the Atelier. A role named here and absent from the database is skipped, so the same
+#: value is safe on the dev kit and on .119. The grant is `menu_access` on « Atelier de rapports », and
+#: `api.may_read()` asks for exactly that before answering a reader call — so this list decides who may
+#: read, not merely who sees a link. Nothing else is granted: the role keeps whatever permissions it
+#: already has, and in particular gains no `datasource_access`, `schema_access` or `can_sqllab`, which is
+#: the reason this layer exists at all.
+#:
+#: The default is deliberately NOT Superset's built-in Gamma: Gamma is handed out widely, and a layer that
+#: reads client data on the reader's behalf should start with the role somebody chose on purpose.
 import os
 
 CLIENT_ROLES = tuple(
-    r.strip() for r in os.environ.get("SHARPSIGHT_ATELIER_ROLES", "Gamma,sharpsight_reader").split(",")
+    r.strip() for r in os.environ.get("SHARPSIGHT_ATELIER_ROLES", "sharpsight_reader").split(",")
     if r.strip()
 )
 

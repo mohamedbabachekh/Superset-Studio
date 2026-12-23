@@ -99,8 +99,34 @@ def install(app) -> None:  # noqa: ANN001
         except Exception:  # noqa: BLE001 — if we cannot establish it, the answer is no
             return False
 
+    def may_read() -> bool:
+        """Whether this person may use the Atelier at all.
+
+        Granting the menu entry and then letting anybody signed in call the API would make
+        SHARPSIGHT_ATELIER_ROLES a setting about a link: every Superset user could read every published
+        view by typing the URL. The menu grant IS the permission, so we ask the same question the menu
+        asks. An administrator passes by way of `may_publish`, whose own menu entry is a different one.
+        """
+        if not signed_in():
+            return False
+        if may_publish():
+            return True
+        try:
+            return bool(appbuilder.sm.has_access("menu_access", "Atelier de rapports"))
+        except Exception:  # noqa: BLE001 — if we cannot establish it, the answer is no
+            return False
+
     def deny(message: str, status: int = 403):
         return jsonify({"error": message}), status
+
+    def refuse_read():
+        """The answer for a reader endpoint, or None when the caller may go on."""
+        if not signed_in():
+            return deny("Authentification requise.", 401)
+        if not may_read():
+            return deny("L’atelier de rapports n’est pas ouvert à votre profil. "
+                        "Demandez l’accès à votre administrateur.", 403)
+        return None
 
     # ── pages ─────────────────────────────────────────────────────────────────────────────────────────
     def spa_context() -> dict:
@@ -119,6 +145,8 @@ def install(app) -> None:  # noqa: ANN001
     def page_atelier():
         if not signed_in():
             return redirect(f"{appbuilder.get_url_for_login}?next={request.path}")
+        if not may_read():
+            return render_template("sharpsight/atelier_closed.html", **spa_context()), 403
         return render_template("sharpsight/atelier.html", **spa_context(),
                                may_publish=may_publish())
 
@@ -135,14 +163,17 @@ def install(app) -> None:  # noqa: ANN001
     def page_reports():
         if not signed_in():
             return redirect(f"{appbuilder.get_url_for_login}?next={request.path}")
+        if not may_read():
+            return render_template("sharpsight/atelier_closed.html", **spa_context()), 403
         return render_template("sharpsight/atelier_rapports.html", **spa_context(),
                                may_publish=may_publish())
 
     # ── reading: what a client may use ────────────────────────────────────────────────────────────────
     @bp.route("/api/views")
     def api_views():
-        if not signed_in():
-            return deny("Authentification requise.", 401)
+        stop = refuse_read()
+        if stop:
+            return stop
         out = []
         for v in store.all_views():
             out.append({
@@ -162,22 +193,51 @@ def install(app) -> None:  # noqa: ANN001
             raise Refused("La connexion de cette vue n’existe plus.", 400)
         return sources.engine_for(database)
 
+    def _cap_time(conn, dialect: str) -> bool:
+        """Ask the source to give up after HARD_TIMEOUT_MS. True when it was asked.
+
+        Every tick of a checkbox runs a query, so a client clicking around a slow source would otherwise
+        hold a worker until the web timeout. Each engine spells this differently and there is no portable
+        form; what we cannot set, we report, so `run_meta` can say the query was not bounded rather than
+        let the caller assume it was.
+        """
+        secs = max(1, HARD_TIMEOUT_MS // 1000)
+        try:
+            if dialect == "postgresql":
+                # LOCAL: it ends with this transaction, so a pooled connection is handed back unchanged.
+                conn.execute(text(f"set local statement_timeout = {HARD_TIMEOUT_MS}"))
+            elif dialect == "mssql":
+                conn.execute(text(f"set lock_timeout {HARD_TIMEOUT_MS}"))
+            elif dialect in ("mysql", "mariadb"):
+                conn.execute(text(f"set max_execution_time = {HARD_TIMEOUT_MS}"))
+            elif dialect in ("hive", "sparksql", "yacht"):
+                conn.execute(text(f"set hive.query.timeout.seconds = {secs}"))
+            else:
+                # Oracle bounds a query by a resource-manager plan, not by a session statement, and a
+                # JDBC bridge takes it from the driver. Neither is ours to set from here.
+                return False
+        except Exception:  # noqa: BLE001 — a source that refuses the setting still answers the query
+            log.warning("atelier: %s refused a query time limit", dialect)
+            return False
+        return True
+
     def _execute(engine, compiled):
         started = time.time()
         with engine.connect() as conn, conn.begin():
-            if engine.dialect.name == "postgresql":
-                # LOCAL: it ends with this transaction, so a pooled connection is handed back unchanged.
-                conn.execute(text(f"set local statement_timeout = {HARD_TIMEOUT_MS}"))
+            bounded = _cap_time(conn, engine.dialect.name)
             result = conn.execute(compiled.statement(), compiled.params)
             names = list(result.keys())
             rows = result.fetchall()
         ms = int((time.time() - started) * 1000)
+        if not bounded:
+            log.info("atelier: %s takes no query time limit from us — %d ms", engine.dialect.name, ms)
         return names, rows[:compiled.cap], ms, len(rows) > compiled.cap
 
     @bp.route("/api/run", methods=["POST"])
     def api_run():
-        if not signed_in():
-            return deny("Authentification requise.", 401)
+        stop = refuse_read()
+        if stop:
+            return stop
         body = request.get_json(silent=True) or {}
         view = store.get_view(body.get("view") or "")
         if not view:
@@ -233,8 +293,9 @@ def install(app) -> None:  # noqa: ANN001
         Measured trap this closes: the regions in this data carry the OLD administrative names, so a
         filter typed from today's map matches nothing — no error, no rows, no clue why.
         """
-        if not signed_in():
-            return deny("Authentification requise.", 401)
+        stop = refuse_read()
+        if stop:
+            return stop
         view = store.get_view(request.args.get("view") or "")
         if not view:
             return deny("Ces données ne sont plus publiées.", 400)
@@ -261,8 +322,9 @@ def install(app) -> None:  # noqa: ANN001
         The browser posts a form rather than JSON: a form carries Superset's CSRF field, the response is a
         plain attachment, and nothing has to be assembled from a blob under the page's own CSP.
         """
-        if not signed_in():
-            return deny("Authentification requise.", 401)
+        stop = refuse_read()
+        if stop:
+            return stop
 
         shape = (request.form.get("format") or "xlsx").lower()
         if shape not in ("xlsx", "csv"):
@@ -312,14 +374,15 @@ def install(app) -> None:  # noqa: ANN001
         return send_file(
             buf, as_attachment=True, download_name=name,
             mimetype=("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                      if shape == "xlsx" else "text/csv; charset=utf-8"),
+                      if shape == "xlsx" else "text/csv"),  # Flask appends the charset itself
         )
 
     # ── saved reports ─────────────────────────────────────────────────────────────────────────────────
     @bp.route("/api/reports", methods=["GET", "POST"])
     def api_reports():
-        if not signed_in():
-            return deny("Authentification requise.", 401)
+        stop = refuse_read()
+        if stop:
+            return stop
         who = getattr(current_user, "username", "?")
         if request.method == "GET":
             everyone = request.args.get("scope") == "all" and may_publish()
@@ -364,8 +427,9 @@ def install(app) -> None:  # noqa: ANN001
 
     @bp.route("/api/reports/<slug>", methods=["GET", "DELETE"])
     def api_report(slug: str):
-        if not signed_in():
-            return deny("Authentification requise.", 401)
+        stop = refuse_read()
+        if stop:
+            return stop
         who = getattr(current_user, "username", "?")
         if request.method == "DELETE":
             return jsonify({"ok": store.delete_report(slug, who)})

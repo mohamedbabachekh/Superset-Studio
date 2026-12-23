@@ -63,7 +63,16 @@ ws.addEventListener("message", (m) => {
     dialogs.push(msg.params.message);
     ws.send(JSON.stringify({ id: ++id, method: "Page.handleJavaScriptDialog", params: { accept: true } }));
   }
-  else if (msg.method === "Runtime.exceptionThrown") console.log("  PAGE ERROR:", msg.params.exceptionDetails.exception?.description?.slice(0, 300));
+  else if (msg.method === "Runtime.exceptionThrown") {
+    // A rejected fetch throws a Response, whose `description` is the single word "Response" — which is
+    // how two real page errors went unexamined on 2026-12-23. Print what the object actually holds, and
+    // the frame that threw it, so the next one names its own URL.
+    const d = msg.params.exceptionDetails, ex = d.exception || {};
+    const bits = Object.fromEntries((ex.preview?.properties || []).map(p => [p.name, p.value]));
+    const where = (d.stackTrace?.callFrames || []).slice(0, 2).map(f => `${f.url.split("/").pop()}:${f.lineNumber + 1}`).join(" < ");
+    console.log("  PAGE ERROR:", ex.description?.slice(0, 200) || d.text,
+      Object.keys(bits).length ? JSON.stringify(bits) : "", where ? "@ " + where : "");
+  }
   else if (msg.method) events.push(msg.method);
 });
 // Every call gets a deadline. A DevTools call whose answer never comes — a renderer that went away

@@ -1,0 +1,36 @@
+{#
+  WHAT A SIGNED-IN PERSON SEES WHEN THE ATELIER IS NOT THEIRS. They kept a link, or somebody withdrew
+  their role; either way they are a legitimate Superset user and get Superset's shell, not a bare 403.
+#}
+{% extends "superset/spa.html" %}
+{% import "superset/macros.html" as macros %}
+{% block title %}<title>Atelier de rapports</title>{% endblock %}
+{% block body %}
+  {{ super() }}
+  {% include "sharpsight/_atelier_css.html" %}
+  <div id="ss-atelier">
+    <div class="bar"><h1>Atelier de rapports</h1></div>
+    <div class="work" style="padding:20px">
+      <div class="box fill" style="flex:1 1 auto">
+        <div class="blank">
+          <span class="ill">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>
+            </svg>
+          </span>
+          <h2>Cet espace n’est pas ouvert à votre profil</h2>
+          <p>Demandez à votre administrateur l’accès à l’Atelier de rapports.</p>
+          <a class="b" href="/superset/welcome/">Retour à l’accueil</a>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script nonce="{{ macros.get_nonce() }}">
+    (function(){ var r = document.getElementById('ss-atelier');
+      function fit(){ var b = document.querySelector('.navbar, header');
+        r.style.setProperty('--top', (b ? b.getBoundingClientRect().bottom : 60) + 'px'); }
+      fit(); window.addEventListener('resize', fit); setTimeout(fit, 400); setTimeout(fit, 1200);
+    })();
+  </script>
+{% endblock %}

@@ -32,6 +32,10 @@ x-devkit-env: &devkit-env
   # read by the configuration, and never passed here — so a value written in .env changed nothing (found
   # 2026-10-05: the chart cache had always been the configuration's own default). The query timeout reached
   # gunicorn alone, so a longer one let the request live and Superset still gave up at 300 s.
+  # The roles that may use the Atelier de rapports. Read in kit/superset/atelier/__init__.py, so it has to
+  # be handed to the container — see the note just above: a setting the configuration reads and compose
+  # never passes is a setting that does nothing.
+  SHARPSIGHT_ATELIER_ROLES: "${SHARPSIGHT_ATELIER_ROLES:-sharpsight_reader}"
   DEVKIT_DATA_CACHE_TTL: "${DEVKIT_DATA_CACHE_TTL:-3600}"
   DEVKIT_META_CACHE_TTL: "${DEVKIT_META_CACHE_TTL:-300}"
   DEVKIT_SQLLAB_TIMEOUT: "${DEVKIT_SQLLAB_TIMEOUT:-300}"
