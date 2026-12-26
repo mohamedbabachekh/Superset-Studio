@@ -229,7 +229,8 @@ try {
     await until("document.querySelector('#ss-atelier #list tbody tr')", "the report list");
     await sleep(900);
     if (USER !== "client") {
-      await js("[...document.querySelectorAll('#ss-atelier [data-share]')][0].click()");
+      // aim at the row this run just saved: an admin sees everybody's, and share is a toggle
+      await js("[...document.querySelectorAll('#ss-atelier #list tbody tr')].filter(r=>r.children[0].innerText.indexOf('partagée par l')>=0&&r.children[0].innerText.indexOf('Partagé')<0)[0].querySelector('[data-share]').click()");
       await sleep(1500);
       await say("shared now", "[...document.querySelectorAll('#ss-atelier #list tbody tr')].map(r=>r.children[0].innerText.replace(/\\s+/g,' ').trim())");
     }
@@ -241,7 +242,7 @@ try {
       await js("[...document.querySelectorAll('#ss-atelier #reports .it')][0].click()");
       await until("document.querySelector('#ss-atelier [data-tick=\"region\"], #ss-atelier tbody tr')", "the rows");
       await sleep(1200);
-      await say("opened", "document.querySelector('#ss-atelier #rname').value + '  — rows: ' + document.querySelectorAll('#ss-atelier .grid tbody tr').length");
+      await say("opened", "document.querySelector('#ss-atelier #rname').value + '  — rows: ' + document.querySelectorAll(\'#ss-atelier table.r tbody tr\').length");
       await set("#rname", "Ma copie");
       await until("!document.querySelector('#ss-atelier #btn-save').disabled", "the save button");
       await click("#btn-save"); await sleep(2000);
