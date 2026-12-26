@@ -76,6 +76,7 @@ MIGRATIONS = (
     # A view an analyst wrote as a SELECT rather than picked from the catalogue. It is compiled as a
     # derived table; nothing is ever created in the source.
     f"alter table {TABLE} add column if not exists definition_sql text",
+    f"alter table {TABLE} add column if not exists compose_json text",
     f"alter table {REPORTS} add column if not exists shared boolean not null default false",
 )
 
@@ -120,6 +121,8 @@ def ensure_schema() -> None:
 def _row_to_dict(row: Any) -> dict:
     d = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
     d["columns"] = json.loads(d.pop("columns_json") or "[]")
+    raw = d.pop("compose_json", None)
+    d["compose"] = json.loads(raw) if raw else None
     for key in ("created_at", "updated_at"):
         if d.get(key) is not None:
             d[key] = str(d[key])[:19]
@@ -195,16 +198,22 @@ def upsert(record: dict, username: str) -> dict:
         # the value through. A republish that says nothing keeps what the row already had.
         "audience": record.get("audience") or (existing or {}).get("audience") or "clients",
         "definition_sql": _keep(record, "definition_sql", existing),
+        # A composed view carries its recipe here instead of a relation or a SELECT: which published
+        # views it joins, on which keys. Silence keeps what was there, like every other field.
+        "compose_json": (json.dumps(record["compose"], ensure_ascii=False) if record.get("compose")
+                         else (json.dumps(existing["compose"], ensure_ascii=False)
+                               if existing and existing.get("compose") else None)),
         "who": username,
     }
     session.execute(text(f"""
         insert into {TABLE} (view_id, database_id, schema_name, object_name, label, description,
                              certified, max_rows, deny_raw_over, row_estimate, columns_json, enabled,
                              exportable, domaine, thematique, audience, definition_sql,
-                             created_by, created_at, updated_at)
+                             compose_json, created_by, created_at, updated_at)
         values (:view_id, :database_id, :schema_name, :object_name, :label, :description,
                 :certified, :max_rows, :deny_raw_over, :row_estimate, :columns_json, :enabled,
-                :exportable, :domaine, :thematique, :audience, :definition_sql, :who, now(), now())
+                :exportable, :domaine, :thematique, :audience, :definition_sql,
+                :compose_json, :who, now(), now())
         on conflict (view_id) do update set
             database_id = excluded.database_id, schema_name = excluded.schema_name,
             object_name = excluded.object_name, label = excluded.label,
@@ -213,7 +222,8 @@ def upsert(record: dict, username: str) -> dict:
             row_estimate = excluded.row_estimate, columns_json = excluded.columns_json,
             exportable = excluded.exportable, domaine = excluded.domaine,
             thematique = excluded.thematique, audience = excluded.audience,
-            definition_sql = excluded.definition_sql, enabled = true, updated_at = now()
+            definition_sql = excluded.definition_sql, compose_json = excluded.compose_json,
+            enabled = true, updated_at = now()
     """), params)
     session.commit()
     log.info("atelier: %s published %s", username, record["view_id"])

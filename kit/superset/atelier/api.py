@@ -22,7 +22,7 @@ import time
 
 from sqlalchemy import text
 
-from . import exporters, sources, store
+from . import compose, exporters, sources, store
 from .compiler import (
     HARD_MAX_ROWS,
     HARD_TIMEOUT_MS,
@@ -305,6 +305,38 @@ def install(app) -> None:  # noqa: ANN001
             except Exception:  # noqa: BLE001
                 log.warning("atelier: postgresql refused a read-only transaction")
 
+    def _fetch_part():
+        """Run one part of a composition, on a worker thread.
+
+        The parts are fetched side by side, so the wall time is the slower source rather than the sum.
+        A thread started by `ThreadPoolExecutor` carries none of Flask's context, and looking a
+        connection up needs it, so the app is captured here and pushed inside each worker.
+        """
+        from flask import current_app
+        app_object = current_app._get_current_object()
+
+        def fetch(src: dict, columns: list, filters: list, cap: int) -> dict:
+            with app_object.app_context():
+                with _open(src) as engine:
+                    compiled = compile_query(src, engine, columns, filters, None, cap)
+                    names, rows, ms, cut = _execute(engine, compiled)
+            return {"names": names, "rows": rows, "ms": ms, "cut": cut}
+        return fetch
+
+    def _members_for(view: dict) -> dict:
+        """The published views a composed view joins, as this person may see them.
+
+        Read fresh on every run, never trusted from the recipe: a part that was withdrawn, or closed to
+        this audience since the composition was saved, has to stop the report rather than keep serving.
+        """
+        out = {}
+        for part in (view.get("compose") or {}).get("parts", []):
+            src = store.get_view(part.get("view") or "")
+            if not src or not may_see_view(src):
+                raise Refused("Une des vues combinées n’est plus publiée, ou ne vous est plus ouverte.", 400)
+            out[src["view_id"]] = src
+        return out
+
     def _execute(engine, compiled):
         started = time.time()
         with engine.connect() as conn, conn.begin():
@@ -333,6 +365,30 @@ def install(app) -> None:  # noqa: ANN001
         columns = body.get("columns") or []
         filters = body.get("filters") or []
         wants_totals = bool(body.get("totals"))
+
+        # A COMPOSED VIEW HAS NO SINGLE CONNECTION TO OPEN. Each part is asked its own database, already
+        # grouped, and the parts are joined here — see compose.py for why that ordering is the whole trick.
+        if compose.is_composed(view):
+            try:
+                out = compose.run(view, _members_for(view), columns, filters, body.get("sort"),
+                                  int(body.get("limit") or view["max_rows"]), _fetch_part())
+            except Refused as exc:
+                return jsonify({"error": exc.message}), exc.status
+            except Exception as exc:  # noqa: BLE001
+                log.warning("atelier: composed run failed on %s: %s", view["view_id"], exc)
+                return jsonify({"error": explain(exc)}), 500
+            rows = [[_jsonable(c) for c in r] for r in out["rows"]]
+            who = getattr(current_user, "username", "?")
+            log.info("atelier: %s ran composed %s — %d cols, %d rows, %d ms",
+                     who, view["view_id"], len(out["names"]), len(rows), out["ms"])
+            return jsonify({
+                "columns": out["names"], "rows": rows,
+                "sql": None, "params": None, "grouped": True, "ms": out["ms"],
+                "truncated": out["truncated"], "cap": int(view["max_rows"]),
+                "totals": ([_jsonable(v) for v in compose.totals(view, out["names"], out["rows"], columns)]
+                           if wants_totals else None),
+                "parts": out["parts"] if may_publish() else None,
+            })
 
         try:
             with _open(view) as engine:
@@ -769,7 +825,34 @@ def install(app) -> None:  # noqa: ANN001
                 definition = check_definition(definition, getattr(database, "backend", None) or "postgresql")
             except Refused as exc:
                 return deny(exc.message, exc.status)
-        columns = [c for c in (body.get("columns") or []) if c.get("name")]
+        # A COMPOSED VIEW DOES NOT GET ITS COLUMNS FROM THE FORM. They are derived from the parts it
+        # joins, so a column cannot be invented, renamed into another part's, or kept after the part that
+        # produced it was withdrawn.
+        recipe = None
+        if body.get("compose"):
+            member = {}
+            for part in (body["compose"].get("parts") or []):
+                src = store.get_view(str(part.get("view") or ""), include_disabled=True)
+                if src and may_see_view(src) and src.get("enabled"):
+                    member[src["view_id"]] = src
+            try:
+                recipe = compose.check_recipe(body["compose"], member)
+            except Refused as exc:
+                return deny(exc.message, exc.status)
+            derived = {c["name"]: c for c in compose.catalogue(recipe, member)}
+            asked = {c.get("name"): c for c in (body.get("columns") or []) if c.get("name")}
+            columns = []
+            for name, col in derived.items():
+                said = asked.get(name) or {}
+                out = dict(col)
+                out["label"] = (said.get("label") or col.get("label") or name)
+                out["hidden"] = bool(said.get("hidden"))
+                if col.get("type") == "number":
+                    out["unit"] = said.get("unit") or col.get("unit")
+                    out["decimals"] = said.get("decimals") if isinstance(said.get("decimals"), int) else col.get("decimals") or 0
+                columns.append(out)
+        else:
+            columns = [c for c in (body.get("columns") or []) if c.get("name")]
         if not any(not c.get("hidden") for c in columns):
             return deny("Publiez au moins une colonne visible.", 400)
         known = store.get_view(f'{body["schema_name"]}.{body["object_name"]}', include_disabled=True)
@@ -804,14 +887,18 @@ def install(app) -> None:  # noqa: ANN001
             "thematique": body.get("thematique"),
             "audience": asked,
             "definition_sql": definition or ("" if body.get("definition_sql") == "" else None),
+            "compose": recipe,
         }
         # PROVE IT CAN BE READ BEFORE PUBLISHING IT. Superset listing a relation means the connection
         # may see it in the catalogue, not that it may select from it. We published `bi.dim_region` this
         # way on 2026-12-21 and every client query died with "permission denied for schema bi" — the
         # failure landed on the client, hours after the mistake was made, as an error about a log file.
-        probe = _probe(record)
-        if probe:
-            return deny(probe, 400)
+        # A composition reads nothing of its own: its parts were probed when THEY were published, and
+        # each run re-checks they are still published and still open to the reader.
+        if not recipe:
+            probe = _probe(record)
+            if probe:
+                return deny(probe, 400)
 
         record["exportable"] = bool(body.get("exportable", True))
         try:
