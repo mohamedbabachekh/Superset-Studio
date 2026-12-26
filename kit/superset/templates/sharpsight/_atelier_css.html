@@ -283,6 +283,18 @@
     #ss-atelier .title { width: 220px; }
   }
   #ss-atelier .paper { display: none; }
+  /* The import plan: a list the eye can scan before it says yes. */
+  #ss-atelier .rich h2{margin:0 0 10px;font-size:17px}
+  #ss-atelier .rich p{margin:0 0 10px}
+  #ss-atelier ul.plan{margin:0 0 12px;padding:0;list-style:none;max-height:min(46vh,380px);overflow-y:auto;overflow-x:hidden;
+    border:1px solid var(--line);border-radius:var(--rb)}
+  #ss-atelier ul.plan li{padding:8px 12px;border-bottom:1px solid var(--line);font-size:13px;line-height:1.5;
+    overflow-wrap:anywhere}
+  #ss-atelier ul.plan li:last-child{border-bottom:0}
+  #ss-atelier ul.plan code{font-size:12px;color:var(--muted)}
+  #ss-atelier ul.plan.bad li{color:var(--muted)}
+  #ss-atelier dialog .rich{min-width:min(620px,86vw)}
+
   @media print {
     @page { margin: 14mm; }
     body * { visibility: hidden; }

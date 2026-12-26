@@ -231,9 +231,18 @@ def set_enabled(view_id: str, enabled: bool, username: str) -> None:
     log.info("atelier: %s %s %s", username, "re-enabled" if enabled else "withdrew", view_id)
 
 
-def to_contract(view: dict) -> str:
+CONTRACT_VERSION = 1
+
+
+def to_contract(view: dict, connection: str | None = None) -> str:
     """The same decision, as a registry YAML. The console offers it so a published view can be committed
-    beside the platform's other governed files instead of living only in a table."""
+    beside the platform's other governed files instead of living only in a table.
+
+    `connection` is the Superset connection's NAME. It is written into the document, not only into the
+    comment header, because a contract exported here and imported on another Superset has no use for a
+    numeric id: ids differ per instance, names are what a team agrees on. `from_contract` resolves by
+    name and falls back to the id only as a hint.
+    """
     import yaml
 
     class LiteralText(str):
@@ -247,6 +256,9 @@ def to_contract(view: dict) -> str:
 
     sql = (view.get("definition_sql") or "").strip()
     doc = {
+        "contract": CONTRACT_VERSION,
+        "source": {"connection": connection, "database_id": view.get("database_id"),
+                   "schema": view.get("schema_name"), "object": view.get("object_name")},
         "view": {
             "id": view["view_id"],
             "label": view.get("label"),
@@ -280,6 +292,72 @@ def to_contract(view: dict) -> str:
         f"# Source: database #{view['database_id']} · {view['schema_name']}.{view['object_name']}\n"
     )
     return header + yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
+
+
+class ContractError(ValueError):
+    """A contract that cannot be read, with a sentence saying which one and why."""
+
+
+def from_contract(text_in: str) -> list[dict]:
+    """Read one or several contract documents back into records `upsert` understands.
+
+    It reads only what a contract may decide. Everything else — whether the connection exists, whether
+    this person may use it, whether the relation can actually be read, whether the SQL only reads — is
+    checked by the route, exactly as it is for a view published through the form. A YAML file is an
+    input, not a permission.
+    """
+    import yaml
+
+    try:
+        docs = [d for d in yaml.safe_load_all(text_in or "") if d is not None]
+    except yaml.YAMLError as exc:
+        raise ContractError(f"Ce fichier n\u2019est pas un YAML lisible. {exc}".strip()[:300]) from exc
+    if not docs:
+        raise ContractError("Ce fichier ne contient aucun contrat.")
+    out = []
+    for n, doc in enumerate(docs, 1):
+        where = f"Contrat {n} : " if len(docs) > 1 else ""
+        if not isinstance(doc, dict):
+            raise ContractError(f"{where}attendu un document YAML, pas {type(doc).__name__}.")
+        src = doc.get("source") or {}
+        view = doc.get("view") or {}
+        if not isinstance(src, dict) or not isinstance(view, dict):
+            raise ContractError(f"{where}« source » et « view » doivent être des sections.")
+        schema = str(src.get("schema") or "").strip()
+        obj = str(src.get("object") or "").strip()
+        if not schema or not obj:
+            # a contract written by hand may give the relation on the view instead
+            rel = str(view.get("relation") or "").strip()
+            if rel.count(".") == 1:
+                schema, obj = (p.strip() for p in rel.split("."))
+        if not schema or not obj:
+            raise ContractError(f"{where}il manque le schéma et l\u2019objet (source.schema / source.object).")
+        cols = doc.get("columns")
+        if cols is not None and not isinstance(cols, list):
+            raise ContractError(f"{where}« columns » doit être une liste.")
+        limits = doc.get("limits") or {}
+        if not isinstance(limits, dict):
+            raise ContractError(f"{where}« limits » doit être une section.")
+        audience = str(view.get("audience") or "team").strip().lower()
+        if audience not in ("team", "clients"):
+            raise ContractError(f"{where}« audience » vaut « team » ou « clients », pas « {audience} ».")
+        out.append({
+            "connection": (str(src.get("connection")).strip() if src.get("connection") else None),
+            "database_id": src.get("database_id"),
+            "schema_name": schema,
+            "object_name": obj,
+            "label": view.get("label"),
+            "description": view.get("description"),
+            "certified": bool(view.get("certified")),
+            "domaine": view.get("domaine"),
+            "thematique": view.get("thematique"),
+            "audience": audience,
+            "definition_sql": (doc.get("definition_sql") or "").strip() or None,
+            "max_rows": limits.get("max_rows"),
+            "deny_raw_over": limits.get("deny_raw_over"),
+            "columns": [c for c in (cols or []) if isinstance(c, dict)],
+        })
+    return out
 
 
 # ── saved reports ────────────────────────────────────────────────────────────────────────────────────

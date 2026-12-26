@@ -1,0 +1,168 @@
+// A PUBLISHED VIEW TRAVELS AS A FILE, OR IT DOES NOT TRAVEL.
+//
+// Everything the Atelier knows about a view lives in one table on one Superset. The contract YAML is how
+// that decision leaves the machine: committed beside the platform's governed files, reviewed, and
+// published again on another instance. This checks the round trip, and — more importantly — that reading
+// a file back grants nothing. A YAML is an input, not a permission.
+//
+//   DEVKIT_ADMIN_USER=admin DEVKIT_ADMIN_PASSWORD=… node tools/atelier/contracts.mjs
+import YAML from "node:util";   // not a YAML parser: the assertions below read the text, on purpose
+
+const BASE = "http://127.0.0.1:3002";
+const ROOT = BASE + "/sharpsight/atelier";
+let failed = 0;
+const ok = (who, what, cond, extra = "") => {
+  if (!cond) failed++;
+  console.log("  " + (cond ? "PASS" : "FAIL") + " " + who.padEnd(9) + " " + what + (extra ? "  — " + extra : ""));
+};
+
+async function signIn(user, pass) {
+  const jar = {};
+  const keep = r => (r.headers.getSetCookie?.() || []).forEach(c => { const [k, v] = c.split(";")[0].split("="); jar[k] = v; });
+  const ck = () => Object.entries(jar).map(([k, v]) => k + "=" + v).join("; ");
+  let r = await fetch(BASE + "/login/", { redirect: "manual" }); keep(r);
+  const token = /name="csrf_token"[^>]*value="([^"]+)"/.exec(await r.text())[1];
+  r = await fetch(BASE + "/login/", { method: "POST", redirect: "manual",
+    headers: { cookie: ck(), "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ csrf_token: token, username: user, password: pass }) }); keep(r);
+  if (r.status !== 302) throw new Error(user + ": sign-in refused (HTTP " + r.status + ")");
+  const page = await (await fetch(ROOT + "/", { headers: { cookie: ck() } })).text();
+  const csrf = (page.match(/id="csrf_token"[^>]*value="([^"]+)"/) || [])[1];
+  return {
+    user,
+    get: p => fetch(ROOT + p, { headers: { cookie: ck() } }),
+    post: (p, body) => fetch(ROOT + p, { method: "POST",
+      headers: { cookie: ck(), "content-type": "application/json", "X-CSRFToken": csrf, Referer: ROOT + "/" },
+      body: JSON.stringify(body) }),
+  };
+}
+
+const A = await signIn(process.env.DEVKIT_ADMIN_USER || "admin", process.env.DEVKIT_ADMIN_PASSWORD || "");
+const N = await signIn("analyste", "Analyste2026");
+const C = await signIn("client", "AtelierClient2026");
+
+// ── 1. export ────────────────────────────────────────────────────────────────────────────────────────
+console.log("\n— a view comes out as a file —");
+let r = await A.get("/api/published/contracts");
+const all = await r.text();
+ok("admin", "every contract downloads", r.status === 200, "HTTP " + r.status + ", " + all.length + " bytes");
+ok("admin", "it is offered as a file",
+   (r.headers.get("content-disposition") || "").includes("attachment"), r.headers.get("content-disposition"));
+ok("admin", "it names the connection, not just an id", /connection: /.test(all));
+ok("admin", "it carries the filing", /domaine:/.test(all) && /thematique:/.test(all));
+ok("admin", "it carries the audience", /audience:/.test(all));
+ok("admin", "it is versioned", /contract: 1/.test(all));
+
+r = await C.get("/api/published/contracts");
+ok("client", "a reader cannot export contracts", r.status === 403, "HTTP " + r.status);
+
+// ── 2. a round trip changes nothing ──────────────────────────────────────────────────────────────────
+console.log("\n— the same file, read back, is the same view —");
+const VID = "rapports.v_qualite_region_jour";
+const before = await (await A.get(`/api/published/${encodeURIComponent(VID)}/contract`)).text();
+ok("admin", "one view exports on its own", before.includes(VID), before.split("\n")[1]);
+
+r = await A.post("/api/published/import", { yaml: before, dry_run: true });
+let j = await r.json();
+ok("admin", "a dry run refuses to overwrite silently", r.status === 200 && j.refused.length === 1 && !j.ready.length,
+   (j.refused[0] || {}).why);
+r = await A.post("/api/published/import", { yaml: before, dry_run: true, replace: true });
+j = await r.json();
+ok("admin", "with « replace » it is ready", j.ready.length === 1 && j.ready[0].replacing === true);
+ok("admin", "a dry run writes nothing", (j.imported || []).length === 0);
+
+r = await A.post("/api/published/import", { yaml: before, replace: true });
+j = await r.json();
+ok("admin", "importing it back works", (j.imported || []).includes(VID), JSON.stringify(j.refused));
+const after = await (await A.get(`/api/published/${encodeURIComponent(VID)}/contract`)).text();
+const strip = t => t.split("\n").filter(l => !/^# /.test(l) && !/^  rows:/.test(l)).join("\n");
+ok("admin", "and the view is unchanged", strip(before) === strip(after));
+
+// ── 3. a file grants nothing ─────────────────────────────────────────────────────────────────────────
+console.log("\n— a YAML is an input, not a permission —");
+const forged = (body) => ({ yaml: body });
+
+r = await C.post("/api/published/import", forged(before));
+ok("client", "a reader cannot import at all", r.status === 403, "HTTP " + r.status);
+
+// the analyst holds connection 3 only; this contract names « Dev kit store » (connection 1)
+r = await N.post("/api/published/import", { yaml: before, dry_run: true, replace: true });
+j = await r.json();
+ok("analyste", "a connection they were not granted is refused", !j.ready.length && j.refused.length === 1,
+   (j.refused[0] || {}).why);
+
+// an analyst may not release to clients by writing it in a file
+const mineYaml = `
+contract: 1
+source:
+  connection: SharpSight BI (read-only)
+  schema: atelier
+  object: v_contrat_test
+view:
+  label: Contrat de test
+  audience: clients
+  domaine: Réseau
+  thematique: Synthèse
+columns:
+  - name: region
+    type: string
+  - name: jours
+    type: number
+    agg: [sum, drop_table]
+limits:
+  max_rows: 500
+definition_sql: |
+  select region, count(*) as jours from bi.mart_cem_qoe_daily group by region
+`;
+// replace, because the row survives from the previous run: the collision guard is covered above
+r = await N.post("/api/published/import", { yaml: mineYaml, replace: true });
+j = await r.json();
+ok("analyste", "their own definition imports", (j.imported || []).includes("atelier.v_contrat_test"),
+   JSON.stringify(j.refused));
+ok("analyste", "but « clients » written in a file does not release it",
+   (j.ready[0] || {}).audience === "team" && (j.ready[0] || {}).downgraded === true);
+const mine = await (await N.get("/api/published")).json();
+const made = (mine.views || []).find(v => v.view_id === "atelier.v_contrat_test");
+ok("analyste", "an aggregation the Atelier does not know is dropped",
+   !!made && JSON.stringify((made.columns.find(c => c.name === "jours") || {}).aggs) === '["sum"]',
+   JSON.stringify((made || {}).columns && made.columns.map(c => c.name + ":" + (c.aggs || []).join("/"))));
+ok("analyste", "the limit from the file is kept", !!made && made.max_rows === 500, (made || {}).max_rows);
+
+// ── 4. a file that writes, or lies, is refused ───────────────────────────────────────────────────────
+console.log("\n— a contract is checked like anything else —");
+const bad = (name, yaml, hint) => ({ name, yaml, hint });
+for (const t of [
+  bad("a statement that writes", mineYaml.replace("select region, count(*) as jours from bi.mart_cem_qoe_daily group by region",
+                                                  "drop table bi.mart_cem_qoe_daily"), "lecture"),
+  bad("a forbidden function", mineYaml.replace("count(*) as jours", "count(*) as jours, version() as v"), "interdit"),
+  bad("a relation that is not there", mineYaml.replace("definition_sql: |", "definition_sql_off: |")
+                                              .replace("object: v_contrat_test", "object: pas_de_table"), ""),
+  bad("a connection this Superset has not got", mineYaml.replace("SharpSight BI (read-only)", "Un autre Superset"), "introuvable"),
+]) {
+  r = await N.post("/api/published/import", { yaml: t.yaml, replace: true });
+  j = await r.json();
+  const why = ((j.refused || [])[0] || {}).why || "";
+  ok("analyste", "refused: " + t.name, r.status === 400 || ((j.imported || []).length === 0 && j.refused.length > 0),
+     (why || JSON.stringify(j)).slice(0, 110));
+}
+
+for (const t of [
+  ["not YAML at all", "{{{{"],
+  ["an empty file", "   "],
+  ["a document with no relation", "contract: 1\nview:\n  label: rien\n"],
+  ["an audience that does not exist", mineYaml.replace("audience: clients", "audience: tout le monde")],
+]) {
+  r = await N.post("/api/published/import", { yaml: t[1] });
+  const body = await r.json();
+  ok("analyste", "refused: " + t[0], r.status === 400, (body.error || "").slice(0, 90));
+}
+
+// ── 5. putting it back ───────────────────────────────────────────────────────────────────────────────
+console.log("\n— putting it back —");
+r = await A.post("/api/published/import", { yaml: before, replace: true });
+console.log("  " + VID + " restored from its own contract: " + JSON.stringify((await r.json()).imported));
+console.log("  (atelier.v_contrat_test is left withdrawn for the next run)");
+await N.post(`/api/published/${encodeURIComponent("atelier.v_contrat_test")}/enabled`, { enabled: false });
+
+console.log(failed ? `\n${failed} FAILED` : "\nALL PASS");
+process.exit(failed ? 1 : 0);

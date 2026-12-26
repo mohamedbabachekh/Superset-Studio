@@ -860,6 +860,44 @@ def install(app) -> None:  # noqa: ANN001
                         "shared": bool(r.get("shared")), "columns": sorted(c for c in wanted if c)})
         return jsonify({"reports": out})
 
+    def _backend_of(database_id: int) -> str:
+        database = sources.get_database(int(database_id))
+        return getattr(database, "backend", None) or "postgresql"
+
+    def _shape_contract_columns(cols: list) -> list[dict]:
+        """A contract names a column and how it is presented. It does not get to invent a type the
+        source does not have, so an unknown type is read as text and the aggregations are filtered to
+        the ones the Atelier knows — a YAML must not widen what a number may be asked to do."""
+        known_aggs = {"sum", "avg", "min", "max", "count", "count_distinct"}
+        out = []
+        for c in cols:
+            name = str(c.get("name") or "").strip()
+            if not name:
+                continue
+            kind = str(c.get("type") or "string").strip().lower()
+            if kind not in ("number", "string", "date", "timestamptz", "datetime", "boolean"):
+                kind = "string"
+            aggs = [a for a in (c.get("agg") or c.get("aggs") or []) if a in known_aggs]
+            decimals = c.get("decimals")
+            out.append({
+                "name": name, "type": kind,
+                "label": c.get("label") or name,
+                "unit": c.get("unit") or None,
+                "scale": c.get("scale") or None,
+                "note": c.get("note") or None,
+                "decimals": max(0, min(4, int(decimals))) if isinstance(decimals, int) else 0,
+                "aggs": aggs if kind == "number" else [],
+                "hidden": bool(c.get("hidden")),
+            })
+        return out
+
+    def _connection_names() -> dict[int, str]:
+        return {d["id"]: d["name"] for d in sources.list_databases()}
+
+    def _as_file(body: str, name: str):
+        return (body, 200, {"Content-Type": "text/yaml; charset=utf-8",
+                            "Content-Disposition": f'attachment; filename="{name}"'})
+
     @bp.route("/api/published/<path:view_id>/contract")
     def api_contract(view_id: str):
         """The same decision as a registry YAML, so it can be committed beside the governed files."""
@@ -868,7 +906,119 @@ def install(app) -> None:  # noqa: ANN001
         view = store.get_view(view_id, include_disabled=True)
         if not view:
             return deny("Vue inconnue.", 404)
-        return (store.to_contract(view), 200, {"Content-Type": "text/plain; charset=utf-8"})
+        name = _connection_names().get(view["database_id"])
+        return _as_file(store.to_contract(view, name), f"{view_id}.yaml")
+
+    @bp.route("/api/published/contracts")
+    def api_contracts():
+        """Every view this person may see, as one file of YAML documents — what gets committed."""
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        names = _connection_names()
+        views = [v for v in store.all_views(include_disabled=True) if may_see_view(v)]
+        if not views:
+            return deny("Aucune vue à exporter.", 404)
+        # « --- » between them, or safe_load_all reads the whole file as ONE document and the later
+        # views overwrite the earlier ones key by key.
+        body = "---\n" + "\n---\n".join(store.to_contract(v, names.get(v["database_id"])) for v in
+                                          sorted(views, key=lambda v: v["view_id"]))
+        return _as_file(body, f"atelier-contrats-{time.strftime('%Y%m%d')}.yaml")
+
+    @bp.route("/api/published/import", methods=["POST"])
+    def api_import():
+        """Publish from a contract file.
+
+        A contract decides presentation, filing and limits. It decides nothing about rights: the
+        connection must be one this person may use, the relation must actually read, a written
+        definition goes through the same refusals as one typed into the box, and « clients » is granted
+        only to somebody who may release. `dry_run` answers what WOULD happen and writes nothing.
+        """
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        body = request.get_json(silent=True) or {}
+        dry = bool(body.get("dry_run"))
+        replace = bool(body.get("replace"))
+        try:
+            records = store.from_contract(body.get("yaml") or "")
+        except store.ContractError as exc:
+            return deny(str(exc), 400)
+        if len(records) > 200:
+            return deny("Ce fichier contient trop de contrats (200 au maximum).", 400)
+
+        by_name = {d["name"]: d["id"] for d in sources.list_databases()}
+        who = getattr(current_user, "username", "?")
+        plan, refused = [], []
+        for rec in records:
+            vid = f'{rec["schema_name"]}.{rec["object_name"]}'
+            db_id = by_name.get(rec["connection"]) if rec.get("connection") else None
+            if db_id is None and rec.get("database_id") is not None:
+                # the name is what travels between instances; the id is only a hint, and only if it
+                # still names a connection here
+                db_id = int(rec["database_id"]) if int(rec["database_id"]) in by_name.values() else None
+            if db_id is None:
+                refused.append({"view_id": vid, "why": f'Connexion « {rec.get("connection") or rec.get("database_id")} » introuvable sur ce Superset.'})
+                continue
+            if not _may_use_database(db_id):
+                refused.append({"view_id": vid, "why": "Vous n’avez pas accès à cette connexion."})
+                continue
+            known = store.get_view(vid, include_disabled=True)
+            if known and not _mine(known):
+                refused.append({"view_id": vid, "why": "Cette vue appartient à quelqu’un d’autre, ou elle est déjà ouverte aux clients."})
+                continue
+            if known and not replace:
+                refused.append({"view_id": vid, "why": "Cette vue existe déjà. Cochez « Remplacer » pour la mettre à jour."})
+                continue
+            definition = None
+            if rec.get("definition_sql"):
+                try:
+                    definition = check_definition(rec["definition_sql"], _backend_of(db_id))
+                except Refused as exc:
+                    refused.append({"view_id": vid, "why": str(exc)})
+                    continue
+            audience = rec["audience"]
+            if audience == "clients" and not may_release():
+                audience = (known or {}).get("audience") or "team"
+            record = {
+                "view_id": vid, "database_id": db_id,
+                "schema_name": rec["schema_name"], "object_name": rec["object_name"],
+                "label": rec.get("label"), "description": rec.get("description"),
+                "certified": rec.get("certified"),
+                "max_rows": min(int(rec.get("max_rows") or HARD_MAX_ROWS), HARD_MAX_ROWS),
+                "deny_raw_over": rec.get("deny_raw_over"),
+                "row_estimate": None,
+                "columns": _shape_contract_columns(rec["columns"]),
+                "domaine": rec.get("domaine"), "thematique": rec.get("thematique"),
+                "audience": audience,
+                "definition_sql": definition or ("" if not rec.get("definition_sql") else None),
+                "exportable": True,
+            }
+            if not any(not c.get("hidden") for c in record["columns"]):
+                refused.append({"view_id": vid, "why": "Ce contrat ne publie aucune colonne visible."})
+                continue
+            probe = _probe(record)
+            if probe:
+                refused.append({"view_id": vid, "why": probe})
+                continue
+            plan.append({"record": record, "view_id": vid, "replacing": bool(known),
+                         "audience": audience, "asked": rec["audience"]})
+
+        done = []
+        if not dry:
+            for item in plan:
+                try:
+                    store.upsert(item["record"], who)
+                    log.info("atelier: %s imported %s", who, item["view_id"])
+                    done.append(item["view_id"])
+                except PermissionError as exc:
+                    refused.append({"view_id": item["view_id"], "why": str(exc)})
+        return jsonify({
+            "dry_run": dry,
+            "ready": [{"view_id": p["view_id"], "label": p["record"]["label"], "replacing": p["replacing"],
+                       "columns": len(p["record"]["columns"]), "audience": p["audience"],
+                       "downgraded": p["asked"] != p["audience"]} for p in plan],
+            "refused": refused,
+            "imported": done,
+        })
 
     app.register_blueprint(bp)
 

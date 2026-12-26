@@ -50,6 +50,21 @@ window.SSA=(function(){
       d.addEventListener('click',pick);d.addEventListener('cancel',no);d.showModal();
     });
   }
+  // The same dialog, for a body THIS CODE built rather than a sentence. Nothing from a server or a file
+  // reaches it unescaped: every caller escapes its own values, and the plan it shows is the server's
+  // answer, not the file's claim.
+  function askRich(html,yes){
+    return new Promise(function(done){
+      var d=$('dlg');
+      d.innerHTML='<div class="rich">'+html+'</div><div class="acts">'
+        +'<button class="b" value="0">'+(yes?'Annuler':'Fermer')+'</button>'
+        +(yes?'<button class="b main" value="1">'+esc(yes)+'</button>':'')+'</div>';
+      function end(v){d.removeEventListener('click',pick);d.removeEventListener('cancel',no);if(d.open)d.close();done(v);}
+      function pick(e){var b=e.target.closest('button');if(b)end(b.value==='1');}
+      function no(){end(false);}
+      d.addEventListener('click',pick);d.addEventListener('cancel',no);d.showModal();
+    });
+  }
   // A real form, so the file arrives as an attachment with Superset's CSRF field. A refused export answers
   // with JSON inside the hidden frame; a good one is a download and never loads there.
   function download(format,state){
@@ -92,7 +107,7 @@ window.SSA=(function(){
     history[n]=function(){var r=o.apply(this,arguments);leave();return r;};});
   window.addEventListener('popstate',leave);
 
-  return {ROOT:ROOT,CSRF:CSRF,$:$,esc:esc,ic:ic,fmt:fmt,nice:nice,api:api,note:note,toast:toast,ask:ask,download:download,
+  return {ROOT:ROOT,CSRF:CSRF,$:$,esc:esc,ic:ic,fmt:fmt,nice:nice,api:api,note:note,toast:toast,ask:ask,askRich:askRich,download:download,
           closeMenus:closeMenus,toggleMenu:toggleMenu};
 })();
 </script>

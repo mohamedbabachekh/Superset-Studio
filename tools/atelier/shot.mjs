@@ -175,6 +175,32 @@ try {
     await until("!document.querySelector('#ss-atelier .res.busy')", "the result"); await sleep(100); };
   const say = async (what, expr) => console.log("  " + what + ":", JSON.stringify(await js(expr)));
 
+  // « yaml » drives the contract buttons on the list: export the file, then import it back and read the
+  // plan the server answered with.
+  if (STEPS === "yaml") {
+    await go(BASE + "/sharpsight/atelier/config/");
+    await until("document.querySelector('#ss-atelier table.l tbody tr')", "the view list");
+    await sleep(700);
+    await say("header buttons", "[...document.querySelectorAll('#ss-atelier .head a, #ss-atelier .head button')].map(b=>b.innerText.trim()).filter(Boolean)");
+    await shot("34-yaml-header", false);
+    // fetch a contract the way the download link does, then hand it to the file input
+    await js(`(async()=>{const t=await (await fetch('/sharpsight/atelier/api/published/contracts',{credentials:'same-origin'})).text();
+      const dt=new DataTransfer();dt.items.add(new File([t],'atelier-contrats.yaml',{type:'text/yaml'}));
+      const f=document.querySelector('#ss-atelier #pick');f.files=dt.files;f.dispatchEvent(new Event('change',{bubbles:true}));})();1`);
+    await until("document.querySelector('#ss-atelier .rich')", "the import plan");
+    await sleep(600);
+    await say("plan", "document.querySelector('#ss-atelier .rich p').innerText");
+    await say("rows", "[...document.querySelectorAll('#ss-atelier ul.plan li')].slice(0,3).map(l=>l.innerText.replace(/\\s+/g,' ').trim())");
+    await say("the button", "[...document.querySelectorAll('#ss-atelier #dlg .acts button')].map(b=>b.innerText.trim())");
+    await shot("35-yaml-import-plan", false);
+    await js("[...document.querySelectorAll('#ss-atelier #dlg .acts button')].find(b=>b.value==='1').click()");
+    await sleep(2500);
+    await say("after importing", "(document.querySelector('#ss-atelier .toast')||{}).innerText||'(no toast)'");
+    await say("views still here", "document.querySelectorAll('#ss-atelier table.l tbody tr').length");
+    await shot("36-yaml-imported", false);
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
   // « author » walks the authoring path an analyst actually takes: write the SELECT, let the name be
   // suggested, publish, and be offered the report. Then prove the two guards: a name already taken, and
   // an edit that would cost a saved report its columns.

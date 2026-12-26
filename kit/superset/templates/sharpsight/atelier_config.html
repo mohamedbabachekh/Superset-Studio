@@ -64,8 +64,12 @@
 
   function list(){
     ed=null;S.note('');
-    $('head').innerHTML='<h1>Vues publiées</h1><span class="grow"></span><a class="b tint" href="/sharpsight/atelier/">Ouvrir l’atelier</a>'
-      +'<button class="b main" data-new>'+ic('plus')+'Publier une vue</button>';
+    $('head').innerHTML='<h1>Vues publiées</h1><span class="grow"></span>'
+      +'<a class="b ghost" href="'+S.ROOT+'/api/published/contracts" download>'+ic('down')+'Exporter les contrats</a>'
+      +'<button class="b ghost" data-import>'+ic('up')+'Importer</button>'
+      +'<a class="b tint" href="/sharpsight/atelier/">Ouvrir l’atelier</a>'
+      +'<button class="b main" data-new>'+ic('plus')+'Publier une vue</button>'
+      +'<input type="file" id="pick" accept=".yaml,.yml,text/yaml,text/plain" hidden>';
     S.api('published').then(function(j){
       if(ed)return;views=j.views;
       if(ed)return;MAY_RELEASE=!!j.may_release;SEEN={domaines:j.domaines||[],thematiques:j.thematiques||[]};
@@ -260,6 +264,47 @@
         +(hurt.length>1?' Ils s’ouvriront sans elles.':' Il s’ouvrira sans elles.'),'Enregistrer quand même',true);
     }).catch(function(){return true;});   // the usage check is advice: it never blocks a save on its own
   }
+  // ── CONTRACTS IN ──────────────────────────────────────────────────────────────────────────────────
+  //
+  // A file never publishes anything on its own. It is read, sent as a dry run, and what the SERVER says
+  // it would do is what the dialog shows — never what the file claims. The second call is the same
+  // payload without « dry_run », so what was approved is what runs.
+  function importFile(file){
+    if(file.size>2*1024*1024)return S.note('err','Ce fichier dépasse 2 Mo.');
+    file.text().then(function(text){
+      S.note('');
+      return S.api('published/import',{body:{yaml:text,dry_run:true,replace:true}}).then(function(j){
+        var ready=j.ready||[],bad=j.refused||[];
+        if(!ready.length&&!bad.length)return S.note('err','Ce fichier ne contient aucun contrat.');
+        var neuf=ready.filter(function(r){return !r.replacing;}),maj=ready.filter(function(r){return r.replacing;});
+        var html='<h2>Importer '+esc(file.name)+'</h2>';
+        if(ready.length){
+          html+='<p>'+(neuf.length?neuf.length+(neuf.length>1?' vues seront créées':' vue sera créée'):'')
+            +(neuf.length&&maj.length?', ':'')
+            +(maj.length?maj.length+(maj.length>1?' vues existantes seront remplacées':' vue existante sera remplacée'):'')+'.</p>'
+            +'<ul class="plan">'+ready.map(function(r){
+              return '<li>'+(r.replacing?'<span class="tag warn">Remplace</span> ':'<span class="tag ok">Nouvelle</span> ')
+                +'<b>'+esc(r.label||r.view_id)+'</b> <code>'+esc(r.view_id)+'</code> — '+r.columns+' colonnes'
+                +(r.downgraded?' <span class="tag">audience ramenée à « Équipe »</span>':'')+'</li>';}).join('')+'</ul>';
+        }
+        if(bad.length){
+          html+='<p class="muted">'+bad.length+(bad.length>1?' contrats ne seront pas importés':' contrat ne sera pas importé')+' :</p>'
+            +'<ul class="plan bad">'+bad.map(function(b){return '<li><code>'+esc(b.view_id||'?')+'</code> — '+esc(b.why)+'</li>';}).join('')+'</ul>';
+        }
+        return S.askRich(html,ready.length?'Importer '+ready.length+(ready.length>1?' vues':' vue'):null)
+          .then(function(y){
+            if(!y||!ready.length)return;
+            return S.api('published/import',{body:{yaml:text,replace:true}}).then(function(k){
+              var n=(k.imported||[]).length;
+              S.toast(n+(n>1?' vues importées':' vue importée'));
+              if((k.refused||[]).length)S.note('warn',(k.refused||[]).map(function(b){return (b.view_id||'?')+' : '+b.why;}).join(' · '));
+              list();
+            });
+          });
+      });
+    }).catch(fail);
+  }
+
   function publish(btn){
     var cols=ed.cols.map(function(c,i){
       function g(k){return document.querySelector('#conf [data-c="'+i+'"][data-k="'+k+'"]');}
@@ -294,6 +339,9 @@
   }
 
   var root=$('ss-atelier');
+  root.addEventListener('change',function(e){
+    if(e.target&&e.target.id==='pick'&&e.target.files&&e.target.files[0])importFile(e.target.files[0]);
+  });
   // The display name fills the technical identifier until somebody types one of their own.
   root.addEventListener('input',function(e){
     var t=e.target;
@@ -306,6 +354,7 @@
   root.addEventListener('click',function(e){
     var t=e.target,a;
     if(t.closest('[data-new]')){edit(null);return;}
+    if(t.closest('[data-import]')){var f=$('pick');f.value='';f.click();return;}
     if(t.closest('[data-clear]')){F={domaine:'',thematique:'',kind:'',audience:'',q:''};rows();return;}
     if((a=t.closest('[data-mode]'))){var m=a.getAttribute('data-mode');if(m===ed.mode)return;
       ed.mode=m;ed.cols=null;ed.known=false;$('conf').innerHTML='';
