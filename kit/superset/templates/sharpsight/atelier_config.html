@@ -94,7 +94,8 @@
   }
 
   function edit(v){
-    ed={db:v?v.database_id:'',schema:v?v.schema_name:'',rel:v?v.object_name:'',known:!!v,cols:null,meta:null,
+    ed={db:v?v.database_id:'',schema:v?v.schema_name:'',rel:v?v.object_name:'',known:!!v,cols:null,
+        meta:v?Object.assign({},v):null, savedCols:v?(v.columns||[]).slice():null, est:v?v.row_estimate:null,
         mode:(v&&v.definition_sql)?'sql':'rel',sql:(v&&v.definition_sql)||''};
     if(ed.mode==='sql'&&!ed.schema)ed.schema='atelier';
     S.note('');head();
@@ -132,15 +133,28 @@
     if(ed.db)schemas();
   }
 
+  //: A column as it was configured, merged with the column the query describes TODAY.
+  //  Re-checking a query must not undo the work of configuring it: labels, units, decimals, allowed
+  //  calculations and the hidden flag are decisions somebody made, while the type and the database type
+  //  are facts the query reports. A column that has gone from the query disappears; a new one arrives
+  //  with the defaults. Before 2026-12-26 a re-check replaced the lot, so opening a released SQL view
+  //  and saving it silently stripped its labels and pulled it back from the clients.
+  function mergeColumns(described, saved){
+    var was={};(saved||[]).forEach(function(c){was[c.name]=c;});
+    return described.map(function(c){
+      var o=was[c.name];if(!o)return c;
+      return Object.assign({},c,{label:o.label,unit:o.unit,decimals:o.decimals,note:o.note,
+        hidden:o.hidden,aggs:(o.aggs||[]).filter(function(a){return (c.aggs||[]).indexOf(a)>=0||c.type==='number';})});
+    });
+  }
   function sqlPane(){
     var sql=($('s-sql')||{}).value||ed.sql||'';
-    ed.sql=sql;ed.cols=null;head();
+    ed.sql=sql;var saved=ed.cols||ed.savedCols||null;ed.cols=null;head();
     $('conf').innerHTML='<div class="box"><p class="muted" style="padding:16px">Vérification de la requête…</p></div>';
     var me=ed;
     S.api('sources/'+ed.db+'/describe-sql',{body:{sql:sql}}).then(function(j){
       if(ed!==me)return;
-      ed.cols=j.columns;ed.est=null;ed.sql=j.sql;
-      // The object name is what the view is called in view_id, and the analyst picks it.
+      ed.cols=mergeColumns(j.columns,saved);ed.est=j.row_estimate==null?null:j.row_estimate;ed.sql=j.sql;
       if(!ed.rel)ed.rel='';
       ed.meta=ed.meta||{label:'',description:'',certified:false,max_rows:10000,deny_raw_over:null,exportable:true,domaine:'',thematique:'',audience:'team'};
       conf();head();
@@ -151,18 +165,24 @@
       +(ed.known?'<a class="b ghost" target="_blank" rel="noopener" href="'+S.ROOT+'/api/published/'+encodeURIComponent(ed.schema+'.'+ed.rel)+'/contract">'+ic('down')+'Contrat YAML</a>':'')
       +'<button class="b main" data-publish'+(ed.cols?'':' disabled')+'>'+(!ed.known?'Publier':ed.meta&&ed.meta.enabled===false?'Republier':'Enregistrer')+'</button>';
   }
+  // A connection that cannot be reached takes about twenty seconds to say so. Say that it is being tried,
+  // and when it refuses leave the reason in the field rather than an empty list.
+  function slow(sel,me){var t=setTimeout(function(){if(ed===me&&sel.disabled)sel.innerHTML=opt('','La source met du temps à répondre…');},3000);
+    return function(){clearTimeout(t);};}
   function schemas(){
     var me=ed,s=$('s-sc');s.disabled=true;s.innerHTML=opt('','Chargement…');$('s-rel').innerHTML='';$('s-rel').disabled=true;
-    S.api('sources/'+ed.db+'/schemas').then(function(j){if(ed!==me)return;s.innerHTML=opt('','Choisir',!ed.schema)+j.schemas.map(function(x){return opt(x,x,x===ed.schema);}).join('');s.disabled=false;if(ed.schema)relations();})
-      .catch(function(e){s.innerHTML='';fail(e);});
+    var done=slow(s,me);
+    S.api('sources/'+ed.db+'/schemas').then(function(j){done();if(ed!==me)return;s.innerHTML=opt('','Choisir',!ed.schema)+j.schemas.map(function(x){return opt(x,x,x===ed.schema);}).join('');s.disabled=false;if(ed.schema)relations();})
+      .catch(function(e){done();if(ed!==me)return;s.innerHTML=opt('','Source injoignable');fail(e);});
   }
   function relations(){
     var me=ed,s=$('s-rel');s.disabled=true;s.innerHTML=opt('','Chargement…');
-    S.api('sources/'+ed.db+'/relations?schema='+encodeURIComponent(ed.schema)).then(function(j){if(ed!==me)return;
+    var done=slow(s,me);
+    S.api('sources/'+ed.db+'/relations?schema='+encodeURIComponent(ed.schema)).then(function(j){done();if(ed!==me)return;
       function grp(k,l){var r=j.relations.filter(function(x){return x.kind===k;});
         return r.length?'<optgroup label="'+l+'">'+r.map(function(x){return opt(x.name,x.name,x.name===ed.rel);}).join('')+'</optgroup>':'';}
       s.innerHTML=opt('',j.relations.length?'Choisir':'Aucune vue dans ce schéma',!ed.rel)+grp('view','Vues')+grp('table','Tables');s.disabled=!j.relations.length;})
-      .catch(function(e){s.innerHTML='';fail(e);});
+      .catch(function(e){done();if(ed!==me)return;s.innerHTML=opt('','Source injoignable');fail(e);});
   }
   function describe(){
     var me=ed;ed.cols=null;head();$('conf').innerHTML='<div class="box"><p class="muted" style="padding:16px">Lecture des colonnes…</p></div>';
@@ -182,7 +202,8 @@
       +'<div style="grid-column:span '+(ed.mode==='sql'?'4':'5')+'"><label class="lab" for="m-label">Nom affiché</label><input class="in" id="m-label" maxlength="120" value="'+esc(S.nice(m.label,ed.rel))+'"></div>'
       +'<div style="grid-column:span 7"><label class="lab" for="m-desc">Description</label><textarea class="in" id="m-desc" maxlength="400">'+esc(m.description||'')+'</textarea></div>'
       +'<div style="grid-column:span 5"><label class="lab" for="m-max">Lignes par rapport, au maximum</label><input class="in" type="number" id="m-max" min="1" max="10000" value="'+(m.max_rows||10000)+'"></div>'
-      +'<div style="grid-column:span 7"><label class="lab" for="m-deny">Exiger un calcul au-delà de</label><input class="in" type="number" id="m-deny" min="0" value="'+(m.deny_raw_over==null?'':m.deny_raw_over)+'"><p class="help">Si la vue dépasse ce nombre de lignes, les valeurs détaillées sont refusées.</p></div>'
+      +(ed.est==null?'<div style="grid-column:span 7"><label class="lab">Exiger un calcul au-delà de</label><input class="in" type="number" id="m-deny" value="'+(m.deny_raw_over==null?'':m.deny_raw_over)+'" disabled><p class="help">Cette source ne donne pas d\u2019estimation du nombre de lignes, donc ce seuil ne pourrait jamais se déclencher.</p></div>'
+        :'<div style="grid-column:span 7"><label class="lab" for="m-deny">Exiger un calcul au-delà de</label><input class="in" type="number" id="m-deny" min="0" value="'+(m.deny_raw_over==null?'':m.deny_raw_over)+'"><p class="help">Si la vue dépasse ce nombre de lignes, les valeurs détaillées sont refusées. Estimation actuelle : '+fmt(ed.est)+' lignes.</p></div>')
       +'<div style="grid-column:span 12;display:flex;gap:24px"><label class="chk"><input type="checkbox" id="m-exp"'+(m.exportable===false?'':' checked')+'>Autoriser l’export Excel et CSV</label>'
       +'<label class="chk"><input type="checkbox" id="m-cert"'+(m.certified?' checked':'')+'>Vue certifiée</label></div></div></div>'
       // HOW IT IS FILED, AND WHO IT IS FOR. The two labels are free text; the suggestions are the values
@@ -224,7 +245,7 @@
     }
     S.api('published',{body:{database_id:+ed.db,schema_name:ed.schema,object_name:ed.rel,definition_sql:ed.mode==='sql'?ed.sql:'',label:$('m-label').value.trim()||ed.rel,description:$('m-desc').value.trim()||null,
       certified:$('m-cert').checked,exportable:$('m-exp').checked,max_rows:+$('m-max').value||10000,deny_raw_over:deny===''?null:+deny,row_estimate:ed.est,columns:cols,
-      domaine:$('m-dom').value.trim()||null,thematique:$('m-the').value.trim()||null,
+      domaine:$('m-dom').value.trim(),thematique:$('m-the').value.trim(),
       audience:MAY_RELEASE?$('m-aud').value:undefined}})
       .then(function(){S.toast(was?'Modifications enregistrées':'Vue publiée');list();}).catch(function(e){btn.disabled=false;fail(e);});
   }

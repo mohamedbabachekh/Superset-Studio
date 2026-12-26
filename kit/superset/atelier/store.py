@@ -236,14 +236,28 @@ def to_contract(view: dict) -> str:
     beside the platform's other governed files instead of living only in a table."""
     import yaml
 
+    class LiteralText(str):
+        """A multi-line SQL body belongs in a block scalar, not in one escaped line."""
+
+    yaml.add_representer(
+        LiteralText,
+        lambda d, v: d.represent_scalar("tag:yaml.org,2002:str", str(v), style="|"),
+        Dumper=yaml.SafeDumper,
+    )
+
+    sql = (view.get("definition_sql") or "").strip()
     doc = {
         "view": {
             "id": view["view_id"],
             "label": view.get("label"),
-            "relation": f'{view["schema_name"]}.{view["object_name"]}',
+            # A written view carries its query below; the identifier is then only a handle.
+            "relation": None if sql else f'{view["schema_name"]}.{view["object_name"]}',
             "certified": bool(view.get("certified")),
             "rows": view.get("row_estimate"),
             "description": view.get("description"),
+            "domaine": view.get("domaine"),
+            "thematique": view.get("thematique"),
+            "audience": view.get("audience") or "clients",
         },
         "columns": [
             {k: v for k, v in {
@@ -258,6 +272,8 @@ def to_contract(view: dict) -> str:
             "deny_raw_over": view.get("deny_raw_over"),
         },
     }
+    if sql:
+        doc["definition_sql"] = LiteralText(sql + "\n")
     header = (
         f"# Published view, exported from the Atelier console on "
         f"{time.strftime('%Y-%m-%d')}.\n"

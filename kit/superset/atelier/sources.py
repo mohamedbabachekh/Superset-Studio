@@ -172,26 +172,33 @@ def describe_sql(database_id: int, sql: str) -> dict:
     `compiler.check_definition`; this is the second lock, not the first, because a parser that is sure a
     statement only reads is still a parser.
     """
-    from .compiler import Refused
+    from .compiler import HARD_TIMEOUT_MS, Refused
 
     database = get_database(database_id)
     if database is None:
         raise Refused("Cette source n\u2019existe plus dans Superset.", 400)
     with engine_for(database) as engine:
         backend = engine.dialect.name
-        wrapped = f"select * from (\n{sql}\n) as ss_src where 1 = 0"
+        wrapped = f"select * from (\n{sql}\n) ss_src where 1 = 0"   # no AS: Oracle refuses it
         try:
             with engine.connect() as conn:
                 trans = conn.begin()
                 try:
                     if backend == "postgresql":
                         conn.execute(text("set transaction read only"))
+                        # A definition is described before anybody has vouched for it, so it is the one
+                        # statement that most needs a deadline.
+                        conn.execute(text(f"set local statement_timeout = {HARD_TIMEOUT_MS}"))
                     result = conn.execute(text(wrapped))
                     dbapi = engine.dialect.dbapi
                     cursor = getattr(result, "cursor", None)
                     described = getattr(cursor, "description", None) if cursor else None
-                    raw = ([{"name": c[0], "type": _type_name(dbapi, c[1])} for c in described]
-                           if described else [{"name": k, "type": "TEXT"} for k in result.keys()])
+                    if described:
+                        names = _type_names(conn, backend, dbapi, described)
+                        raw = [{"name": c[0], "type": n} for c, n in zip(described, names)]
+                    else:
+                        raw = [{"name": k, "type": "TEXT"} for k in result.keys()]
+                    estimate = _plan_rows(conn, backend, sql)
                 finally:
                     trans.rollback()
         except Exception as exc:  # noqa: BLE001
@@ -199,26 +206,73 @@ def describe_sql(database_id: int, sql: str) -> dict:
             raise Refused(f"La source refuse cette requête. {exc}".strip()[:300], 400)
     if not raw:
         raise Refused("Cette requête ne renvoie aucune colonne.", 400)
-    return {"kind": "sql", "columns": shape_columns(raw), "row_estimate": None}
+    return {"kind": "sql", "columns": shape_columns(raw), "row_estimate": estimate}
 
 
-def _type_name(dbapi, type_code) -> str:
-    """A DBAPI type code turned into a type NAME the Atelier's rules can match on.
-
-    A cursor describes a column with a numeric code, not a name: PostgreSQL answers 25 for text and 1700
-    for numeric, and feeding those to the rules that look for « int » or « timestamp » made every column
-    of a written view a string — no aggregates offered, and `sum` over a number refused as if it were a
-    label. Every DBAPI driver publishes NUMBER, DATETIME and STRING objects that compare equal to the
-    codes they cover, which is the portable way to ask, so that is what we use.
-    """
+def _plan_rows(conn, backend: str, sql: str) -> int | None:
+    """What the planner expects this query to return, so « exiger un calcul au-delà de » has a number to
+    compare against. Only PostgreSQL is asked, and a refusal costs nothing: the field is hidden when the
+    answer is unknown rather than silently never triggering."""
+    if backend != "postgresql":
+        return None
     try:
-        if dbapi is not None:
-            if getattr(dbapi, "NUMBER", None) == type_code:
-                return "NUMERIC"
-            if getattr(dbapi, "DATETIME", None) == type_code:
-                return "TIMESTAMP"
+        plan = conn.execute(text(f"explain (format json) {sql}")).scalar()
+    except Exception as exc:  # noqa: BLE001
+        log.info("atelier: no row estimate for this definition: %s", exc)
+        return None
+    if isinstance(plan, str):
+        import json as _json
+        try:
+            plan = _json.loads(plan)
+        except ValueError:
+            return None
+    try:
+        return int(plan[0]["Plan"]["Plan Rows"])
     except Exception:  # noqa: BLE001
-        pass
+        return None
+
+
+def _type_names(conn, backend: str, dbapi, described) -> list[str]:
+    """Turn a cursor's column descriptions into type NAMES the Atelier's rules can match on.
+
+    A cursor describes a column with a numeric CODE, not a name: PostgreSQL answers 25 for text and 1700
+    for numeric, and feeding those to the rules that look for « int » made every column of a written view
+    a string — no aggregates offered, and `sum` over a number refused as if it were a label.
+
+    Two ways to resolve a code, in order of how much they actually know:
+
+    1. ASK THE DATABASE. PostgreSQL stores every type's name in pg_type, so one cheap lookup gives the
+       exact answer. This is not an optimisation; it is the only complete one. The DBAPI route below gets
+       `date` wrong and `timestamptz` not at all (measured 2026-12-26: 1184 matches none of psycopg2's
+       type objects), and both are ordinary columns in the data this layer reports on.
+    2. ASK THE DRIVER. Every DBAPI driver publishes NUMBER, DATETIME and STRING objects that compare
+       equal to the codes they cover, and psycopg2 adds DATE and TIME. That is the portable fallback for
+       a backend we have no lookup for.
+    """
+    codes = [c[1] for c in described]
+    if backend == "postgresql":
+        try:
+            rows = conn.execute(text("select oid, typname from pg_type where oid = any(:o)"),
+                                {"o": [int(c) for c in codes]}).fetchall()
+            found = {int(r[0]): str(r[1]) for r in rows}
+            if found:
+                return [found.get(int(c), "text") for c in codes]
+        except Exception:  # noqa: BLE001
+            log.warning("atelier: pg_type lookup failed; falling back to the driver's type objects")
+    return [_by_driver(dbapi, c) for c in codes]
+
+
+def _by_driver(dbapi, type_code) -> str:
+    extensions = getattr(dbapi, "extensions", None)
+    pairs = ((dbapi, "NUMBER", "NUMERIC"), (dbapi, "DATETIME", "TIMESTAMP"),
+             (extensions, "DATE", "DATE"), (extensions, "TIME", "TIME"))
+    for module, attribute, name in pairs:
+        try:
+            obj = getattr(module, attribute, None) if module is not None else None
+            if obj is not None and obj == type_code:
+                return name
+        except Exception:  # noqa: BLE001
+            continue
     return "TEXT"
 
 

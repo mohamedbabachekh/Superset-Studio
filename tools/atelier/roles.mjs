@@ -111,7 +111,7 @@ const opened = r.status === 200 ? await r.json() : {};
 ok("client", "now opens the shared report", r.status === 200, "HTTP " + r.status);
 ok("client", "but may not change it", opened.may_change === false);
 r = await C.del(`/api/reports/${rep.slug}`);
-ok("client", "and deleting it does nothing", (await r.json()).ok === false);
+ok("client", "and deleting it is refused, in so many words", r.status === 403, "HTTP " + r.status + " " + (await r.json()).error);
 ok("client", "it is still there afterwards", (await C.get(`/api/reports/${rep.slug}`)).status === 200);
 
 console.log("\n— putting it back —");

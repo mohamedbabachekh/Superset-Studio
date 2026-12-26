@@ -155,16 +155,31 @@ def _where(view: dict, engine, catalog: dict, filters: list) -> tuple[list, dict
 
         key = f"p{i}"                                     # the one-value operators
         if op == "~":
-            where.append(f"lower(cast({q} as varchar)) like lower(:{key})")
+            where.append(f"lower({as_text(engine, q)}) like lower(:{key})")
             params[key] = f"%{values[0]}%"
         elif op == "^":
-            where.append(f"lower(cast({q} as varchar)) like lower(:{key})")
+            where.append(f"lower({as_text(engine, q)}) like lower(:{key})")
             params[key] = f"{values[0]}%"
         else:
             params[key] = cast(values[0])
             where.append(f"{q} {sql_op} :{key}")
 
     return where, params, expanding
+
+
+def as_text(engine, expr: str) -> str:
+    """`expr` as text, spelled the way THIS backend spells it.
+
+    `cast(x as varchar)` is an Oracle syntax error — ORA-00906, varchar needs a length there — and on
+    SQL Server a bare `varchar` is one character in a cast and thirty in some other contexts, so a
+    region name would be compared by its first letter. Each backend gets the form that is right for it.
+    """
+    backend = getattr(engine.dialect, "name", "")
+    if backend == "oracle":
+        return f"to_char({expr})"
+    if backend == "mssql":
+        return f"cast({expr} as nvarchar(4000))"
+    return f"cast({expr} as varchar)"
 
 
 def relation_of(view: dict, engine) -> str:
@@ -178,7 +193,9 @@ def relation_of(view: dict, engine) -> str:
 
     sql = (view.get("definition_sql") or "").strip().rstrip(";").strip()
     if sql:
-        return f"(\n{sql}\n) as ss_src"
+        # Oracle has no AS before a table alias: `(...) as t` is ORA-00933. Every other backend here
+        # accepts the bare alias too, so the bare one is what we write everywhere.
+        return f"(\n{sql}\n) ss_src"
     return f'{sources.quote(engine, view["schema_name"])}.{sources.quote(engine, view["object_name"])}'
 
 
@@ -216,7 +233,31 @@ def check_definition(sql: str, backend: str = "postgresql") -> str:
     if script.has_mutation() or _SELECT_INTO.search(sql):
         raise Refused("Seule une requête de lecture est acceptée : pas d\u2019insert, d\u2019update, "
                       "de delete, de create ni de select into.")
+    _refuse_banned_functions(script, backend or "postgresql")
     return sql
+
+
+def _refuse_banned_functions(script, backend: str) -> None:
+    """Superset already keeps a per-dialect list of functions that read the server rather than the data —
+    `pg_read_file`, `xp_cmdshell`, `pg_sleep` and the rest. A definition is written by an analyst and then
+    read by clients, so it is held to the same list SQL Lab is."""
+    try:
+        from flask import current_app
+        banned = (current_app.config.get("DISALLOWED_SQL_FUNCTIONS") or {}).get(backend) or set()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("atelier: the disallowed-function list is unreachable: %s", exc)
+        return
+    if not banned:
+        return
+    for statement in script.statements:
+        try:
+            hit = statement.check_functions_present(banned)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("atelier: could not check functions: %s", exc)
+            return
+        if hit:
+            raise Refused("Cette requête appelle une fonction que Superset interdit "
+                          "(lecture du serveur, de la session ou de fichiers).")
 
 
 def compile_query(view: dict, engine, columns: list, filters: list, sort=None, limit: int = 0) -> Compiled:
@@ -372,9 +413,9 @@ def compile_values(view: dict, engine, column: str, search: str | None, limit: i
     sql = f"select distinct {q}\nfrom {relation}\nwhere {q} is not null"
     if search:
         params["s"] = f"%{search}%"
-        sql += f"\n  and cast({q} as varchar) ilike :s" if \
+        sql += f"\n  and {as_text(engine, q)} ilike :s" if \
             getattr(engine.dialect, "name", "") == "postgresql" else \
-            f"\n  and lower(cast({q} as varchar)) like lower(:s)"
+            f"\n  and lower({as_text(engine, q)}) like lower(:s)"
     sql += f"\norder by {q}"
 
     cap = max(1, min(int(limit or 200), 500))

@@ -175,6 +175,53 @@ try {
     await until("!document.querySelector('#ss-atelier .res.busy')", "the result"); await sleep(100); };
   const say = async (what, expr) => console.log("  " + what + ":", JSON.stringify(await js(expr)));
 
+  // « oracle » picks a connection whose host is unreachable: it must say so, not spin forever.
+  if (STEPS === "oracle") {
+    await go(BASE + "/sharpsight/atelier/config/");
+    await until("document.querySelector('#ss-atelier [data-new]')", "the console");
+    await click("[data-new]"); await until("document.querySelector('#ss-atelier #s-db')", "the dialog");
+    await until('document.querySelector(\'#ss-atelier #s-db option[value="8"]\')', "the connection list");
+    await set("#s-db", "8");
+    await sleep(4000);
+    await say("after 4s", "document.querySelector('#ss-atelier #s-sc').innerText.trim()");
+    await sleep(22000);
+    await say("after 26s", "document.querySelector('#ss-atelier #s-sc').innerText.trim()");
+    await say("the message", "(document.querySelector('#ss-atelier .note')||{}).innerText||'(none)'");
+    await shot("26-source-injoignable", false);
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
+  // « share » is the analyst's hand-off, driven through the pages rather than the API: build a report,
+  // save it, share it. Run it as `analyste`; then run it as `client` to see what arrived.
+  if (STEPS === "share") {
+    await go(BASE + "/sharpsight/atelier/");
+    await until("document.querySelector('#ss-atelier .f')", "the column list");
+    await sleep(1200);
+    await click('[data-do="all"]'); await settled();
+    if (USER !== "client") {
+      await set("#rname", "Synthèse partagée par l’équipe");
+      await until("!document.querySelector('#ss-atelier #btn-save').disabled", "the save button");
+      await click("#btn-save"); await sleep(2000);
+    }
+    await go(BASE + "/sharpsight/atelier/rapports/");
+    await until("document.querySelector('#ss-atelier #list tbody tr')", "the report list");
+    await sleep(900);
+    if (USER !== "client") {
+      await js("[...document.querySelectorAll('#ss-atelier [data-share]')][0].click()");
+      await sleep(1500);
+      await say("shared now", "[...document.querySelectorAll('#ss-atelier #list tbody tr')].map(r=>r.children[0].innerText.replace(/\\s+/g,' ').trim())");
+    }
+    await go(BASE + "/sharpsight/atelier/");
+    await until("document.querySelector('#ss-atelier #reports .rep')", "the side panel list");
+    await say("side panel", "[...document.querySelectorAll('#ss-atelier #reports .rep')].map(r=>r.querySelector('.it b').innerText+'  ['+[...r.querySelectorAll('button')].map(b=>b.getAttribute('data-killr')?'Supprimer':'ouvrir').join(',')+']')");
+    await go(BASE + "/sharpsight/atelier/rapports/");
+    await until("document.querySelector('#ss-atelier #list tbody tr')", "the report list");
+    await sleep(600);
+    await shot("25-rapports-" + USER, false);
+    await say("rows", "[...document.querySelectorAll('#ss-atelier #list tbody tr')].map(r=>r.children[0].innerText.replace(/\\s+/g,' ').trim()+'  [actions: '+[...r.querySelectorAll('button[data-xlsx],button[data-copy],button[data-kill],button[data-share]')].map(b=>b.getAttribute('aria-label').split(' ')[0]).join(',')+']')");
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
   // « sql » drives the written-definition path the way an analyst does: new view, switch to the query
   // mode, type a SELECT, read its columns, fill the form, publish.
   if (STEPS === "sql") {

@@ -89,6 +89,41 @@ r = await fetch(BASE + "/sharpsight/atelier/api/export", { method: "POST",
 ok("and exports it", r.status === 200 && !(r.headers.get("content-type") || "").includes("json"),
    (await r.arrayBuffer()).byteLength + " bytes");
 
+console.log("\n— configuring it, then opening it again, must not undo the configuring —");
+// The page re-checks the query when a saved view is opened. Before 2026-12-26 that replaced every
+// column with the defaults, so opening a released view and saving it stripped its labels, its hidden
+// columns and its audience without a word.
+const CONFIGURED = { ...REC, audience: "clients", label: "Synthèse régionale",
+  description: "Une ligne par région.",
+  columns: d.columns.map(c => c.name === "jours"
+    ? { ...c, hidden: true }
+    : { ...c, label: "L. " + c.name, decimals: c.type === "number" ? 3 : 0 }) };
+r = await A.post("/api/published", CONFIGURED);
+ok("an administrator configures and releases it", r.status === 200, "HTTP " + r.status);
+
+// what the page does when somebody opens that view: describe the query again, merge, save
+const again = await (await A.post(`/api/sources/3/describe-sql`, { sql: SQL })).json();
+const merged = again.columns.map(c => {
+  const was = (CONFIGURED.columns || []).find(x => x.name === c.name);
+  return was ? { ...c, label: was.label, unit: was.unit, decimals: was.decimals, hidden: was.hidden } : c;
+});
+r = await A.post("/api/published", { ...CONFIGURED, columns: merged });
+const after = await r.json();
+ok("re-saving keeps the labels", (after.columns || []).every(c =>
+     c.name === "jours" || c.label === "L. " + c.name),
+   (after.columns || []).map(c => c.label).join(", "));
+ok("re-saving keeps the hidden column", (after.columns || []).find(c => c.name === "jours").hidden === true);
+ok("re-saving keeps the decimals", (after.columns || []).find(c => c.name === "score_qoe").decimals === 3);
+ok("re-saving keeps it released", after.audience === "clients", "audience = " + after.audience);
+ok("re-saving keeps the filing", after.domaine === "Réseau" && after.thematique === "Synthèse");
+
+console.log("\n— a label can be cleared, and silence still changes nothing —");
+r = await A.post("/api/published", { ...CONFIGURED, columns: merged, domaine: "" });
+ok("an empty string clears a label", (await r.json()).domaine === null);
+r = await A.post("/api/published", { ...CONFIGURED, columns: merged, domaine: undefined, thematique: undefined });
+const quiet = await r.json();
+ok("saying nothing leaves the other one alone", quiet.thematique === "Synthèse", "thematique = " + quiet.thematique);
+
 console.log("\n— putting it back —");
 await A.post("/api/published", { ...REC, audience: "team" });
 await A.post(`/api/published/${VID}/enabled`, { enabled: false });

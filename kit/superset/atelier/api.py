@@ -272,23 +272,43 @@ def install(app) -> None:  # noqa: ANN001
                 # LOCAL: it ends with this transaction, so a pooled connection is handed back unchanged.
                 conn.execute(text(f"set local statement_timeout = {HARD_TIMEOUT_MS}"))
             elif dialect == "mssql":
+                # NOT a query timeout: `set lock_timeout` bounds how long a statement waits for a LOCK,
+                # and a slow scan takes none. SQL Server has no server-side statement timeout — the real
+                # one lives in the driver's connect arguments — so this is set because a lock wait is
+                # worth bounding, and the call still reports the query as unbounded.
                 conn.execute(text(f"set lock_timeout {HARD_TIMEOUT_MS}"))
+                return False
             elif dialect in ("mysql", "mariadb"):
                 conn.execute(text(f"set max_execution_time = {HARD_TIMEOUT_MS}"))
             elif dialect in ("hive", "sparksql", "yacht"):
                 conn.execute(text(f"set hive.query.timeout.seconds = {secs}"))
             else:
-                # Oracle bounds a query by a resource-manager plan, not by a session statement, and a
-                # JDBC bridge takes it from the driver. Neither is ours to set from here.
+                # Oracle bounds a query by a resource-manager plan or the driver's call_timeout, not by
+                # a session statement; a JDBC bridge takes it from the driver too. Neither is ours to set
+                # from here, so neither is claimed.
                 return False
         except Exception:  # noqa: BLE001 — a source that refuses the setting still answers the query
             log.warning("atelier: %s refused a query time limit", dialect)
             return False
         return True
 
+    def _read_only(conn, dialect: str) -> None:
+        """Ask the server to refuse a write for the rest of this transaction.
+
+        A view an analyst wrote went through Superset's parser, which is a good check and still only a
+        parser: `select write_something()` reads, as far as any parser is concerned. PostgreSQL will
+        enforce the thing the parser only believes, so we ask it to.
+        """
+        if dialect == "postgresql":
+            try:
+                conn.execute(text("set transaction read only"))
+            except Exception:  # noqa: BLE001
+                log.warning("atelier: postgresql refused a read-only transaction")
+
     def _execute(engine, compiled):
         started = time.time()
         with engine.connect() as conn, conn.begin():
+            _read_only(conn, engine.dialect.name)
             bounded = _cap_time(conn, engine.dialect.name)
             result = conn.execute(compiled.statement(), compiled.params)
             names = list(result.keys())
@@ -466,6 +486,7 @@ def install(app) -> None:  # noqa: ANN001
                 seen = {r["slug"] for r in reports}
                 reports += [r for r in store.shared_reports() if r["slug"] not in seen]
             views = {v["view_id"]: v for v in store.all_views(include_disabled=True)}
+            kinds = sources.kinds()
             out = []
             for r in reports:
                 v = views.get(r["view_id"]) or {}
@@ -476,6 +497,7 @@ def install(app) -> None:  # noqa: ANN001
                 r["view_label"] = v.get("label")
                 r["domaine"] = v.get("domaine")
                 r["thematique"] = v.get("thematique")
+                r["kind"] = kinds.get(v.get("database_id"))
                 r["published"] = bool(v.get("enabled"))
                 r["exportable"] = v.get("exportable", True)
                 out.append(r)
@@ -522,9 +544,18 @@ def install(app) -> None:  # noqa: ANN001
             # Deleting stays with the owner (or an administrator), whatever sharing says. GET and DELETE
             # share this route, so widening the lookup for reading would have made every shared report
             # deletable by whoever could open it.
-            if may_publish() and store.get_report_any(slug):
-                return jsonify({"ok": store.delete_report_any(slug)})
-            return jsonify({"ok": store.delete_report(slug, who)})
+            #
+            # And a delete that deleted nothing answers as a refusal, not as `{"ok": false}` with a 200.
+            # The page believed the 200 and said « Rapport supprimé » over a report that was still there.
+            if may_publish():
+                if store.delete_report_any(slug):
+                    return jsonify({"ok": True})
+                return deny("Rapport introuvable.", 404)
+            if store.delete_report(slug, who):
+                return jsonify({"ok": True})
+            if store.get_report_any(slug):
+                return deny("Ce rapport appartient à quelqu’un d’autre.", 403)
+            return deny("Rapport introuvable.", 404)
 
         # One's own, or one the team shared, or — for an administrator — anybody's. A shared report is
         # still gated on its view just below: sharing a report never opens the data behind it.
@@ -683,7 +714,9 @@ def install(app) -> None:  # noqa: ANN001
                 top, tail = ("top (1) ", "") if getattr(engine.dialect, "name", "") == "mssql" \
                     else ("", "\nfetch first 1 rows only" if getattr(engine.dialect, "name", "") == "oracle"
                           else "\nlimit 1")
-                with engine.connect() as conn:
+                with engine.connect() as conn, conn.begin():
+                    _read_only(conn, engine.dialect.name)
+                    _cap_time(conn, engine.dialect.name)
                     conn.execute(text(f"select {top}{picked} from {relation}{tail}")).fetchall()
         except Exception as exc:  # noqa: BLE001
             log.warning("atelier: publish probe failed on %s.%s: %s",

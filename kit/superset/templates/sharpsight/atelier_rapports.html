@@ -22,6 +22,7 @@
       <select class="in" id="f-view" style="width:230px" aria-label="Données"></select>
       <select class="in" id="f-dom" style="width:160px" aria-label="Domaine"></select>
       <select class="in" id="f-the" style="width:180px" aria-label="Thématique"></select>
+      <select class="in" id="f-kind" style="width:150px" aria-label="Type de base"></select>
       {% if may_publish %}<select class="in" id="f-who" style="width:180px" aria-label="Propriétaire"></select>{% endif %}
       <span class="grow"></span><span class="muted" id="n" role="status"></span>
     </div>
@@ -49,15 +50,16 @@
     options('f-view','Toutes les données',rows.map(function(r){return [r.view_id,data(r)];}));
     options('f-dom','Tous les domaines',rows.filter(function(r){return r.domaine;}).map(function(r){return [r.domaine,r.domaine];}));
     options('f-the','Toutes les thématiques',rows.filter(function(r){return r.thematique;}).map(function(r){return [r.thematique,r.thematique];}));
+    options('f-kind','Tous les types',rows.filter(function(r){return r.kind;}).map(function(r){return [r.kind,r.kind];}));
     options('f-who','Tous les propriétaires',rows.map(function(r){return [r.owner,r.mine?'Moi':r.owner];}));
     // A filter that offers one choice is no filter; it only takes up the row.
-    ['f-dom','f-the'].forEach(function(id){$(id).hidden=$(id).options.length<3;});
+    ['f-dom','f-the','f-kind'].forEach(function(id){$(id).hidden=$(id).options.length<3;});
     draw();}).catch(fail);}
   function draw(){
     var q=$('q').value.trim().toLowerCase(),v=$('f-view').value,w=$('f-who')?$('f-who').value:'';
-    var dm=$('f-dom').value,tm=$('f-the').value;
+    var dm=$('f-dom').value,tm=$('f-the').value,kd=$('f-kind').value;
     var out=rows.filter(function(r){return (!q||r.name.toLowerCase().indexOf(q)>=0)&&(!v||r.view_id===v)&&(!w||r.owner===w)
-      &&(!dm||r.domaine===dm)&&(!tm||r.thematique===tm);});
+      &&(!dm||r.domaine===dm)&&(!tm||r.thematique===tm)&&(!kd||r.kind===kd);});
     function key(r){return by==='data'?data(r):r[by];}
     out.sort(function(a,b){return dir*String(key(a)).localeCompare(String(key(b)),'fr');});
     $('n').textContent=out.length+(out.length>1?' rapports':' rapport');
@@ -85,7 +87,7 @@
     if((a=hit('data-xlsx'))){r=row(a);S.download('xlsx',Object.assign({},r.state,{name:r.name}));return;}
     if((a=hit('data-copy'))){r=row(a);S.api('reports',{body:{name:r.name+' (copie)',state:r.state}}).then(function(){S.note('');S.toast('Copie créée');return load();}).catch(fail);return;}
     if((a=hit('data-kill'))){r=row(a);S.ask('Supprimer ce rapport ?','« '+r.name+' » sera supprimé définitivement.','Supprimer',true).then(function(y){
-      if(y)S.api('reports/'+encodeURIComponent(a),{method:'DELETE'}).then(function(){S.toast('Rapport supprimé');return load();}).catch(fail);});}
+      if(y)S.api('reports/'+encodeURIComponent(a),{method:'DELETE'}).then(function(){S.toast('Rapport supprimé');return load();}).catch(function(e){fail(e);return load();});});}
   });
   $('q').addEventListener('input',draw);
   ['f-view','f-who'].forEach(function(i){if($(i))$(i).addEventListener('change',draw);});
