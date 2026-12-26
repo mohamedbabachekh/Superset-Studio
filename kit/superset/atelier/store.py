@@ -143,6 +143,18 @@ def get_view(view_id: str, include_disabled: bool = False) -> dict | None:
     return _row_to_dict(row) if row else None
 
 
+def _keep(record: dict, key: str, existing: dict | None):
+    """The new value, or the one already stored when the caller did not mention the field.
+
+    Absent, or None, means « leave it alone ». An empty string means « clear it »: that is somebody
+    emptying the box on the form, which is a decision, where silence is not.
+    """
+    if key not in record or record[key] is None:
+        return (existing or {}).get(key)
+    value = str(record[key]).strip()
+    return value or None
+
+
 def upsert(record: dict, username: str) -> dict:
     """Publish a relation, or republish it with a changed configuration.
 
@@ -173,12 +185,16 @@ def upsert(record: dict, username: str) -> dict:
         "columns_json": json.dumps(record.get("columns") or [], ensure_ascii=False),
         "enabled": True,
         "exportable": bool(record.get("exportable", True)),
-        "domaine": (record.get("domaine") or "").strip() or None,
-        "thematique": (record.get("thematique") or "").strip() or None,
+        # A FIELD NOT MENTIONED IS A FIELD NOT CHANGED. `check_api.py` republishes a view with the
+        # payload it cares about and nothing else, and the first version of this read that silence as
+        # « set it to null » — two views lost their filing to a test run on 2026-12-26. An empty string
+        # still clears, because that is a person emptying the box on the form.
+        "domaine": _keep(record, "domaine", existing),
+        "thematique": _keep(record, "thematique", existing),
         # Only an administrator may hand a view to the client audience; the route checks that and passes
         # the value through. A republish that says nothing keeps what the row already had.
         "audience": record.get("audience") or (existing or {}).get("audience") or "clients",
-        "definition_sql": record.get("definition_sql") or None,
+        "definition_sql": _keep(record, "definition_sql", existing),
         "who": username,
     }
     session.execute(text(f"""

@@ -11,9 +11,9 @@
 <div id="app" data-bootstrap="{{ bootstrap_data }}"></div>
 
 <main id="ss-atelier">
-{% if not may_publish %}
-  <div class="blank"><h2>Accès réservé aux administrateurs</h2>
-    <p>Votre compte ne permet pas de publier des vues.</p>
+{% if not may_define %}
+  <div class="blank"><h2>Accès réservé à l’équipe analytique</h2>
+    <p>Votre compte ne permet pas de définir des vues.</p>
     <a class="b tint" href="/sharpsight/atelier/">Ouvrir l’atelier</a></div>
 {% else %}
   <header class="head" id="head"></header>
@@ -24,7 +24,7 @@
 {% endif %}
 </main>
 
-{% if may_publish %}
+{% if may_define %}
 {% include "sharpsight/_atelier_common.html" %}
 <script nonce="{{ macros.get_nonce() }}">
 (function(){
@@ -33,6 +33,31 @@
   var AGGS=[['sum','Somme'],['avg','Moyenne'],['min','Minimum'],['max','Maximum'],['count','Nombre'],['count_distinct','Distinctes']];
   var RATIO=/(_pct|_rate|_ratio|score|avg|taux|moyenne)/i;
   var views=[],dbs=[],ed=null;          // ed: the view being configured, or null for the list
+  var MAY_RELEASE=false, SEEN={domaines:[],thematiques:[]};
+  // What the list is filtered down to. Empty means « everything ».
+  var F={domaine:'',thematique:'',kind:'',audience:'',q:''};
+  function keep(v){
+    return (!F.domaine||v.domaine===F.domaine)&&(!F.thematique||v.thematique===F.thematique)
+      &&(!F.kind||v.database_kind===F.kind)&&(!F.audience||(v.audience||'clients')===F.audience)
+      &&(!F.q||(S.nice(v.label,v.view_id)+' '+v.view_id).toLowerCase().indexOf(F.q.toLowerCase())>=0);
+  }
+  function values(key){var o={},out=[];views.forEach(function(v){var x=v[key];if(x&&!o[x]){o[x]=1;out.push(x);}});return out.sort();}
+  // A filter with one value filters nothing and only costs a reader a decision, so it is not drawn.
+  function picker(key,label,list){
+    if(list.length<2)return '';
+    return '<label class="lab" for="f-'+key+'" style="position:absolute;left:-9999px">'+esc(label)+'</label>'
+      +'<select class="in sm" id="f-'+key+'" data-filter="'+key+'"><option value="">'+esc(label)+' : tout</option>'
+      +list.map(function(x){return opt(x,x,F[key]===x);}).join('')+'</select>';
+  }
+  function bar(shown,total){
+    return '<div class="filters">'+ic('filter')
+      +picker('domaine','Domaine',values('domaine'))
+      +picker('thematique','Thématique',values('thematique'))
+      +picker('kind','Type de base',values('database_kind'))
+      +picker('audience','Audience',['team','clients'].filter(function(a){return views.some(function(v){return (v.audience||'clients')===a;});}))
+      +'<input class="in sm grow" id="f-q" type="search" placeholder="Rechercher une vue" value="'+esc(F.q)+'" data-filter="q">'
+      +'<span class="muted">'+(shown===total?total+(total>1?' vues':' vue'):shown+' sur '+total)+'</span></div>';
+  }
   function fail(e){S.note('err',e.message);}
   function opt(v,l,on){return '<option value="'+esc(v)+'"'+(on?' selected':'')+'>'+esc(l)+'</option>';}
 
@@ -42,13 +67,30 @@
       +'<button class="b main" data-new>'+ic('plus')+'Publier une vue</button>';
     S.api('published').then(function(j){
       if(ed)return;views=j.views;
-      $('page').innerHTML=views.length?'<div class="box fill"><div class="wrap"><table class="l"><thead><tr><th>Nom</th><th>Vue source</th><th>Connexion</th><th class="num">Colonnes</th><th class="num">Lignes (estimation)</th><th class="num">Rapports</th><th>État</th><th></th></tr></thead><tbody>'
-        +views.map(function(v,i){return '<tr><td><button class="link" data-edit="'+i+'">'+esc(S.nice(v.label,v.view_id))+'</button></td><td><code>'+esc(v.view_id)+'</code></td><td>'+esc(v.database_name||'Connexion supprimée')
-          +'</td><td class="num">'+v.columns.filter(function(c){return !c.hidden;}).length+'</td><td class="num">'+(v.row_estimate==null?'–':fmt(v.row_estimate))+'</td><td class="num">'+v.reports
-          +'</td><td><span class="tag '+(v.enabled?'ok">Publiée':'">Retirée')+'</span></td><td style="text-align:right"><button class="b small ghost" data-toggle="'+i+'">'+(v.enabled?'Retirer':'Republier')+'</button></td></tr>';}).join('')
-        +'</tbody></table></div></div>'
-        :'<div class="box fill"><div class="blank"><h2>Aucune vue publiée</h2><p>Publiez une vue pour que vos clients puissent créer des rapports.</p></div></div>';
+      if(ed)return;MAY_RELEASE=!!j.may_release;SEEN={domaines:j.domaines||[],thematiques:j.thematiques||[]};
+      rows();
     }).catch(fail);
+  }
+
+  function rows(){
+    var keptIdx=[];views.forEach(function(v,i){if(keep(v))keptIdx.push(i);});
+    if(!views.length){
+      $('page').innerHTML='<div class="box fill"><div class="blank"><span class="ill">'+ic('sheet')+'</span><h2>Aucune vue publiée</h2>'
+        +'<p>Publiez une vue pour que votre équipe puisse en faire des rapports.</p>'
+        +'<button class="b main" data-new>'+ic('plus')+'Publier une vue</button></div></div>';return;}
+    $('page').innerHTML=bar(keptIdx.length,views.length)
+      +(keptIdx.length?'<div class="box fill"><div class="wrap"><table class="l"><thead><tr><th>Nom</th><th>Domaine</th><th>Thématique</th><th>Vue source</th><th>Connexion</th><th class="num">Colonnes</th><th class="num">Lignes</th><th class="num">Rapports</th><th>Audience</th><th>État</th><th></th></tr></thead><tbody>'
+      +keptIdx.map(function(i){var v=views[i];var team=(v.audience||'clients')==='team';
+        return '<tr'+(v.enabled?'':' class="off"')+'><td>'+(v.may_edit?'<button class="link" data-edit="'+i+'">'+esc(S.nice(v.label,v.view_id))+'</button>':'<span>'+esc(S.nice(v.label,v.view_id))+'</span>')
+          +'</td><td>'+(v.domaine?esc(v.domaine):'<span class="muted">–</span>')+'</td><td>'+(v.thematique?esc(v.thematique):'<span class="muted">–</span>')
+          +'</td><td><code>'+esc(v.view_id)+'</code></td><td>'+esc(v.database_name||'Connexion supprimée')+(v.database_kind?' <span class="muted">'+esc(v.database_kind)+'</span>':'')
+          +'</td><td class="num">'+v.columns.filter(function(c){return !c.hidden;}).length+'</td><td class="num">'+(v.row_estimate==null?'–':fmt(v.row_estimate))+'</td><td class="num">'+v.reports
+          +'</td><td><span class="tag'+(team?'">Équipe':' ok">Clients')+'</span></td>'
+          +'<td><span class="tag '+(v.enabled?'ok">Publiée':'">Retirée')+'</span></td>'
+          +'<td style="text-align:right">'+(v.may_edit?'<button class="b small ghost" data-toggle="'+i+'">'+(v.enabled?'Retirer':'Republier')+'</button>':'')+'</td></tr>';}).join('')
+      +'</tbody></table></div></div>'
+      :'<div class="box fill"><div class="blank"><span class="ill">'+ic('find')+'</span><h2>Aucune vue ne correspond</h2>'
+      +'<p>Modifiez la recherche ou les filtres.</p><button class="b" data-clear>Tout afficher</button></div></div>');
   }
 
   function edit(v){
@@ -84,7 +126,7 @@
     S.api('sources/'+ed.db+'/describe?schema='+encodeURIComponent(ed.schema)+'&name='+encodeURIComponent(ed.rel)).then(function(j){
       if(ed!==me)return;
       ed.cols=j.columns;ed.est=j.row_estimate;ed.known=!!j.existing;
-      ed.meta=j.existing||{label:'',description:'',certified:false,max_rows:10000,deny_raw_over:50000,exportable:true};
+      ed.meta=j.existing||{label:'',description:'',certified:false,max_rows:10000,deny_raw_over:50000,exportable:true,domaine:'',thematique:'',audience:'team'};
       conf();head();
     }).catch(function(e){$('conf').innerHTML='';fail(e);});
   }
@@ -97,6 +139,20 @@
       +'<div style="grid-column:span 7"><label class="lab" for="m-deny">Exiger un calcul au-delà de</label><input class="in" type="number" id="m-deny" min="0" value="'+(m.deny_raw_over==null?'':m.deny_raw_over)+'"><p class="help">Si la vue dépasse ce nombre de lignes, les valeurs détaillées sont refusées.</p></div>'
       +'<div style="grid-column:span 12;display:flex;gap:24px"><label class="chk"><input type="checkbox" id="m-exp"'+(m.exportable===false?'':' checked')+'>Autoriser l’export Excel et CSV</label>'
       +'<label class="chk"><input type="checkbox" id="m-cert"'+(m.certified?' checked':'')+'>Vue certifiée</label></div></div></div>'
+      // HOW IT IS FILED, AND WHO IT IS FOR. The two labels are free text; the suggestions are the values
+      // already in use here, so a catalogue settles on its own words instead of ours.
+      +'<div class="box"><h2>Classement</h2><div class="form">'
+      +'<div style="grid-column:span 4"><label class="lab" for="m-dom">Domaine</label><input class="in" id="m-dom" list="l-dom" maxlength="60" value="'+esc(m.domaine||'')+'" placeholder="Réseau, Commercial…">'
+      +'<datalist id="l-dom">'+SEEN.domaines.map(function(x){return '<option value="'+esc(x)+'">';}).join('')+'</datalist></div>'
+      +'<div style="grid-column:span 4"><label class="lab" for="m-the">Thématique</label><input class="in" id="m-the" list="l-the" maxlength="60" value="'+esc(m.thematique||'')+'" placeholder="Qualité de service, Trafic…">'
+      +'<datalist id="l-the">'+SEEN.thematiques.map(function(x){return '<option value="'+esc(x)+'">';}).join('')+'</datalist></div>'
+      +'<div style="grid-column:span 4"><label class="lab" for="m-aud">Audience</label>'
+      +(MAY_RELEASE
+        ? '<select class="in" id="m-aud">'+opt('team','Équipe analytique',(m.audience||'team')==='team')+opt('clients','Clients',(m.audience||'team')==='clients')+'</select>'
+          +'<p class="help">« Clients » ouvre cette vue à tous les lecteurs. La vue passe alors sous la responsabilité des administrateurs.</p>'
+        : '<input class="in" id="m-aud" value="'+((m.audience||'team')==='clients'?'Clients':'Équipe analytique')+'" disabled>'
+          +'<p class="help">Un administrateur ouvre la vue aux clients.</p>')
+      +'</div></div></div>'
       +'<div class="box"><h2>Colonnes</h2><table class="l" style="margin-top:6px"><thead><tr><th>Visible</th><th>Colonne</th><th style="width:20%">Nom affiché</th><th style="width:90px">Unité</th><th style="width:92px">Décimales</th><th>Calculs autorisés</th></tr></thead><tbody>'
       +ed.cols.map(function(c,i){var num=c.type==='number';
         return '<tr class="'+(c.hidden?'off':'')+'"><td><input type="checkbox" data-c="'+i+'" data-k="vis"'+(c.hidden?'':' checked')+' aria-label="Rendre '+esc(c.name)+' visible"></td><td><code>'+esc(c.name)+'</code></td>'
@@ -114,7 +170,9 @@
       return o;});
     var was=ed.known,deny=$('m-deny').value.trim();btn.disabled=true;
     S.api('published',{body:{database_id:+ed.db,schema_name:ed.schema,object_name:ed.rel,label:$('m-label').value.trim()||ed.rel,description:$('m-desc').value.trim()||null,
-      certified:$('m-cert').checked,exportable:$('m-exp').checked,max_rows:+$('m-max').value||10000,deny_raw_over:deny===''?null:+deny,row_estimate:ed.est,columns:cols}})
+      certified:$('m-cert').checked,exportable:$('m-exp').checked,max_rows:+$('m-max').value||10000,deny_raw_over:deny===''?null:+deny,row_estimate:ed.est,columns:cols,
+      domaine:$('m-dom').value.trim()||null,thematique:$('m-the').value.trim()||null,
+      audience:MAY_RELEASE?$('m-aud').value:undefined}})
       .then(function(){S.toast(was?'Modifications enregistrées':'Vue publiée');list();}).catch(function(e){btn.disabled=false;fail(e);});
   }
 
@@ -122,6 +180,7 @@
   root.addEventListener('click',function(e){
     var t=e.target,a;
     if(t.closest('[data-new]')){edit(null);return;}
+    if(t.closest('[data-clear]')){F={domaine:'',thematique:'',kind:'',audience:'',q:''};rows();return;}
     if(t.closest('[data-back]')){list();return;}
     if((a=t.closest('[data-publish]'))){publish(a);return;}
     if((a=t.closest('[data-edit]'))){edit(views[+a.getAttribute('data-edit')]);return;}
@@ -132,8 +191,14 @@
       S.ask('Retirer cette vue ?','« '+S.nice(v.label,v.view_id)+' » ne sera plus accessible aux clients. '+(v.reports?(v.reports>1?v.reports+' rapports enregistrés l\u2019utilisent et ne s\u2019ouvriront plus.':'1 rapport enregistré l\u2019utilise et ne s\u2019ouvrira plus.'):'Aucun rapport enregistré ne l\u2019utilise.'),'Retirer',true).then(function(y){if(y)go();});
     }
   });
+  // The filters redraw the list without asking the server again: the console already holds every view.
+  root.addEventListener('input',function(e){
+    var k=e.target.getAttribute&&e.target.getAttribute('data-filter');
+    if(k==='q'){F.q=e.target.value;var at=document.activeElement===$('f-q');rows();if(at&&$('f-q')){$('f-q').focus();$('f-q').setSelectionRange(F.q.length,F.q.length);}}
+  });
   root.addEventListener('change',function(e){
-    var t=e.target;
+    var t=e.target,k=t.getAttribute&&t.getAttribute('data-filter');
+    if(k&&k!=='q'){F[k]=t.value;rows();return;}
     if(t.id==='s-db'){ed.db=+t.value||'';ed.schema=ed.rel='';ed.cols=null;ed.known=false;$('conf').innerHTML='';head();if(ed.db)schemas();return;}
     if(t.id==='s-sc'){ed.schema=t.value;ed.rel='';ed.cols=null;ed.known=false;$('conf').innerHTML='';head();if(ed.schema)relations();return;}
     if(t.id==='s-rel'){ed.rel=t.value;ed.known=false;if(ed.rel)describe();return;}

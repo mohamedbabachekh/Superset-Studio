@@ -51,6 +51,7 @@
     <section class="card side" aria-label="Données">
       <div class="fixed">
         <label class="lab" for="view">Données</label>
+        <div class="facets" id="facets"></div>
         <select class="in" id="view"></select>
         <p class="about" id="about"></p>
         <div class="find"><svg class="ic"><use href="#i-find"/></svg>
@@ -132,8 +133,31 @@
   }
 
   // ── the data panel ──
+  // WHICH DATA THE PICKER OFFERS. Once a catalogue grows past a handful, one long list is the wrong
+  // shape: a reader knows the domain and the subject before they know the view's name. The facets narrow
+  // the list below them, and a facet with a single value is not drawn — it would filter nothing.
+  var FAC={domaine:'',thematique:'',kind:''};
+  function facetValues(key){var o={},out=[];ORDER.forEach(function(id){var x=VIEWS[id][key];if(x&&!o[x]){o[x]=1;out.push(x);}});return out.sort();}
+  function offered(){
+    return ORDER.filter(function(id){var v=VIEWS[id];
+      return (!FAC.domaine||v.domaine===FAC.domaine)&&(!FAC.thematique||v.thematique===FAC.thematique)&&(!FAC.kind||v.kind===FAC.kind);});
+  }
+  function facets(){
+    var out='';
+    [['domaine','Domaine'],['thematique','Thématique'],['kind','Type de base']].forEach(function(f){
+      var vals=facetValues(f[0]);if(vals.length<2)return;
+      out+='<select class="in sm" data-facet="'+f[0]+'" aria-label="'+esc(f[1])+'"><option value="">'+esc(f[1])+' : tout</option>'
+        +vals.map(function(x){return '<option value="'+esc(x)+'"'+(FAC[f[0]]===x?' selected':'')+'>'+esc(x)+'</option>';}).join('')+'</select>';
+    });
+    $('facets').innerHTML=out;$('facets').hidden=!out;
+  }
   function panel(){
-    $('view').innerHTML=ORDER.map(function(id){return '<option value="'+esc(id)+'"'+(id===st.view?' selected':'')+'>'
+    facets();
+    var list=offered();
+    // The view in hand stays selectable even when the facets would hide it, so narrowing the list never
+    // silently swaps the data under a report somebody is in the middle of building.
+    if(st.view&&list.indexOf(st.view)<0)list=[st.view].concat(list);
+    $('view').innerHTML=list.map(function(id){return '<option value="'+esc(id)+'"'+(id===st.view?' selected':'')+'>'
       +esc(S.nice(VIEWS[id].label,id))+'</option>';}).join('');
     var x=view();
     if(!x){$('fields').innerHTML='';return;}
@@ -415,6 +439,13 @@
     if((a=t.getAttribute('data-v'))!==null&&fp){var i=fp.value.indexOf(a);if(i<0)fp.value.push(a);else fp.value.splice(i,1);return;}
     if(t.hasAttribute('data-fop')){fp.op=t.value;drawFilter();return;}
     if(t.id==='view'){var v=t.value;safe(function(){start(v);});return;}
+    var fk=t.getAttribute&&t.getAttribute('data-facet');
+    if(fk){FAC[fk]=t.value;
+      var list=offered();
+      // Narrowing to a set the current view is not in moves to the first one that IS, which is what the
+      // reader asked for by choosing the facet.
+      if(list.length&&list.indexOf(st.view)<0){safe(function(){start(list[0]);});return;}
+      panel();return;}
     if(t.id==='lim'){st.limit=+t.value;touch();run();return;}
     if(t.id==='tot'){st.totals=t.checked;touch();run();return;}
     if(t.id==='tight'){st.dens=t.checked?'tight':'';touch();render();return;}

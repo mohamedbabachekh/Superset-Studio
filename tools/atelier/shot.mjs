@@ -175,6 +175,18 @@ try {
     await until("!document.querySelector('#ss-atelier .res.busy')", "the result"); await sleep(100); };
   const say = async (what, expr) => console.log("  " + what + ":", JSON.stringify(await js(expr)));
 
+  // « config » takes the console alone, for whichever user signed in — the quickest way to compare what
+  // an analyst sees with what an administrator sees.
+  if (STEPS === "config") {
+    await go(BASE + "/sharpsight/atelier/config/");
+    await until("document.querySelector('#ss-atelier .filters, #ss-atelier .blank')", "the console");
+    await sleep(1500);
+    await shot("20-console-" + USER, false);
+    await say("facets", "[...document.querySelectorAll('#ss-atelier [data-filter]')].map(x=>x.id)");
+    await say("rows", "[...document.querySelectorAll('#ss-atelier table.l tbody tr')].map(r=>r.children[0].textContent.trim()+' | '+r.children[8].textContent.trim()+' | '+(r.children[10].textContent.trim()||'(lecture seule)'))");
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
   await go(BASE + "/sharpsight/atelier/");
   await until("document.querySelector('#ss-atelier .f')", "the column list");
   await sleep(1500);                        // let Superset's own bar finish mounting

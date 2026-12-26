@@ -19,8 +19,10 @@
     <div class="tools">
       <div class="find" style="width:320px;margin:0"><svg class="ic"><use href="#i-find"/></svg>
         <input class="in" id="q" type="search" placeholder="Rechercher un rapport" aria-label="Rechercher un rapport"></div>
-      <select class="in" id="f-view" style="width:260px" aria-label="Données"></select>
-      {% if may_publish %}<select class="in" id="f-who" style="width:200px" aria-label="Propriétaire"></select>{% endif %}
+      <select class="in" id="f-view" style="width:230px" aria-label="Données"></select>
+      <select class="in" id="f-dom" style="width:160px" aria-label="Domaine"></select>
+      <select class="in" id="f-the" style="width:180px" aria-label="Thématique"></select>
+      {% if may_publish %}<select class="in" id="f-who" style="width:180px" aria-label="Propriétaire"></select>{% endif %}
       <span class="grow"></span><span class="muted" id="n" role="status"></span>
     </div>
     <div class="box fill" id="list"></div>
@@ -34,7 +36,7 @@
 (function(){
   "use strict";
   var S=window.SSA,$=S.$,esc=S.esc,ic=S.ic,ALL=!!$('f-who');
-  var rows=[],by='updated_at',dir=-1;
+  var rows=[],by='updated_at',dir=-1,MAY_SHARE=false;
   function fail(e){S.note('err',e.message);}
   function data(r){return S.nice(r.view_label,r.view_id);}
   function when(s){var d=new Date(s.replace(' ','T')+'Z');
@@ -43,13 +45,19 @@
     e.innerHTML='<option value="">'+all+'</option>'+pairs.filter(function(p){return !seen[p[0]]&&(seen[p[0]]=1);})
       .sort(function(a,b){return a[1].localeCompare(b[1],'fr');}).map(function(p){return '<option value="'+esc(p[0])+'">'+esc(p[1])+'</option>';}).join('');
     e.value=seen[was]?was:'';}
-  function load(){return S.api('reports?scope=all').then(function(j){rows=j.reports;
+  function load(){return S.api('reports?scope=all').then(function(j){rows=j.reports;MAY_SHARE=!!j.may_share;
     options('f-view','Toutes les données',rows.map(function(r){return [r.view_id,data(r)];}));
+    options('f-dom','Tous les domaines',rows.filter(function(r){return r.domaine;}).map(function(r){return [r.domaine,r.domaine];}));
+    options('f-the','Toutes les thématiques',rows.filter(function(r){return r.thematique;}).map(function(r){return [r.thematique,r.thematique];}));
     options('f-who','Tous les propriétaires',rows.map(function(r){return [r.owner,r.mine?'Moi':r.owner];}));
+    // A filter that offers one choice is no filter; it only takes up the row.
+    ['f-dom','f-the'].forEach(function(id){$(id).hidden=$(id).options.length<3;});
     draw();}).catch(fail);}
   function draw(){
     var q=$('q').value.trim().toLowerCase(),v=$('f-view').value,w=$('f-who')?$('f-who').value:'';
-    var out=rows.filter(function(r){return (!q||r.name.toLowerCase().indexOf(q)>=0)&&(!v||r.view_id===v)&&(!w||r.owner===w);});
+    var dm=$('f-dom').value,tm=$('f-the').value;
+    var out=rows.filter(function(r){return (!q||r.name.toLowerCase().indexOf(q)>=0)&&(!v||r.view_id===v)&&(!w||r.owner===w)
+      &&(!dm||r.domaine===dm)&&(!tm||r.thematique===tm);});
     function key(r){return by==='data'?data(r):r[by];}
     out.sort(function(a,b){return dir*String(key(a)).localeCompare(String(key(b)),'fr');});
     $('n').textContent=out.length+(out.length>1?' rapports':' rapport');
@@ -60,14 +68,20 @@
       +out.map(function(r){var s=esc(r.slug),n=esc(r.name);
         function act(a,i,l,off){return '<button class="b ghost small icon" data-'+a+'="'+s+'" aria-label="'+l+' '+n+'" title="'+l+'"'+(off?' disabled':'')+'>'+ic(i)+'</button>';}
         return '<tr><td>'+(r.published?'<a class="link" href="'+S.ROOT+'/?rapport='+encodeURIComponent(r.slug)+'">'+n+'</a>':n+' <span class="tag warn">Données retirées</span>')
-          +'</td><td>'+esc(data(r))+'</td>'+(ALL?'<td>'+(r.mine?'Moi':esc(r.owner))+'</td>':'')+'<td>'+when(r.updated_at)+'</td><td style="text-align:right;white-space:nowrap">'
-          +act('xlsx','down','Exporter en Excel',!r.published||!r.exportable)+act('copy','copy','Dupliquer',!r.published)+(r.mine?act('kill','bin','Supprimer'):'')+'</td></tr>';}).join('')+'</tbody></table>';
+          +(r.shared?' <span class="tag ok">Partagé</span>':'')+(!r.mine&&!ALL?' <span class="tag">de '+esc(r.owner)+'</span>':'')
+          +'</td><td>'+esc(data(r))+(r.domaine?'<br><small class="muted">'+esc(r.domaine)+(r.thematique?' · '+esc(r.thematique):'')+'</small>':'')
+          +'</td>'+(ALL?'<td>'+(r.mine?'Moi':esc(r.owner))+'</td>':'')+'<td>'+when(r.updated_at)+'</td><td style="text-align:right;white-space:nowrap">'
+          +(MAY_SHARE&&r.may_change?'<button class="b ghost small icon'+(r.shared?' on':'')+'" data-share="'+s+'" aria-label="'+(r.shared?'Ne plus partager ':'Partager ')+n+'" title="'+(r.shared?'Ne plus partager':'Partager avec les lecteurs de ces données')+'">'+ic(r.shared?'eye':'share')+'</button>':'')
+          +act('xlsx','down','Exporter en Excel',!r.published||!r.exportable)+act('copy','copy','Dupliquer',!r.published)+(r.may_change?act('kill','bin','Supprimer'):'')+'</td></tr>';}).join('')+'</tbody></table>';
   }
   $('ss-atelier').addEventListener('click',function(e){
     function hit(a){var x=e.target.closest('['+a+']');return x?x.getAttribute(a):null;}
     function row(s){return rows.filter(function(r){return r.slug===s;})[0];}
     var a,r;
     if((a=hit('data-sort'))){dir=by===a?-dir:a==='updated_at'?-1:1;by=a;draw();return;}
+    if((a=hit('data-share'))){r=row(a);
+      S.api('reports/'+encodeURIComponent(a)+'/shared',{body:{shared:!r.shared}})
+        .then(function(){S.toast(r.shared?'Rapport retiré du partage':'Rapport partagé avec les lecteurs de ces données');return load();}).catch(fail);return;}
     if((a=hit('data-xlsx'))){r=row(a);S.download('xlsx',Object.assign({},r.state,{name:r.name}));return;}
     if((a=hit('data-copy'))){r=row(a);S.api('reports',{body:{name:r.name+' (copie)',state:r.state}}).then(function(){S.note('');S.toast('Copie créée');return load();}).catch(fail);return;}
     if((a=hit('data-kill'))){r=row(a);S.ask('Supprimer ce rapport ?','« '+r.name+' » sera supprimé définitivement.','Supprimer',true).then(function(y){
