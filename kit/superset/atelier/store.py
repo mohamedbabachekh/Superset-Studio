@@ -289,17 +289,24 @@ def to_contract(view: dict, connection: str | None = None) -> str:
             "thematique": view.get("thematique"),
             "audience": view.get("audience") or "clients",
         },
+        # EVERY COLUMN, HIDDEN ONES INCLUDED. Dropping them made a contract that looked complete and
+        # imported as a different view: a column hidden here came back visible there, which for a
+        # published view is a disclosure, not a cosmetic difference.
         "columns": [
             {k: v for k, v in {
                 "name": c.get("name"), "type": c.get("type"), "label": c.get("label"),
                 "decimals": c.get("decimals"), "unit": c.get("unit"), "scale": c.get("scale"),
                 "note": c.get("note"), "agg": c.get("aggs") or None,
+                "hidden": True if c.get("hidden") else None,
             }.items() if v not in (None, "", [])}
-            for c in view.get("columns", []) if not c.get("hidden")
+            for c in view.get("columns", [])
         ],
         "limits": {
             "max_rows": view.get("max_rows"),
             "deny_raw_over": view.get("deny_raw_over"),
+            # Whether the data may leave as a file is part of what was decided about this view, so it
+            # belongs in the file. The import used to force it back on.
+            "exportable": bool(view.get("exportable", True)),
         },
     }
     if sql:
@@ -383,6 +390,7 @@ def from_contract(text_in: str) -> list[dict]:
             "definition_sql": (doc.get("definition_sql") or "").strip() or None,
             "max_rows": limits.get("max_rows"),
             "deny_raw_over": limits.get("deny_raw_over"),
+            "exportable": limits.get("exportable"),
             "columns": [c for c in (cols or []) if isinstance(c, dict)],
         })
     return out

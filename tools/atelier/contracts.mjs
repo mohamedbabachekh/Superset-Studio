@@ -187,6 +187,66 @@ ok("analyste", "a view that is new here would arrive published",
      (back.split("\n").find(l => l.startsWith("  rows:")) || "(none)").trim());
 }
 
+// ── 3c. a contract is complete, or it is not a contract ──────────────────────────────────────────────
+// Three fields used to fall out of the file and be silently reinvented on the way back in: a hidden
+// column came back visible (a disclosure, not a cosmetic difference), an export that had been turned
+// off came back on, and a composition shipped with its own parts was refused because the parts had not
+// been written yet when its recipe was checked.
+console.log("\n— the file carries everything that was decided —");
+{
+  const doc = await (await A.get(`/api/published/${encodeURIComponent(VID)}/contract`)).text();
+  const v = ((await (await A.get("/api/published")).json()).views || []).find(x => x.view_id === VID);
+  ok("admin", "the contract states whether export is allowed", /^  exportable: /m.test(doc),
+     (doc.split("\n").find(l => l.includes("exportable")) || "(absent)").trim());
+
+  // hide a column, round-trip, and see it come back hidden
+  const cols = v.columns.map((c, i) => i === v.columns.length - 1 ? { ...c, hidden: true } : c);
+  r = await A.post("/api/published", { database_id: v.database_id, schema_name: v.schema_name,
+    object_name: v.object_name, columns: cols, max_rows: v.max_rows, label: v.label,
+    description: v.description, certified: v.certified, deny_raw_over: v.deny_raw_over,
+    row_estimate: v.row_estimate, audience: v.audience, exportable: false,
+    domaine: v.domaine, thematique: v.thematique });
+  ok("admin", "a column can be hidden and export turned off", r.status === 200, "HTTP " + r.status);
+  const hid = await (await A.get(`/api/published/${encodeURIComponent(VID)}/contract`)).text();
+  ok("admin", "the hidden column is in the file", /hidden: true/.test(hid));
+  ok("admin", "and « exportable: false » with it", /exportable: false/.test(hid));
+  await A.post("/api/published/import", { yaml: hid, replace: true });
+  const v2 = ((await (await A.get("/api/published")).json()).views || []).find(x => x.view_id === VID);
+  ok("admin", "importing keeps the column hidden",
+     v2.columns.filter(c => c.hidden).length === 1, JSON.stringify(v2.columns.filter(c => c.hidden).map(c => c.name)));
+  ok("admin", "and does not switch export back on", v2.exportable === false, String(v2.exportable));
+
+  // put the view back the way it was found
+  r = await A.post("/api/published", { database_id: v.database_id, schema_name: v.schema_name,
+    object_name: v.object_name, columns: v.columns, max_rows: v.max_rows, label: v.label,
+    description: v.description, certified: v.certified, deny_raw_over: v.deny_raw_over,
+    row_estimate: v.row_estimate, audience: v.audience, exportable: true,
+    domaine: v.domaine, thematique: v.thematique });
+  const v3 = ((await (await A.get("/api/published")).json()).views || []).find(x => x.view_id === VID);
+  ok("admin", "and the view is handed back as it was found",
+     v3.exportable === true && !v3.columns.some(c => c.hidden) && v3.deny_raw_over === v.deny_raw_over
+     && v3.description === v.description, "HTTP " + r.status);
+}
+
+// a bundle carrying a composition AND the views it joins, none of them published here
+{
+  const bundle = await (await A.get("/api/published/contracts")).text();
+  const docs = bundle.split(/^---$/m);
+  const part = docs.find(d => d.includes("object: v_qualite_region_jour"));
+  const comp = docs.find(d => /^compose:/m.test(d));
+  ok("admin", "the kit holds a composition to test with", !!comp && !!part,
+     comp ? (comp.split("\n").find(l => l.startsWith("  id:")) || "").trim() : "(none)");
+  if (comp && part) {
+    // the composition FIRST in the file, so only ordering can make it work
+    r = await A.post("/api/published/import", { yaml: comp + "\n---\n" + part,
+                                                dry_run: true, replace: true });
+    j = await r.json();
+    ok("admin", "a composition is planned after the parts it joins, whatever order the file is in",
+       j.ready.length === 2 && !j.refused.length,
+       JSON.stringify((j.refused[0] || {}).why || j.ready.map(x => x.view_id)));
+  }
+}
+
 // ── 4. a file that writes, or lies, is refused ───────────────────────────────────────────────────────
 console.log("\n— a contract is checked like anything else —");
 const bad = (name, yaml, hint) => ({ name, yaml, hint });

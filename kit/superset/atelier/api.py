@@ -1122,6 +1122,13 @@ def install(app) -> None:  # noqa: ANN001
         by_name = {d["name"]: d["id"] for d in sources.list_databases()}
         who = getattr(current_user, "username", "?")
         plan, refused = [], []
+        # PARTS BEFORE THE COMBINATION THAT JOINS THEM. A bundle that carries a composition together
+        # with the views it is built from used to be refused outright: recipes were checked against what
+        # was already stored, and the parts in the same file had not been written yet. Ordering is
+        # enough here because a composition may not join another composition — compose.check_recipe
+        # refuses that — so the graph is only ever one level deep.
+        records = sorted(records, key=lambda rec: 1 if rec.get("compose") else 0)
+        planned: dict[str, dict] = {}
         for rec in records:
             vid = f'{rec["schema_name"]}.{rec["object_name"]}'
             db_id = by_name.get(rec["connection"]) if rec.get("connection") else None
@@ -1148,9 +1155,14 @@ def install(app) -> None:  # noqa: ANN001
             if rec.get("compose"):
                 member = {}
                 for part in (rec["compose"].get("parts") or []):
-                    psrc = store.get_view(str(part.get("view") or ""), include_disabled=True)
+                    pid = str(part.get("view") or "")
+                    psrc = store.get_view(pid, include_disabled=True)
                     if psrc and may_see_view(psrc) and psrc.get("enabled"):
-                        member[psrc["view_id"]] = psrc
+                        member[pid] = psrc
+                    elif pid in planned:
+                        # a part this same file is about to create: it has passed every check above
+                        # already, and this importer is the one creating it
+                        member[pid] = planned[pid]
                 try:
                     recipe = compose.check_recipe(rec["compose"], member)
                 except Refused as exc:
@@ -1194,7 +1206,10 @@ def install(app) -> None:  # noqa: ANN001
                 "audience": audience,
                 "definition_sql": definition or ("" if not rec.get("definition_sql") else None),
                 "compose": recipe,
-                "exportable": True,
+                # Silence keeps, like every other field: a file that says nothing about export does not
+                # switch it back on for a view whose export was deliberately turned off.
+                "exportable": (bool(rec["exportable"]) if rec.get("exportable") is not None
+                               else (bool(known["exportable"]) if known else True)),
                 # A FILE DOES NOT DECIDE WHAT IS IN FRONT OF THE CLIENTS. A contract carries the
                 # definition, the presentation and the filing; whether the view is currently published
                 # is this instance's own decision, and a view withdrawn here stays withdrawn when its
@@ -1210,6 +1225,7 @@ def install(app) -> None:  # noqa: ANN001
                 if probe:
                     refused.append({"view_id": vid, "why": probe})
                     continue
+            planned[vid] = dict(record, view_id=vid, enabled=True)
             plan.append({"record": record, "view_id": vid, "replacing": bool(known),
                          "audience": audience, "asked": rec["audience"],
                          "enabled": record["enabled"]})
