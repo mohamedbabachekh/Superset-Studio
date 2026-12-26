@@ -1,0 +1,147 @@
+{#
+  LIRE UN RAPPORT — a report of several tables, one under the other, each with its own data.
+
+  Every table asks for its own rows when it comes near the screen, two at a time, and fails on its own:
+  a source that is down costs its tables and nobody else's. Tables that ask the same question share one
+  answer. The recipe (SQL) reaches the page only for the team that defines views.
+#}
+{% extends "superset/spa.html" %}
+{% import "superset/macros.html" as macros %}
+{% block title %}Rapport{% endblock %}
+{% block body %}
+{% include "sharpsight/_atelier_css.html" %}
+<style nonce="{{ macros.get_nonce() }}">
+  #ss-atelier .read { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 250px minmax(0, 1fr); }
+  #ss-atelier .toc { overflow: auto; border-right: 1px solid var(--line); background: var(--surface); padding: 12px 8px; }
+  #ss-atelier .toc .it { min-height: 30px; }
+  #ss-atelier .toc .it span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #ss-atelier .toc .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--border); flex: none; }
+  #ss-atelier .toc .dot.ok { background: var(--ok); }
+  #ss-atelier .toc .dot.run { background: var(--primary); }
+  #ss-atelier .toc .dot.bad { background: var(--err); }
+  #ss-atelier .sheets { overflow: auto; padding: 16px 20px; }
+  #ss-atelier .sheets .box { min-height: 130px; }
+  #ss-atelier .bh { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  #ss-atelier .bh h2 { font: 600 14px/1.3 var(--font); }
+  #ss-atelier .bb { max-height: 480px; overflow: auto; }
+  #ss-atelier .bb table.l th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
+  #ss-atelier .bb table.l td { padding: 6px 16px; white-space: nowrap; }
+  #ss-atelier .bb .msg { padding: 24px 16px; color: var(--muted); }
+  #ss-atelier .bb .msg.bad { color: var(--err); }
+  #ss-atelier .bn { padding: 8px 16px; border-top: 1px solid var(--line); font-size: 12px; color: var(--warn); }
+  #ss-atelier .bn ul { margin: 0; padding-left: 18px; }
+  #ss-atelier pre.sql { margin: 0; max-height: 50vh; overflow: auto; font: 400 12px/1.5 var(--mono); white-space: pre; }
+  @media (max-width: 900px) {
+    #ss-atelier .read { grid-template-columns: minmax(0, 1fr); }
+    #ss-atelier .toc { display: none; }
+  }
+</style>
+<div id="app" data-bootstrap="{{ bootstrap_data }}"></div>
+<main id="ss-atelier">
+  <header class="head"><a class="b ghost icon" href="/sharpsight/atelier/rapports/" aria-label="Retour aux rapports" title="Retour aux rapports"><svg class="ic"><use href="#i-left"/></svg></a>
+    <h1 id="name"></h1><span class="muted" id="where"></span><span class="grow"></span>
+    <button class="b" id="again"><svg class="ic"><use href="#i-redo"/></svg>Actualiser</button></header>
+  <div id="errbox"></div>
+  <div class="read"><nav class="toc" id="toc" aria-label="Tableaux du rapport"></nav><div class="sheets" id="sheets"></div></div>
+  <dialog id="dlg"></dialog><div class="toast" id="toast" role="status"></div>
+</main>
+{% include "sharpsight/_atelier_common.html" %}
+<script nonce="{{ macros.get_nonce() }}">
+(function(){
+  "use strict";
+  var S=window.SSA,$=S.$,esc=S.esc,ic=S.ic,SLUG={{ slug | tojson }},MAY_DEFINE={{ 'true' if may_define else 'false' }};
+  var AT_ONCE=2,PAGE=200,blocks=[],got=[],queue=[],busy=0,answers={},eye=null,round=0,rep={};
+
+  function ask(b){return {view:b.view,columns:b.columns.map(function(c){return {name:c.name,agg:c.agg};}),
+    filters:b.filters||[],sort:b.sort||[],limit:b.limit||10000};}
+  function dot(i,k){var d=document.querySelector('#toc [data-go="'+i+'"] .dot');if(d)d.className='dot '+k;}
+  function body(i){return document.querySelector('#b'+i+' .bb');}
+  function meta(i,t){var m=document.querySelector('#b'+i+' .m');if(m)m.textContent=t;}
+
+  function want(i){if(got[i]||blocks[i].problem)return;got[i]={wait:1};queue.push(i);next();}
+  function next(){while(busy<AT_ONCE&&queue.length)run(queue.shift());}
+  function run(i){
+    var b=blocks[i],q=ask(b),key=JSON.stringify(q),mine=round;busy++;dot(i,'run');
+    body(i).innerHTML='<div class="msg" role="status">Chargement…</div>';
+    (answers[key]=answers[key]||S.api('run',{body:q})).then(function(j){
+      if(mine!==round)return;
+      got[i]={j:j,shown:PAGE};dot(i,'ok');
+      meta(i,S.fmt(j.rows.length)+(j.rows.length>1?' lignes':' ligne')+' · '+S.fmt(j.ms/1000,1)+' s');draw(i);
+    }).catch(function(e){if(mine!==round)return;delete answers[key];got[i]={err:1};dot(i,'bad');meta(i,'');
+      body(i).innerHTML='<div class="msg bad" role="alert">'+esc(e.message)+'<br><br><button class="b small" data-retry="'+i+'">Réessayer</button></div>';
+    }).then(function(){busy--;next();});
+  }
+
+  // A cross-table is laid out here from the long rows the query returned.
+  function cross(b,j){
+    var at={};b.columns.forEach(function(c,n){at[c.name]=n;});
+    var lab={};b.columns.forEach(function(c){lab[c.name]=c.label||c.name;});
+    var p=b.pivot,cols=[],seen={},lines=[],by={};
+    j.rows.forEach(function(r){
+      var ck=p.cols.map(function(c){return r[at[c]];}),cs=JSON.stringify(ck);
+      if(!seen[cs]){seen[cs]=1;cols.push({k:cs,v:ck});}
+      var rk=p.rows.map(function(c){return r[at[c]];}),rs=JSON.stringify(rk);
+      if(!by[rs]){by[rs]={head:rk,cell:{}};lines.push(by[rs]);}
+      if(!by[rs].cell[cs])by[rs].cell[cs]=p.values.map(function(c){return r[at[c]];});
+    });
+    cols.sort(function(a,c){for(var n=0;n<a.v.length;n++){var x=a.v[n],y=c.v[n];if(x===y)continue;
+      return typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y),'fr',{numeric:true});}return 0;});
+    var heads=p.rows.map(function(c){return lab[c];});
+    cols.forEach(function(c){p.values.forEach(function(v){heads.push(c.v.map(show).join(' · ')+(p.values.length>1?' · '+lab[v]:''));});});
+    return {heads:heads,rows:lines.map(function(l){var out=l.head.slice();
+      cols.forEach(function(c){var v=l.cell[c.k];p.values.forEach(function(_,n){out.push(v?v[n]:null);});});return out;})};
+  }
+  function show(v,dec){
+    if(v===null||v===undefined)return '';
+    if(typeof v==='number')return S.fmt(v,dec===undefined?(Number.isInteger(v)?0:2):dec);
+    var d=/^(\d{4})-(\d\d)-(\d\d)(?:T(\d\d):(\d\d):\d\d)?$/.exec(v);
+    return d?d[3]+'/'+d[2]+'/'+d[1]+(d[4]&&d[4]+d[5]!=='0000'?' '+d[4]+':'+d[5]:''):String(v);
+  }
+  function draw(i){
+    var b=blocks[i],g=got[i],j=g.j;
+    if(!j.rows.length){body(i).innerHTML='<div class="msg">Aucune ligne pour cette période.</div>';return;}
+    var t=g.t=g.t||(b.pivot?cross(b,j):{heads:b.columns.map(function(c){return c.label||c.name;}),rows:j.rows});
+    var num=t.heads.map(function(_,n){return t.rows.some(function(r){return typeof r[n]==='number';});});
+    // one column, one number of decimals
+    var dec=num.map(function(is,n){return is&&t.rows.some(function(r){return typeof r[n]==='number'&&!Number.isInteger(r[n]);})?2:0;});
+    var left=t.rows.length-g.shown;
+    body(i).innerHTML='<table class="l"><thead><tr>'+t.heads.map(function(h,n){return '<th'+(num[n]?' class="num"':'')+'>'+esc(h)+'</th>';}).join('')
+      +'</tr></thead><tbody>'+t.rows.slice(0,g.shown).map(function(r){return '<tr>'+r.map(function(v,n){
+        return '<td'+(num[n]?' class="num"':'')+'>'+esc(show(v,dec[n]))+'</td>';}).join('')+'</tr>';}).join('')+'</tbody></table>'
+      +(left>0?'<div class="msg"><button class="b small" data-more="'+i+'">Afficher '+S.fmt(Math.min(left,PAGE))+' lignes de plus</button> sur '+S.fmt(left)+' restantes</div>':'')
+      +(j.truncated?'<div class="msg">Limité aux '+S.fmt(j.rows.length)+' premières lignes.</div>':'');
+  }
+
+  function layout(){
+    $('toc').innerHTML=blocks.map(function(b,i){return '<button class="it" data-go="'+i+'" title="'+esc(b.title)+'"><i class="dot'+(b.problem?' bad':'')+'"></i><span>'+esc(b.title)+'</span></button>';}).join('');
+    $('sheets').innerHTML=blocks.map(function(b,i){
+      return '<section class="box" id="b'+i+'" data-i="'+i+'"><div class="bh"><h2>'+esc(b.title)+'</h2>'
+        +(b.source?'<span class="tag">'+esc(b.source)+'</span>':'')+'<span class="muted m"></span><span class="grow"></span>'
+        +(b.sql?'<button class="b ghost small icon" data-sql="'+i+'" aria-label="Voir la requête" title="Voir la requête">'+ic('code')+'</button>':'')
+        +(b.exportable&&!b.problem?'<button class="b ghost small" data-xlsx="'+i+'">'+ic('down')+'Excel</button>':'')+'</div>'
+        +'<div class="bb">'+(b.problem?'<div class="msg bad">'+esc(b.problem)+'</div>':'<div class="msg">En attente</div>')+'</div>'
+        +(MAY_DEFINE&&(b.notes||[]).length?'<details class="bn"><summary>'+b.notes.length+(b.notes.length>1?' écarts':' écart')+' avec le rapport d’origine</summary><ul>'
+          +b.notes.map(function(n){return '<li>'+esc(n)+'</li>';}).join('')+'</ul></details>':'')+'</section>';}).join('');
+    if(eye)eye.disconnect();
+    eye=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){eye.unobserve(e.target);want(+e.target.dataset.i);}});},
+      {root:$('sheets'),rootMargin:'300px'});
+    document.querySelectorAll('#sheets .box').forEach(function(x){eye.observe(x);});
+  }
+  $('ss-atelier').addEventListener('click',function(e){
+    function hit(a){var x=e.target.closest('['+a+']');return x?+x.getAttribute(a):null;}
+    var i;
+    if(e.target.closest('#again')){round++;got=[];queue=[];answers={};layout();return;}
+    if((i=hit('data-go'))!==null){$('b'+i).scrollIntoView({block:'start'});return;}
+    if((i=hit('data-retry'))!==null){got[i]=null;want(i);return;}
+    if((i=hit('data-more'))!==null){got[i].shown+=PAGE;draw(i);return;}
+    if((i=hit('data-sql'))!==null){S.askRich('<h2>'+esc(blocks[i].title)+'</h2><pre class="sql">'+esc(blocks[i].sql)+'</pre>',null);return;}
+    if((i=hit('data-xlsx'))!==null){S.download('xlsx',Object.assign(ask(blocks[i]),{name:rep.name+' - '+blocks[i].title}));}
+  });
+  S.api('reports/'+encodeURIComponent(SLUG)).then(function(j){
+    if(!j.multi){location.replace(S.ROOT+'/?rapport='+encodeURIComponent(SLUG));return;}
+    rep=j;blocks=j.state.blocks||[];$('name').textContent=j.name;document.title=j.name;
+    $('where').textContent=(j.folder||'').split('/').join(' › ');layout();
+  }).catch(function(e){S.note('err',e.message);});
+})();
+</script>
+{% endblock %}

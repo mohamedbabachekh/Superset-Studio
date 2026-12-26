@@ -27,7 +27,10 @@ from .compiler import (
     HARD_MAX_ROWS,
     HARD_TIMEOUT_MS,
     Refused,
+    IMPORTED_MAX_SQL,
     check_definition,
+    hoist_tsql,
+    is_imported,
     compile_query,
     compile_totals,
     compile_values,
@@ -39,7 +42,20 @@ log = logging.getLogger("sharpsight.atelier")
 
 #: What the database said → what the person reading the screen needs to know. A client cannot act on
 #: "see the log", and an administrator cannot act on a message the client never reported.
+UNREACHABLE = "La base de données ne répond pas : elle est arrêtée ou injoignable depuis ce serveur."
+
+#: A source that does not answer holds a worker until its connection attempt gives up, and a report asks
+#: it once per table: a single outage slowed every page for everybody (2026-12-26, the reports list went
+#: from 2 s to 8 s). So a failure to connect is remembered for a moment and the next tables are told at once.
+DOWN_FOR = 20
+_down: dict[int, float] = {}
+
 _DB_REASONS = (
+    ("dpy-6005", UNREACHABLE),
+    ("dpy-6001", UNREACHABLE),
+    ("unable to connect: adaptive server", UNREACHABLE),
+    ("could not translate host name", UNREACHABLE),
+    ("name or service not known", UNREACHABLE),
     ("permission denied", "Ces données ne sont pas accessibles : la connexion n’a pas le droit de les lire. "
                           "Contactez votre administrateur."),
     ("does not exist", "Ces données n’existent plus dans la source. Contactez votre administrateur."),
@@ -48,8 +64,8 @@ _DB_REASONS = (
                          "Contactez votre administrateur."),
     ("timeout", "La requête a dépassé 30 secondes. Ajoutez un filtre ou retirez des colonnes."),
     ("canceling statement", "La requête a dépassé 30 secondes. Ajoutez un filtre ou retirez des colonnes."),
-    ("could not connect", "La source est injoignable."),
-    ("connection refused", "La source est injoignable."),
+    ("could not connect", UNREACHABLE),
+    ("connection refused", UNREACHABLE),
     ("authentication failed", "La source refuse les identifiants enregistrés pour cette connexion."),
 )
 
@@ -169,6 +185,11 @@ def install(app) -> None:  # noqa: ANN001
             return True
         return (view.get("audience") or "clients") == "clients"
 
+    def may_see_all(view_ids: list, heads: dict | None = None) -> bool:
+        """A report of several tables opens only for somebody who may read every one of them."""
+        found = [(heads.get(v) if heads is not None else store.get_view(v)) for v in view_ids]
+        return bool(found) and all(v and v.get("enabled") and may_see_view(v) for v in found)
+
     def deny(message: str, status: int = 403):
         return jsonify({"error": message}), status
 
@@ -213,6 +234,16 @@ def install(app) -> None:  # noqa: ANN001
         return render_template("sharpsight/atelier_config.html", **spa_context(),
                                may_publish=may_publish(), may_define=may_define(),
                                may_release=may_release())
+
+    @bp.route("/lire/<slug>")
+    def page_read(slug: str):
+        """A report of several tables, to read. The page is empty until `/api/reports/<slug>` agrees."""
+        if not signed_in():
+            return redirect(f"{appbuilder.get_url_for_login}?next={request.path}")
+        if not may_read():
+            return render_template("sharpsight/atelier_closed.html", **spa_context()), 403
+        return render_template("sharpsight/atelier_lire.html", **spa_context(), slug=slug,
+                               may_define=may_define())
 
     @bp.route("/rapports/")
     def page_reports():
@@ -390,6 +421,8 @@ def install(app) -> None:  # noqa: ANN001
                 "parts": out["parts"] if may_publish() else None,
             })
 
+        if _down.get(view["database_id"], 0) > time.time():
+            return jsonify({"error": UNREACHABLE}), 503
         try:
             with _open(view) as engine:
                 compiled = compile_query(view, engine, columns, filters, body.get("sort"),
@@ -413,7 +446,11 @@ def install(app) -> None:  # noqa: ANN001
             return jsonify({"error": exc.message}), exc.status
         except Exception as exc:  # noqa: BLE001 — never a stack trace in the browser
             log.warning("atelier: run failed on %s: %s", view["view_id"], exc)
-            return jsonify({"error": explain(exc)}), 500
+            why = explain(exc)
+            if why is UNREACHABLE:
+                _down[view["database_id"]] = time.time() + DOWN_FOR
+                return jsonify({"error": why}), 503
+            return jsonify({"error": why}), 500
 
         who = getattr(current_user, "username", "?")
         log.info("atelier: %s ran %s — %d cols, %d rows, %d ms",
@@ -550,6 +587,23 @@ def install(app) -> None:  # noqa: ANN001
         if stop:
             return stop
         who = getattr(current_user, "username", "?")
+        if request.method == "GET" and request.args.get("light"):
+            heads, kinds, out = store.view_heads(), sources.kinds(), []
+            for r in store.report_heads():
+                r["mine"] = r["owner"] == who
+                if not r["mine"] and not may_publish():
+                    if not r["shared"] or not may_see_all(r["views"], heads):
+                        continue
+                v = heads.get(r["view_id"]) or {}
+                live = [x for x in r["views"] if (heads.get(x) or {}).get("enabled")]
+                r["may_change"] = r["mine"] or may_publish()
+                r["view_label"], r["domaine"], r["thematique"] = v.get("label"), v.get("domaine"), v.get("thematique")
+                r["kind"] = " + ".join(sorted({kinds.get(heads[x]["database_id"]) or "?" for x in r["views"] if x in heads}))
+                r["published"] = bool(live) or r["multi"]
+                r["exportable"] = v.get("exportable", True)
+                r.pop("views")
+                out.append(r)
+            return jsonify({"reports": out, "may_share": may_define()})
         if request.method == "GET":
             everyone = request.args.get("scope") == "all" and may_publish()
             if everyone:
@@ -564,6 +618,8 @@ def install(app) -> None:  # noqa: ANN001
             kinds = sources.kinds()
             out = []
             for r in reports:
+                if r["multi"]:              # this answer feeds the one-table builder, which cannot open it
+                    continue
                 v = views.get(r["view_id"]) or {}
                 if r["owner"] != who and not may_see_view(v):
                     continue
@@ -580,6 +636,9 @@ def install(app) -> None:  # noqa: ANN001
 
         body = request.get_json(silent=True) or {}
         state = body.get("state") or {}
+        before = store.get_report_any(body.get("slug")) if body.get("slug") else None
+        if before and before["multi"]:
+            return deny("Ce rapport contient plusieurs tableaux : l’enregistrer ici effacerait les autres.", 409)
         view = store.get_view(state.get("view") or "")
         if not may_see_view(view):
             view = None
@@ -646,13 +705,26 @@ def install(app) -> None:  # noqa: ANN001
             # was shared, and only then noticing the view is off-limits, still gave away the recipe —
             # the columns, the filters, the relation somebody chose — to a client who may not see it.
             candidate = store.get_report_any(slug)
-            if (candidate and candidate.get("shared")
-                    and may_see_view(store.get_view(candidate["view_id"]))):
+            if candidate and candidate.get("shared") and may_see_all(candidate["views"]):
                 report = candidate
         if not report:
             return deny("Rapport introuvable.", 404)
         report["mine"] = report["owner"] == who
         report["may_change"] = report["owner"] == who or may_publish()
+
+        if report["multi"]:
+            kinds = sources.kinds()
+            for b in report["state"].get("blocks") or []:
+                v = store.get_view(b["view"]) if b.get("view") else None
+                if b.get("view") and not may_see_view(v):
+                    b["problem"], v = "Ces données ne sont plus publiées.", None
+                b["source"] = kinds.get(v["database_id"]) if v else None
+                b["exportable"] = bool(v and v.get("exportable", True))
+                if v and may_define():
+                    b["sql"] = v.get("definition_sql")
+                elif not may_define():
+                    b.pop("sql", None)
+            return jsonify(report)
 
         # Re-check it against what is published TODAY, and say so plainly rather than failing later.
         # This is the answer to "withdrawing a view silently breaks the reports built on it".
@@ -749,7 +821,8 @@ def install(app) -> None:  # noqa: ANN001
             for part in ((view.get("compose") or {}).get("parts") or []):
                 take(str(part.get("view") or ""))
 
-        take(report.get("view_id") or "")
+        for view_id in report["views"]:
+            take(view_id)
         # parts before the combination, so the file imports in the order it is written
         return list(reversed(out))
 
@@ -772,7 +845,7 @@ def install(app) -> None:  # noqa: ANN001
         who = getattr(current_user, "username", "?")
         if report["owner"] == who or may_release():
             return True
-        return bool(report.get("shared")) and bool(may_see_view(store.get_view(report["view_id"])))
+        return bool(report.get("shared")) and may_see_all(report["views"])
 
     @bp.route("/api/reports/<slug>/bundle")
     def api_report_bundle(slug: str):
@@ -838,8 +911,48 @@ def install(app) -> None:  # noqa: ANN001
                                                                       include_disabled=True) or {})
 
         rplan, rrefused = [], []
+
+        def check_blocks(rec) -> str | None:
+            """Every table of a several-table report, compiled the way a run compiles it."""
+            for b in rec["state"]["blocks"]:
+                if not b.get("view"):
+                    continue
+                v = store.get_view(b["view"]) or planned.get(b["view"])
+                if not v:
+                    return f"« {b['title']} » : la vue « {b['view']} » n’est ni ici ni dans le fichier."
+                if not may_see_view(v):
+                    return f"« {b['title']} » : vous n’avez pas accès à « {b['view']} »."
+                try:
+                    if compose.is_composed(v):
+                        continue
+                    database = sources.get_database(v["database_id"])
+                    if database is None:
+                        raise Refused("La connexion de cette vue n’existe plus.", 400)
+                    with sources.engine_for(database) as engine:
+                        compile_query(dict(v, view_id=b["view"]), engine, b["columns"], b["filters"],
+                                      b["sort"], b["limit"])
+                except Refused as exc:
+                    return f"« {b['title']} » : {exc.message}"
+                except Exception as exc:  # noqa: BLE001
+                    return f"« {b['title']} » : {explain(exc)}"
+            return None
+
         for rec in read["reports"]:
             vid = rec["view_id"]
+            if rec["state"].get("blocks"):
+                why = check_blocks(rec)
+                mine = store.get_report_any(rec["slug"]) if rec.get("slug") else None
+                if not why and mine and not replace:
+                    why = "Ce rapport existe déjà. Cochez « Remplacer »."
+                if not why and mine and mine["owner"] != who and not may_release():
+                    why = "Ce rapport appartient à quelqu’un d’autre."
+                if why:
+                    rrefused.append({"view_id": rec["name"], "why": why})
+                    continue
+                rplan.append({"record": rec, "replacing": bool(mine), "owner": mine["owner"] if mine else who,
+                              "shared": bool(mine["shared"]) if mine else False, "name": rec["name"],
+                              "data": f"{len(rec['state']['blocks'])} tableaux"})
+                continue
             view = store.get_view(vid) or (planned.get(vid) if planned.get(vid) else None)
             if not view:
                 known = store.get_view(vid, include_disabled=True)
@@ -922,6 +1035,87 @@ def install(app) -> None:  # noqa: ANN001
             "imported": done_reports,
             "imported_views": done_views,
         })
+
+    # ── carrying SSRS reports over ─────────────────────────────────────────────────────────────────────
+    def _check_imported(sql: str, database_id) -> str:
+        """The check every definition goes through. CEM is asked as Hive, whose rules its names follow
+        (`2g_drop_rate` starts with a digit); the length allowed is the longest report's."""
+        backend = getattr(sources.get_database(int(database_id)), "backend", None) or "postgresql"
+        return check_definition(sql, "hive" if backend == "yacht" else backend, IMPORTED_MAX_SQL)
+
+    @bp.route("/api/rdl/connections", methods=["POST"])
+    def api_rdl_connections():
+        """The connections an RDL source can be tied to, and the choice made last time for each."""
+        if not may_publish():
+            return deny("Réservé aux administrateurs.")
+        return jsonify({"databases": sources.list_databases(), "last": store.last_rdl_sources()})
+
+    @bp.route("/api/rdl/import", methods=["POST"])
+    def api_rdl_import():
+        """A few RDL files. The browser sends the folder in small batches, because checking 1 800 queries
+        takes minutes and no request should. Nothing is sent to a source: this reads files and writes our
+        own two tables. Everything arrives private to the importer, on views only the team can read."""
+        if not may_publish():
+            return deny("Réservé aux administrateurs.")
+        from . import rdl
+
+        body = request.get_json(silent=True) or {}
+        files, mapping = body.get("files") or [], {}
+        if not isinstance(files, list) or len(files) > 25:
+            return deny("25 fichiers au maximum par envoi.", 400)
+        for key, value in (body.get("sources") or {}).items():
+            if value and sources.get_database(int(value)) is not None:
+                mapping[str(key)] = int(value)
+        who, out = getattr(current_user, "username", "?"), []
+        for f in files:
+            path = str(f.get("path") or "")
+            try:
+                r = rdl.parse(str(f.get("xml") or "").lstrip("\ufeff").encode("utf-8"), path)
+            except Refused as exc:
+                out.append({"path": path, "status": "refused", "why": exc.message})
+                continue
+            used = {d["source"]: mapping.get(d["source"]) for d in r["datasets"].values()}
+            stamp = f"{rdl.VERSION}:{r['sha']}:{json.dumps(used, sort_keys=True)}"
+            known = store.get_report_any(r["slug"])
+            if known and (known.get("origin") or {}).get("stamp") == stamp:
+                out.append({"path": path, "slug": r["slug"], "status": known["origin"]["status"], "unchanged": True})
+                continue
+            ready = {}
+            for name in dict.fromkeys(b["dataset"] for b in r["blocks"]):
+                d, vid = r["datasets"][name], None
+                db_id = mapping.get(d["source"])
+                if not d["problem"] and not db_id:
+                    d["problem"] = f"La source « {d['source']} » n’est reliée à aucune connexion."
+                if not d["problem"]:
+                    vid = rdl.view_id(db_id, d["sql"])
+                    try:
+                        if not store.get_view(vid, include_disabled=True):
+                            _check_imported(d["sql"], db_id)
+                            if _backend_of(db_id) == "mssql":
+                                hoist_tsql(d["sql"].strip().rstrip(";"))
+                    except Refused as exc:
+                        d["problem"] = exc.message
+                if not d["problem"]:
+                    store.put_imported_view({"view_id": vid, "database_id": db_id, "sql": d["sql"].strip(),
+                                             "label": f"{r['name']} · {name}", "columns": d["columns"],
+                                             "domaine": r["folder"].split("/")[0] or None}, who)
+                    ready[name] = vid
+            blocks = []
+            for b in r["blocks"]:
+                d = r["datasets"][b["dataset"]]
+                blocks.append({"title": b["title"], "view": ready.get(b["dataset"]), "columns": b["columns"],
+                               "filters": [], "sort": [], "limit": rdl.BLOCK_LIMIT, "pivot": b["pivot"],
+                               "notes": b["notes"], "problem": d["problem"],
+                               **({} if ready.get(b["dataset"]) else {"sql": d["sql"]})})
+            status = rdl.status_of(blocks, r["notes"])
+            bad = [b for b in blocks if b["problem"]]
+            store.put_imported_report(r["slug"], r["name"], who, {"blocks": blocks}, r["folder"], {
+                "from": "rdl", "path": r["path"], "stamp": stamp, "status": status, "notes": r["notes"],
+                "tables": len(blocks), "problems": len(bad), "sources": used})
+            out.append({"path": path, "slug": r["slug"], "status": status,
+                        "why": bad[0]["problem"] if bad else None})
+        log.info("atelier: %s imported %d RDL file(s)", who, len(out))
+        return jsonify({"files": out})
 
     # ── defining: what the analytics team publishes ────────────────────────────────────────────────────
     @bp.route("/api/sources")
@@ -1401,7 +1595,8 @@ def install(app) -> None:  # noqa: ANN001
             definition = None
             if rec.get("definition_sql"):
                 try:
-                    definition = check_definition(rec["definition_sql"], _backend_of(db_id))
+                    definition = (_check_imported(rec["definition_sql"], db_id) if is_imported(rec)
+                                  else check_definition(rec["definition_sql"], _backend_of(db_id)))
                 except Refused as exc:
                     refused.append({"view_id": vid, "why": str(exc)})
                     continue

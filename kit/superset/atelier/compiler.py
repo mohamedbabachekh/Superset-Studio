@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 log = logging.getLogger("sharpsight.atelier")
 
@@ -46,6 +47,15 @@ HARD_MAX_ROWS = 10000      # policies.yaml: sql.max_rows; wins over anything a v
 HARD_TIMEOUT_MS = 30000
 MAX_IN_VALUES = 200        # a filter, not a smuggled table
 MAX_COLUMNS = 25
+IMPORTED_MAX_COLUMNS = 250     # a table carried over from SSRS is as wide as its author made it
+MAX_SQL = 20000
+IMPORTED_MAX_SQL = 100000      # the longest query among the 756 reports is 77 533 characters
+
+
+def is_imported(view) -> bool:
+    """A view that carries one RDL's query. The name says it, so it survives an export and an import;
+    it is kept out of the catalogue, and it runs as the report ran it (see `compile_query`)."""
+    return str((view or {}).get("view_id") or "").startswith("rdl.q_")
 
 
 class Refused(Exception):
@@ -182,6 +192,52 @@ def as_text(engine, expr: str) -> str:
     return f"cast({expr} as varchar)"
 
 
+def escape_binds(sql: str) -> str:
+    """`'HH:00'` in a definition is text, and SQLAlchemy reads `:00` as a parameter nobody supplied. A
+    definition never takes a parameter, so every colon that looks like one is escaped."""
+    return re.sub(r"(?<![:\w\\]):(?=\w+(?!:))", r"\\:", sql)
+
+
+@lru_cache(maxsize=512)
+def hoist_tsql(sql: str) -> tuple[str, str, tuple]:
+    """SQL Server refuses a derived table that starts with WITH or ends with ORDER BY, and most of the
+    reports written for it do one or the other. The WITH goes in front of our own select; the ORDER BY is
+    lifted out and handed back as (column, direction), to be applied outside. An ORDER BY that decides
+    WHICH rows come back (TOP, OFFSET) is legal where it is and stays."""
+    import sqlglot
+    from sqlglot import exp
+
+    try:
+        tree = sqlglot.parse_one(sql, read="tsql")
+    except Exception as exc:  # noqa: BLE001
+        raise Refused("Cette requête SQL Server ne peut pas être reprise telle quelle.") from exc
+    if not isinstance(tree, exp.Query):
+        raise Refused("Cette requête commence par une affectation (SET, DECLARE). Elle est à réécrire en un seul SELECT.")
+    names = {str(s.alias_or_name).lower(): s.alias_or_name for s in tree.selects}
+    order = tree.args.get("order")
+    lifted = []
+    if order is not None and not tree.args.get("limit") and not tree.args.get("offset"):
+        by_place = [s.alias_or_name for s in tree.selects]
+        for item in order.expressions:
+            key = item.this
+            if isinstance(key, exp.Literal) and key.is_int and 0 < int(key.this) <= len(by_place):
+                name = by_place[int(key.this) - 1]
+            else:
+                name = names.get(str(key.name).lower()) if isinstance(key, exp.Column) else None
+            if name:
+                lifted.append((name, "desc" if item.args.get("desc") else "asc"))
+        tree.set("order", None)
+    with_key = "with_" if tree.args.get("with_") else "with"
+    ctes = tree.args.get(with_key)
+    prefix = ""
+    if ctes is not None:
+        prefix = ctes.sql(dialect="tsql") + "\n"
+        tree.set(with_key, None)
+    if not prefix and order is None:
+        return "", sql, ()                       # nothing to move: the author's own text, untouched
+    return prefix, tree.sql(dialect="tsql"), tuple(lifted)
+
+
 def relation_of(view: dict, engine) -> str:
     """What a query reads FROM: a quoted schema.object, or an analyst's SELECT as a derived table.
 
@@ -195,7 +251,7 @@ def relation_of(view: dict, engine) -> str:
     if sql:
         # Oracle has no AS before a table alias: `(...) as t` is ORA-00933. Every other backend here
         # accepts the bare alias too, so the bare one is what we write everywhere.
-        return f"(\n{sql}\n) ss_src"
+        return f"(\n{escape_binds(sql)}\n) ss_src"
     return f'{sources.quote(engine, view["schema_name"])}.{sources.quote(engine, view["object_name"])}'
 
 
@@ -206,7 +262,7 @@ def relation_of(view: dict, engine) -> str:
 _SELECT_INTO = re.compile(r"(?is)\bselect\b(?:(?!\bfrom\b).)*?\binto\b")
 
 
-def check_definition(sql: str, backend: str = "postgresql") -> str:
+def check_definition(sql: str, backend: str = "postgresql", max_length: int = MAX_SQL) -> str:
     """Accept one read-only statement, or say why not.
 
     The check is Superset's own parser, not a regular expression of ours: it is the thing that already
@@ -217,8 +273,8 @@ def check_definition(sql: str, backend: str = "postgresql") -> str:
     sql = (sql or "").strip().rstrip(";").strip()
     if not sql:
         raise Refused("Écrivez une requête SELECT.")
-    if len(sql) > 20000:
-        raise Refused("Cette requête est trop longue (20 000 caractères au maximum).")
+    if len(sql) > max_length:
+        raise Refused(f"Cette requête est trop longue ({max_length:,} caractères au maximum).".replace(",", "\u202f"))
     try:
         from superset.sql.parse import SQLScript
     except Exception as exc:  # noqa: BLE001
@@ -279,10 +335,16 @@ def compile_query(view: dict, engine, columns: list, filters: list, sort=None, l
     catalog = _catalog(view)
     if not columns:
         raise Refused("Aucune colonne choisie.")
-    if len(columns) > MAX_COLUMNS:
-        raise Refused(f"{MAX_COLUMNS} colonnes au maximum dans un rapport.")
+    imported = is_imported(view)
+    widest = IMPORTED_MAX_COLUMNS if imported else MAX_COLUMNS
+    if len(columns) > widest:
+        raise Refused(f"{widest} colonnes au maximum dans un rapport.")
 
-    relation = relation_of(view, engine)
+    relation, prefix, own_order = relation_of(view, engine), "", []
+    if imported and getattr(engine.dialect, "name", "") == "mssql":
+        prefix, body, own_order = hoist_tsql((view.get("definition_sql") or "").strip().rstrip(";"))
+        relation = f"(\n{escape_binds(body)}\n) ss_src"
+        prefix = escape_binds(prefix)
 
     select, group, seen = [], [], set()
     measures, dimensions = [], []
@@ -313,7 +375,9 @@ def compile_query(view: dict, engine, columns: list, filters: list, sort=None, l
     # Text and date columns alone are asked for as a list of values ("which regions?"), so they are grouped
     # too: without it, one column over a daily view comes back as thousands of identical rows.
     raw_numbers = any(catalog[n].get("type") == "number" for _i, n in dimensions)
-    grouped = bool(measures) or not raw_numbers
+    # An imported query already returns the lines its author wanted, in the order they wanted them:
+    # folding them together or sorting them again would show a different report.
+    grouped = bool(measures) or (not raw_numbers and not imported)
     where, params, expanding = _where(view, engine, catalog, filters)
 
     # A detailed extract over a very large relation is a full scan, asked for politely through a supported
@@ -336,7 +400,7 @@ def compile_query(view: dict, engine, columns: list, filters: list, sort=None, l
     backend = getattr(engine.dialect, "name", "postgresql")
     top, tail = _row_limit(backend, cap + 1)      # one more than shown: the only way to KNOW it was cut
 
-    sql = f"select {top}\n  " + ",\n  ".join(select) + f"\nfrom {relation}"
+    sql = f"{prefix}select {top}\n  " + ",\n  ".join(select) + f"\nfrom {relation}"
     if where:
         sql += "\nwhere " + "\n  and ".join(where)
     if grouped and group:
@@ -348,8 +412,12 @@ def compile_query(view: dict, engine, columns: list, filters: list, sort=None, l
             continue
         direction = "desc" if str(s.get("dir", "asc")).lower() == "desc" else "asc"
         orders.append(f"{sources.quote(engine, s['name'])} {direction}")
+    if not orders and not measures:
+        orders = [f"{sources.quote(engine, n)} {d}" for n, d in own_order if n in seen]
     if orders:
         sql += "\norder by " + ", ".join(orders)
+    elif imported and not measures:
+        pass
     elif group and (grouped or estimate):
         # "The first 1 000 rows" means nothing without an order: left to itself the database returns them
         # shuffled, and differently each time. Follow the columns as the reader laid them out. A detailed

@@ -13,6 +13,22 @@
 {% block title %}Rapports{% endblock %}
 {% block body %}
 {% include "sharpsight/_atelier_css.html" %}
+<style nonce="{{ macros.get_nonce() }}">
+  #ss-atelier .split { flex: 1 1 auto; display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 16px; align-items: start; }
+  #ss-atelier .split.flat { grid-template-columns: minmax(0, 1fr); }
+  #ss-atelier .split > .box { margin: 0; min-width: 0; overflow-x: auto; }
+  #ss-atelier #tree { padding: 6px; }
+  #ss-atelier #tree .it span { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+  #ss-atelier #tree .it small { font-variant-numeric: tabular-nums; }
+  #ss-atelier #tree .it.on { background: var(--tint); color: var(--primary); font-weight: 500; }
+  #ss-atelier .pager { display: flex; align-items: center; gap: 8px; justify-content: flex-end; padding: 10px 16px; border-top: 1px solid var(--line); }
+  #ss-atelier .maps { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 8px 12px; align-items: center; max-height: 46vh; overflow: auto; }
+  #ss-atelier .maps code { overflow-wrap: anywhere; font: 400 12px/1.4 var(--mono); }
+  #ss-atelier progress { width: 100%; height: 8px; accent-color: var(--primary); }
+  @media (max-width: 900px) {
+    #ss-atelier .split { grid-template-columns: minmax(0, 1fr); }
+  }
+</style>
 <div id="app" data-bootstrap="{{ bootstrap_data }}"></div>
 
 <main id="ss-atelier">
@@ -21,6 +37,8 @@
     <button class="b ghost" id="b-exp" disabled></button>
     <button class="b ghost" id="b-imp"><svg class="ic"><use href="#i-up"/></svg>Importer</button>
     <input type="file" id="pick" accept=".yaml,.yml,.txt" hidden>
+    {% if may_publish %}<button class="b ghost" id="b-rdl"><svg class="ic"><use href="#i-folder"/></svg>Importer des RDL</button>
+    <input type="file" id="pick-rdl" webkitdirectory multiple hidden>{% endif %}
     {% endif %}
     <a class="b main" href="/sharpsight/atelier/"><svg class="ic"><use href="#i-plus"/></svg>Nouveau rapport</a></header>
   <div id="errbox"></div>
@@ -33,10 +51,13 @@
       <select class="in" id="f-dom" style="width:165px" aria-label="Domaine"></select>
       <select class="in" id="f-the" style="width:190px" aria-label="Thématique"></select>
       <select class="in" id="f-kind" style="width:140px" aria-label="Type de base"></select>
+      <select class="in" id="f-st" style="width:170px" aria-label="État de la reprise" hidden>
+        <option value="">Tous les états</option><option value="ok">Repris</option>
+        <option value="warn">Repris avec écarts</option><option value="blocked">À reprendre</option></select>
       {% if may_publish %}<select class="in" id="f-who" style="width:185px" aria-label="Propriétaire"></select>{% endif %}
       <span class="grow"></span><span class="muted" id="n" role="status"></span>
     </div>
-    <div class="box fill" id="list"></div>
+    <div class="split flat" id="split"><nav class="box" id="tree" aria-label="Dossiers" hidden></nav><div class="box" id="list"></div></div>
   </div></div>
   <dialog id="dlg"></dialog>
   <div class="toast" id="toast" role="status"></div>
@@ -48,8 +69,9 @@
   "use strict";
   var S=window.SSA,$=S.$,esc=S.esc,ic=S.ic,ALL=!!$('f-who');
   var MAY_DEFINE={{ 'true' if may_define else 'false' }};
-  var rows=[],by='updated_at',dir=-1,MAY_SHARE=false,picked={};
+  var rows=[],by='updated_at',dir=-1,PAGE=50,page=0,at='',MAY_SHARE=false,picked={};
   function fail(e){S.note('err',e.message);}
+  function full(slug){return S.api('reports/'+encodeURIComponent(slug));}
   function data(r){return S.nice(r.view_label,r.view_id);}
   function when(s){if(!s)return '—';var d=new Date(s.replace(' ','T')+'Z');
     return isNaN(d)?s:d.toLocaleDateString('fr-FR')+' à '+d.toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});}
@@ -59,9 +81,9 @@
       .sort(function(a,b){return a[1].localeCompare(b[1],'fr');}).map(function(p){return '<option value="'+esc(p[0])+'">'+esc(p[1])+'</option>';}).join('');
     e.value=seen[was]?was:'';}
 
-  function load(){return S.api('reports?scope=all').then(function(j){rows=j.reports;MAY_SHARE=!!j.may_share;
+  function load(){return S.api('reports?scope=all&light=1').then(function(j){rows=j.reports;MAY_SHARE=!!j.may_share;
     var tags=[];rows.forEach(function(r){(r.tags||[]).forEach(function(t){tags.push([t,t]);});});
-    options('f-view','Toutes les données',rows.map(function(r){return [r.view_id,data(r)];}));
+    options('f-view','Toutes les données',rows.filter(function(r){return !r.multi;}).map(function(r){return [r.view_id,data(r)];}));
     options('f-tag','Toutes les étiquettes',tags);
     options('f-dom','Tous les domaines',rows.filter(function(r){return r.domaine;}).map(function(r){return [r.domaine,r.domaine];}));
     options('f-the','Toutes les thématiques',rows.filter(function(r){return r.thematique;}).map(function(r){return [r.thematique,r.thematique];}));
@@ -69,18 +91,38 @@
     options('f-who','Tous les propriétaires',rows.map(function(r){return [r.owner,r.mine?'Moi':r.owner];}));
     // A filter that offers one choice is no filter; it only takes up the row.
     ['f-tag','f-dom','f-the','f-kind'].forEach(function(id){$(id).hidden=$(id).options.length<3;});
+    $('f-st').hidden=!rows.some(function(r){return r.status;});
+    if(!rows.some(function(r){return under(r,at);}))at='';
     // a selection cannot outlive the rows it pointed at
     var live={};rows.forEach(function(r){if(picked[r.slug])live[r.slug]=1;});picked=live;
     draw();}).catch(fail);}
 
+  function under(r,f){return !f||r.folder===f||(r.folder||'').indexOf(f+'/')===0;}
+  // The folders a report was filed in. One level at a time, with what each holds.
+  function tree(all){
+    var any=rows.some(function(r){return r.folder;});
+    $('tree').hidden=!any;$('split').classList.toggle('flat',!any);if(!any)return;
+    var kids={},deep=at?at.split('/').length:0,up=at.split('/').slice(0,-1).join('/');
+    all.forEach(function(r){if(!r.folder||!under(r,at)||r.folder===at)return;
+      var k=r.folder.split('/').slice(0,deep+1).join('/');kids[k]=(kids[k]||0)+1;});
+    function it(f,l,n,c,i){return '<button class="it'+(c||'')+'" data-at="'+esc(f)+'">'+ic(i||'folder')+'<span>'+esc(l)+'</span><small>'+(n===''?'':S.fmt(n))+'</small></button>';}
+    $('tree').innerHTML=(at?it(up,up?up.split('/').pop():'Tous les rapports','','','left'):'')
+      +it(at,at?at.split('/').pop():'Tous les rapports',all.filter(function(r){return under(r,at);}).length,' on')
+      +Object.keys(kids).sort(function(a,b){return a.localeCompare(b,'fr',{numeric:true});}).map(function(k){return it(k,k.split('/').pop(),kids[k]);}).join('');
+  }
+
   function shown(){
     var q=$('q').value.trim().toLowerCase(),v=$('f-view').value,w=$('f-who')?$('f-who').value:'';
     var dm=$('f-dom').value,tm=$('f-the').value,kd=$('f-kind').value,tg=$('f-tag').value;
-    return rows.filter(function(r){
-      var hay=(r.name+' '+(r.description||'')+' '+(r.tags||[]).join(' ')).toLowerCase();
+    var sf=$('f-st').value;
+    var all=rows.filter(function(r){
+      if(sf&&r.status!==sf)return false;
+      var hay=(r.name+' '+(r.folder||'')+' '+(r.description||'')+' '+(r.tags||[]).join(' ')).toLowerCase();
       return (!q||hay.indexOf(q)>=0)&&(!v||r.view_id===v)&&(!w||r.owner===w)
         &&(!dm||r.domaine===dm)&&(!tm||r.thematique===tm)&&(!kd||r.kind===kd)
         &&(!tg||(r.tags||[]).indexOf(tg)>=0);});
+    tree(all);
+    return all.filter(function(r){return under(r,at);});
   }
 
   function count(){
@@ -96,29 +138,34 @@
     if(!out.length){$('list').innerHTML='<div class="blank">'+(rows.length?'<h2>Aucun rapport trouvé</h2><p>Modifiez la recherche ou les filtres.</p>'
       :'<h2>Aucun rapport enregistré</h2><p>Créez un rapport dans l’atelier, puis enregistrez-le.</p>')+'</div>';count();return;}
     function th(k,l){return '<th aria-sort="'+(by===k?(dir>0?'ascending':'descending'):'none')+'"><button class="sort" data-sort="'+k+'">'+l+(by===k?ic(dir>0?'up':'dn'):'')+'</button></th>';}
+    var total=out.length,last=Math.max(0,Math.ceil(total/PAGE)-1);page=Math.min(page,last);
     var every=out.every(function(r){return picked[r.slug];});
     $('list').innerHTML='<table class="l"><thead><tr>'
       +(MAY_DEFINE?'<th class="pick"><input type="checkbox" id="all" aria-label="Tout sélectionner"'+(every?' checked':'')+'></th>':'')
       +th('name','Nom')+th('data','Données')+(ALL?th('owner','Propriétaire'):'')
       +th('updated_by','Modifié par')+th('updated_at','Modifié le')+'<th></th></tr></thead><tbody>'
-      +out.map(function(r){var s=esc(r.slug),n=esc(r.name);
+      +out.slice(page*PAGE,(page+1)*PAGE).map(function(r){var s=esc(r.slug),n=esc(r.name);
         function act(a,i,l,off){return '<button class="b ghost small icon" data-'+a+'="'+s+'" aria-label="'+l+' '+n+'" title="'+l+'"'+(off?' disabled':'')+'>'+ic(i)+'</button>';}
         return '<tr'+(picked[r.slug]?' class="on"':'')+'>'
           +(MAY_DEFINE?'<td class="pick"><input type="checkbox" data-pick="'+s+'" aria-label="Sélectionner '+n+'"'+(picked[r.slug]?' checked':'')+'></td>':'')
-          +'<td>'+(r.published?'<a class="link" href="'+S.ROOT+'/?rapport='+encodeURIComponent(r.slug)+'">'+n+'</a>':n+' <span class="tag warn">Données retirées</span>')
+          +'<td>'+(r.published?'<a class="link" href="'+S.ROOT+(r.multi?'/lire/':'/?rapport=')+encodeURIComponent(r.slug)+'">'+n+'</a>':n+' <span class="tag warn">Données retirées</span>')
+          +(r.status==='blocked'?' <span class="tag warn">À reprendre</span>':r.problems?' <span class="tag warn">'+r.problems+' sur '+r.tables+' à reprendre</span>':r.status==='warn'?' <span class="tag">Avec écarts</span>':'')
           +(r.shared?' <span class="tag ok">Partagé</span>':'')+(!r.mine&&!ALL?' <span class="tag">de '+esc(r.owner)+'</span>':'')
           +(r.description?'<br><small class="muted">'+esc(r.description)+'</small>':'')
           +((r.tags||[]).length?'<br>'+r.tags.map(function(t){return '<button class="tag pick" data-tag="'+esc(t)+'" title="Filtrer sur cette étiquette">'+esc(t)+'</button>';}).join(' '):'')
-          +'</td><td>'+esc(data(r))+(r.domaine?'<br><small class="muted">'+esc(r.domaine)+(r.thematique?' · '+esc(r.thematique):'')+'</small>':'')
+          +'</td><td'+(r.multi?' style="white-space:nowrap"':'')+'>'+(r.multi?(r.tables?r.tables+(r.tables>1?' tableaux':' tableau'):'Plusieurs tableaux')+(r.kind?'<br><small class="muted">'+esc(r.kind)+'</small>':''):esc(data(r)))+(r.domaine&&!r.multi?'<br><small class="muted">'+esc(r.domaine)+(r.thematique?' · '+esc(r.thematique):'')+'</small>':'')
           +'</td>'+(ALL?'<td>'+who(r.owner,r.mine)+'</td>':'')
           +'<td>'+who(r.updated_by,r.updated_by===r.owner&&r.mine)+'</td>'
           +'<td>'+when(r.updated_at)+'</td><td style="text-align:right;white-space:nowrap">'
           +(MAY_SHARE&&r.may_change?'<button class="b ghost small icon'+(r.shared?' on':'')+'" data-share="'+s+'" aria-label="'+(r.shared?'Ne plus partager ':'Partager ')+n+'" title="'+(r.shared?'Ne plus partager':'Partager avec les lecteurs de ces données')+'">'+ic(r.shared?'eye':'share')+'</button>':'')
           +(r.may_change?act('prop','cog','Propriétés'):'')
           +(MAY_DEFINE?act('yaml','code','Exporter en YAML'):'')
-          +act('xlsx','down','Exporter en Excel',!r.published||!r.exportable)
-          +act('copy','copy','Dupliquer',!r.published)
-          +(r.may_change?act('kill','bin','Supprimer'):'')+'</td></tr>';}).join('')+'</tbody></table>';
+          +(r.multi?'':act('xlsx','down','Exporter en Excel',!r.published||!r.exportable)
+          +act('copy','copy','Dupliquer',!r.published))
+          +(r.may_change?act('kill','bin','Supprimer'):'')+'</td></tr>';}).join('')+'</tbody></table>'
+      +(last?'<div class="pager"><span class="muted">'+S.fmt(page*PAGE+1)+' à '+S.fmt(Math.min(total,(page+1)*PAGE))+' sur '+S.fmt(total)+'</span>'
+        +'<button class="b small icon" data-page="-1" aria-label="Page précédente"'+(page?'':' disabled')+'>'+ic('left')+'</button>'
+        +'<button class="b small icon" data-page="1" aria-label="Page suivante"'+(page<last?'':' disabled')+'>'+ic('right')+'</button></div>':'');
     count();
   }
 
@@ -192,6 +239,60 @@
     }).catch(fail);
   }
 
+  // ── carrying SSRS reports over: pick the folder, tie each source to a connection, watch it go ───────
+  // `sourceKey` is rdl.py's `source_key`, word for word: the server looks the choice up by this name.
+  function sourceKey(ref,con){return ref?ref.trim().replace(/^\/+|\/+$/g,''):(con.split(';')[0].replace(/\s+/g,' ').trim()||'?');}
+  function importRdl(list){
+    var files=Array.prototype.filter.call(list,function(f){return /\.rdl$/i.test(f.name);});
+    if(!files.length)return S.note('err','Ce dossier ne contient aucun fichier .rdl.');
+    S.note('');S.toast('Lecture de '+files.length+' fichiers');
+    var found={},texts=[],dom=new DOMParser();
+    files.reduce(function(p,f){return p.then(function(){return f.text();}).then(function(t){
+      // the chosen folder's own name is not part of where a report is filed
+      texts.push({path:(f.webkitRelativePath||f.name).split('/').slice(f.webkitRelativePath?1:0).join('/'),xml:t});
+      var head=t.match(/<DataSources>[\s\S]*?<\/DataSources>/);
+      if(head)head[0].split(/<DataSource[ >]/).slice(1).forEach(function(d){
+        function un(m){return m?dom.parseFromString(m[1],'text/html').documentElement.textContent:'';}
+        var k=sourceKey(un(d.match(/<DataSourceReference>([\s\S]*?)<\//)),un(d.match(/<ConnectString>([\s\S]*?)<\//)));
+        (found[k]=found[k]||{})[texts.length]=1;});
+    });},Promise.resolve()).then(function(){return S.api('rdl/connections',{body:{}});}).then(function(c){
+      var keys=Object.keys(found).sort(function(a,b){return Object.keys(found[b]).length-Object.keys(found[a]).length;});
+      var html='<h2>Importer '+S.fmt(texts.length)+' rapports RDL</h2><p>Reliez chaque source à une connexion de Superset. '
+        +'Une source sans connexion laisse ses tableaux « à reprendre ». Aucune base n’est interrogée pendant l’import.</p><div class="maps">'
+        +keys.map(function(k,n){var u=Object.keys(found[k]).length;return '<div><code>'+esc(k)+'</code> <small class="muted">'+u+(u>1?' rapports':' rapport')+'</small></div>'
+          +'<select class="in" data-src="'+n+'" aria-label="Connexion pour '+esc(k)+'"><option value="">Aucune connexion</option>'
+          +c.databases.map(function(d){return '<option value="'+d.id+'"'+(c.last[k]===d.id?' selected':'')+'>'+esc(d.name)+'</option>';}).join('')+'</select>';}).join('')
+        +'</div><p class="help">Les rapports arrivent privés, à votre nom, dans leurs dossiers d’origine.</p>';
+      return S.askRich(html,'Importer').then(function(y){
+        if(!y)return;
+        var map={};document.querySelectorAll('#dlg [data-src]').forEach(function(s){if(s.value)map[keys[+s.dataset.src]]=+s.value;});
+        return send(texts,map);});
+    }).catch(fail);
+  }
+  function send(texts,map){
+    // small batches by weight, so one enormous report never shares its request with others
+    var lots=[],lot=[],size=0;
+    texts.forEach(function(t){if(lot.length&&(size+t.xml.length>900000||lot.length>=10)){lots.push(lot);lot=[];size=0;}lot.push(t);size+=t.xml.length;});
+    if(lot.length)lots.push(lot);
+    var n={ok:0,warn:0,blocked:0,refused:0},same=0,done=0,lost=[],stop=false,d=$('dlg');
+    d.innerHTML='<div class="rich"><h2>Import en cours</h2><p id="rd-n" role="status">0 sur '+texts.length+'</p><progress id="rd-p" max="'+texts.length+'" value="0"></progress></div>'
+      +'<div class="acts"><button class="b" id="rd-stop">Arrêter</button></div>';
+    d.showModal();$('rd-stop').onclick=function(){stop=true;this.disabled=true;};
+    function keep(e){e.preventDefault();}d.addEventListener('cancel',keep);
+    return lots.reduce(function(p,l){return p.then(function(){
+      if(stop)return;
+      return S.api('rdl/import',{body:{files:l,sources:map}}).then(function(j){j.files.forEach(function(f){n[f.status]++;if(f.unchanged)same++;if(f.status==='refused')lost.push(f);});},
+        function(e){l.forEach(function(f){lost.push({path:f.path,why:e.message});n.refused++;});})
+        .then(function(){done+=l.length;$('rd-n').textContent=done+' sur '+texts.length;$('rd-p').value=done;});
+    });},Promise.resolve()).then(function(){
+      d.removeEventListener('cancel',keep);d.close();
+      return S.askRich('<h2>'+(stop?'Import arrêté':'Import terminé')+'</h2><ul class="plan"><li><span class="tag ok">Repris</span> '+n.ok+'</li><li><span class="tag">Repris avec écarts</span> '+n.warn
+        +'</li><li><span class="tag warn">À reprendre</span> '+n.blocked+'</li>'+(n.refused?'<li><span class="tag warn">Non lus</span> '+n.refused+'</li>':'')+'</ul>'
+        +(same?'<p class="muted">'+same+' étaient déjà à jour.</p>':'')
+        +(lost.length?'<ul class="plan bad">'+lost.slice(0,30).map(function(f){return '<li>'+esc(f.path)+' : '+esc(f.why)+'</li>';}).join('')+'</ul>':''),null);
+    }).then(load);
+  }
+
   // A DOWNLOAD IS A NAVIGATION, not a fetch: the browser has to be the one to save the file, and the
   // route answers with « content-disposition: attachment ». A hidden anchor keeps the page where it is.
   function grab(href){var a=document.createElement('a');a.href=href;a.download='';
@@ -209,18 +310,23 @@
     if(e.target.closest('#b-imp')){$('pick').click();return;}
     if((a=hit('data-sort'))){dir=by===a?-dir:(a==='updated_at'?-1:1);by=a;draw();return;}
     if((a=hit('data-yaml'))){grab(S.ROOT+'/api/reports/'+encodeURIComponent(a)+'/bundle');return;}
-    if((a=hit('data-prop'))){properties(row(a));return;}
+    if((a=hit('data-prop'))){full(a).then(function(x){properties(Object.assign({},row(a),{history:x.history}));}).catch(fail);return;}
+    if((a=hit('data-at'))!==null){at=a;page=0;draw();return;}
+    if((a=hit('data-page'))){page+=+a;draw();$('list').scrollIntoView({block:'nearest'});return;}
+    if(e.target.closest('#b-rdl')){$('pick-rdl').click();return;}
     if((a=hit('data-share'))){r=row(a);
       S.api('reports/'+encodeURIComponent(a)+'/shared',{body:{shared:!r.shared}})
         .then(function(){S.toast(r.shared?'Rapport retiré du partage':'Rapport partagé avec les lecteurs de ces données');return load();}).catch(fail);return;}
-    if((a=hit('data-xlsx'))){r=row(a);S.download('xlsx',Object.assign({},r.state,{name:r.name}));return;}
-    if((a=hit('data-copy'))){r=row(a);S.api('reports',{body:{name:r.name+' (copie)',state:r.state,description:r.description,tags:r.tags}}).then(function(){S.note('');S.toast('Copie créée');return load();}).catch(fail);return;}
+    if((a=hit('data-xlsx'))){full(a).then(function(r){S.download('xlsx',Object.assign({},r.state,{name:r.name}));}).catch(fail);return;}
+    if((a=hit('data-copy'))){full(a).then(function(r){return S.api('reports',{body:{name:r.name+' (copie)',state:r.state,description:r.description,tags:r.tags}});}).then(function(){S.note('');S.toast('Copie créée');return load();}).catch(fail);return;}
     if((a=hit('data-kill'))){r=row(a);S.ask('Supprimer ce rapport ?','« '+r.name+' » sera supprimé définitivement.','Supprimer',true).then(function(y){
       if(y)S.api('reports/'+encodeURIComponent(a),{method:'DELETE'}).then(function(){S.toast('Rapport supprimé');return load();}).catch(function(e){fail(e);return load();});});}
   });
   if($('pick'))$('pick').addEventListener('change',function(e){var f=e.target.files[0];e.target.value='';if(f)importFile(f);});
-  $('q').addEventListener('input',draw);
-  ['f-view','f-who','f-dom','f-the','f-kind','f-tag'].forEach(function(i){if($(i))$(i).addEventListener('change',draw);});
+  function refine(){page=0;draw();}
+  if($('pick-rdl'))$('pick-rdl').addEventListener('change',function(e){var l=Array.from(e.target.files);e.target.value='';if(l.length)importRdl(l);});
+  $('q').addEventListener('input',refine);
+  ['f-st','f-view','f-who','f-dom','f-the','f-kind','f-tag'].forEach(function(i){if($(i))$(i).addEventListener('change',refine);});
   load();
 })();
 </script>

@@ -88,6 +88,13 @@ MIGRATIONS = (
     # An append-only trail of what happened to this report, newest last, kept to the most recent
     # entries. It lives on the row because it is only ever read with the row.
     f"alter table {REPORTS} add column if not exists history_json text",
+    # A REPORT OF SEVERAL TABLES. `multi` marks one, so the single-table builder can leave it alone;
+    # `views_json` lists every view it reads, so access is decided without unpacking its state.
+    f"alter table {REPORTS} add column if not exists multi boolean not null default false",
+    f"alter table {REPORTS} add column if not exists views_json text",
+    # WHERE A REPORT IS FILED, and for one that came from SSRS, which file and what was lost on the way.
+    f"alter table {REPORTS} add column if not exists folder text",
+    f"alter table {REPORTS} add column if not exists origin_json text",
 )
 
 #: How many entries of a report's history are kept. A report edited every day for a year would
@@ -144,9 +151,11 @@ def _row_to_dict(row: Any) -> dict:
 
 
 def all_views(include_disabled: bool = False) -> list[dict]:
-    sql = f"select * from {TABLE}"
+    # The queries carried over from SSRS are one per report: fifteen hundred of them would bury the
+    # catalogue. They are reached through their report, never through a list of views.
+    sql = f"select * from {TABLE} where left(view_id, 6) <> 'rdl.q_'"
     if not include_disabled:
-        sql += " where enabled"
+        sql += " and enabled"
     sql += " order by view_id"
     return [_row_to_dict(r) for r in _session().execute(text(sql)).fetchall()]
 
@@ -158,6 +167,61 @@ def get_view(view_id: str, include_disabled: bool = False) -> dict | None:
         text(f"select * from {TABLE} where view_id = :v{only}"), {"v": view_id}
     ).fetchone()
     return _row_to_dict(row) if row else None
+
+
+def view_heads() -> dict[str, dict]:
+    """What a list of reports needs to know about views, all of them, without their columns or SQL."""
+    rows = _session().execute(text(
+        f"select view_id, label, audience, enabled, exportable, domaine, thematique, database_id from {TABLE}"))
+    return {r.view_id: dict(r._mapping) for r in rows}
+
+
+def put_imported_view(record: dict, username: str) -> None:
+    """Store one RDL query. Two reports sharing a query share the row, so columns are added, not replaced,
+    and a definition somebody corrected since is left as they corrected it."""
+    session = _session()
+    known = get_view(record["view_id"], include_disabled=True)
+    if known:
+        have = {c["name"] for c in known["columns"]}
+        extra = [c for c in record["columns"] if c["name"] not in have]
+        if extra:
+            session.execute(text(f"update {TABLE} set columns_json = :c, updated_at = now() where view_id = :v"),
+                            {"c": json.dumps(known["columns"] + extra, ensure_ascii=False), "v": record["view_id"]})
+        return
+    session.execute(text(f"""
+        insert into {TABLE} (view_id, database_id, schema_name, object_name, label, columns_json,
+                             definition_sql, audience, domaine, max_rows, created_by)
+        values (:view_id, :database_id, 'rdl', :object_name, :label, :columns, :sql, 'team', :domaine, 10000, :who)
+        on conflict (view_id) do nothing"""), {
+        "view_id": record["view_id"], "database_id": record["database_id"],
+        "object_name": record["view_id"].split(".", 1)[1], "label": record["label"][:200],
+        "columns": json.dumps(record["columns"], ensure_ascii=False), "sql": record["sql"],
+        "domaine": record.get("domaine"), "who": username})
+
+
+def put_imported_report(slug: str, name: str, who: str, state: dict, folder: str, origin: dict) -> None:
+    """File one imported report. Importing it again refreshes its content and keeps its author, title,
+    description, tags and sharing: those were decided here, not in the RDL."""
+    session = _session()
+    views = views_of_state(state)
+    session.execute(text(f"""
+        insert into {REPORTS} (slug, name, owner, view_id, state_json, updated_by, multi, views_json, folder, origin_json)
+        values (:slug, :name, :who, :view, :state, :who, true, :views, :folder, :origin)
+        on conflict (slug) do update set view_id = excluded.view_id, state_json = excluded.state_json,
+            views_json = excluded.views_json, folder = excluded.folder, origin_json = excluded.origin_json,
+            updated_by = excluded.updated_by, updated_at = now()"""), {
+        "slug": slug, "name": name[:200], "who": who, "view": (views or [""])[0],
+        "state": json.dumps(state, ensure_ascii=False), "views": json.dumps(views),
+        "folder": folder or None, "origin": json.dumps(origin, ensure_ascii=False)})
+    session.commit()
+    note_history(slug, who, "importé", "RDL")
+
+
+def views_of_state(state: dict) -> list[str]:
+    """Every view a report reads, in the order of its tables."""
+    if state.get("blocks"):
+        return list(dict.fromkeys(b["view"] for b in state["blocks"] if b.get("view")))
+    return [state["view"]] if state.get("view") else []
 
 
 def _keep(record: dict, key: str, existing: dict | None):
@@ -410,6 +474,15 @@ def report_doc(report: dict) -> dict:
     """One saved report as named fields. Not the stored state blob: that is an internal shape, and a
     file somebody is expected to open and edit has to say what each line means."""
     st = report.get("state") or {}
+    if st.get("blocks"):
+        return {"id": report.get("slug"), "name": report.get("name"),
+                "description": report.get("description") or None, "tags": report.get("tags") or [],
+                "blocks": [{k: v for k, v in {
+                    "title": b.get("title"), "data": b.get("view"), "columns": b.get("columns"),
+                    "filters": b.get("filters"), "sort": b.get("sort"), "limit": b.get("limit"),
+                    "pivot": b.get("pivot"), "notes": b.get("notes"), "problem": b.get("problem"),
+                    "sql": LiteralText(b["sql"]) if b.get("sql") else None}.items() if v}
+                    for b in st["blocks"]]}
     sort = st.get("sort")
     sort = sort if isinstance(sort, list) else ([sort] if sort else [])
     return {
@@ -439,6 +512,8 @@ def read_report_doc(doc, where: str = "") -> dict:
     if not isinstance(doc, dict):
         raise ContractError(f"{where}attendu une section par rapport, pas {type(doc).__name__}.")
     name = " ".join(str(doc.get("name") or "").split())[:200]
+    if doc.get("blocks") is not None:
+        return _read_blocks_doc(doc, name or "Rapport", where)
     view_id = str(doc.get("data") or doc.get("view") or "").strip()
     if not view_id:
         raise ContractError(f"{where}il manque « data » : le rapport ne dit pas quelles données il lit.")
@@ -474,6 +549,43 @@ def read_report_doc(doc, where: str = "") -> dict:
     }
 
 
+def _read_blocks_doc(doc: dict, name: str, where: str) -> dict:
+    """A report of several tables. Each table is read by the rules of a one-table report, so a mistake in
+    the third is refused in the same words, with the table named."""
+    raw = doc["blocks"]
+    if not isinstance(raw, list) or not raw or len(raw) > 200:
+        raise ContractError(f"{where}« blocks » doit être une liste de 1 à 200 tableaux.")
+    blocks = []
+    for n, b in enumerate(raw, 1):
+        at = f"{where}tableau {n} : "
+        if not isinstance(b, dict):
+            raise ContractError(f"{at}attendu une section.")
+        title = " ".join(str(b.get("title") or f"Tableau {n}").split())[:120]
+        if not (b.get("data") or b.get("view")):
+            blocks.append({"title": title, "view": None, "columns": [], "notes": [],
+                           "problem": str(b.get("problem") or "Ce tableau ne dit pas quelles données il lit."),
+                           "sql": str(b.get("sql") or "")})
+            continue
+        one = read_report_doc({k: v for k, v in b.items() if k != "blocks"}, at)["state"]
+        labels = {str(c.get("name")): str(c.get("label") or c.get("name"))
+                  for c in (b.get("columns") or []) if isinstance(c, dict)}
+        pivot = b.get("pivot")
+        if pivot is not None:
+            shown = {c["name"] for c in one["columns"]}
+            if not isinstance(pivot, dict) or any(
+                    not isinstance(pivot.get(k), list) or not set(map(str, pivot[k])) <= shown
+                    for k in ("rows", "cols", "values")):
+                raise ContractError(f"{at}« pivot » doit citer des colonnes de ce tableau (rows, cols, values).")
+        blocks.append({"title": title, "view": one["view"], "limit": one["limit"], "sort": one["sort"],
+                       "filters": one["filters"], "pivot": pivot, "problem": None,
+                       "notes": [str(x) for x in (b.get("notes") or [])],
+                       "columns": [dict(c, label=labels.get(c["name"], c["name"])) for c in one["columns"]]})
+    first = next((b["view"] for b in blocks if b["view"]), "")
+    return {"slug": (str(doc.get("id")).strip() or None) if doc.get("id") else None, "name": name,
+            "description": (str(doc.get("description")).strip() or None) if doc.get("description") else None,
+            "tags": clean_tags(doc.get("tags")), "view_id": first, "state": {"blocks": blocks}}
+
+
 def to_bundle(reports: list[dict], views: list[dict], connections: dict) -> str:
     """One file holding reports, every view they read, and the names of the connections behind them.
 
@@ -482,7 +594,8 @@ def to_bundle(reports: list[dict], views: list[dict], connections: dict) -> str:
     YAML extension.
     """
     doc = {
-        "bundle": BUNDLE_VERSION,
+        # 2 only when a report has several tables: a file an older console can read stays readable there.
+        "bundle": 2 if any((r.get("state") or {}).get("blocks") for r in reports) else BUNDLE_VERSION,
         "exported": time.strftime("%Y-%m-%d"),
         "connections": [{"name": n, "type": k}
                         for n, k in sorted({(n, k) for n, k in connections.values()})],
@@ -524,7 +637,7 @@ def from_bundle(text_in: str) -> dict:
     views, reports = [], []
     for bundle in bundles:
         version = bundle.get("bundle")
-        if version != BUNDLE_VERSION:
+        if version not in (BUNDLE_VERSION, 2):
             raise ContractError(f"Ce fichier est en version {version}, et cette console lit la "
                                 f"version {BUNDLE_VERSION}.")
         raw_views = bundle.get("views") or []
@@ -626,7 +739,9 @@ def read_contract_docs(docs: list) -> list[dict]:
 
 def _report_to_dict(row: Any) -> dict:
     d = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
-    d["state"] = json.loads(d.pop("state_json") or "{}")
+    d["state"] = json.loads(d.pop("state_json", None) or "{}")
+    d["origin"] = json.loads(d.pop("origin_json", None) or "null")
+    d["views"] = json.loads(d.pop("views_json", None) or "null") or ([d["view_id"]] if d.get("view_id") else [])
     d["tags"] = json.loads(d.pop("tags_json", None) or "[]")
     d["history"] = json.loads(d.pop("history_json", None) or "[]")
     d["updated_by"] = d.get("updated_by") or d.get("owner")
@@ -661,6 +776,32 @@ def note_history(slug: str, who: str, action: str, detail: str = "") -> None:
     session.execute(text(f"update {REPORTS} set history_json = :h where slug = :s"),
                     {"h": json.dumps(past[-HISTORY_KEPT:], ensure_ascii=False), "s": slug})
     session.commit()
+
+
+def last_rdl_sources() -> dict:
+    """Which connection each RDL source was tied to, as last imported, so it is chosen once."""
+    out: dict = {}
+    for (raw,) in _session().execute(text(
+            f"select origin_json from {REPORTS} where origin_json is not null order by updated_at")):
+        out.update({k: v for k, v in (json.loads(raw).get("sources") or {}).items() if v})
+    return out
+
+
+def report_heads() -> list[dict]:
+    """Every report as a line in a list: no state, no trail. With 756 of them, those two are the weight."""
+    rows = _session().execute(text(
+        f"""select slug, name, owner, view_id, views_json, description, tags_json, updated_by, created_at,
+                   updated_at, shared, multi, folder, origin_json from {REPORTS} order by updated_at desc"""))
+    out = []
+    for row in rows:
+        d = _report_to_dict(row)
+        for key in ("state", "history"):
+            d.pop(key, None)
+        origin = d.pop("origin") or {}
+        d["status"], d["problems"] = origin.get("status"), origin.get("problems") or 0
+        d["tables"] = origin.get("tables")
+        out.append(d)
+    return out
 
 
 def reports_for(owner: str) -> list[dict]:
@@ -704,16 +845,18 @@ def save_report(slug: str | None, name: str, owner: str, view_id: str, state: di
         "description": (description or None),
         "tags_json": json.dumps(clean_tags(tags), ensure_ascii=False),
         "by": by or owner,
+        "multi": bool((state or {}).get("blocks")), "views": json.dumps(views_of_state(state or {})),
     }
     session.execute(text(f"""
         insert into {REPORTS} (slug, name, owner, view_id, state_json, description, tags_json,
-                               updated_by, created_at, updated_at)
+                               updated_by, created_at, updated_at, multi, views_json)
         values (:slug, :name, :owner, :view_id, :state_json, :description, :tags_json,
-                :by, now(), now())
+                :by, now(), now(), :multi, :views)
         on conflict (slug) do update set
             name = excluded.name, view_id = excluded.view_id, state_json = excluded.state_json,
             description = excluded.description, tags_json = excluded.tags_json,
-            updated_by = excluded.updated_by, updated_at = now()
+            updated_by = excluded.updated_by, updated_at = now(),
+            multi = excluded.multi, views_json = excluded.views_json
         where {REPORTS}.owner = excluded.owner
     """), params)
     session.commit()

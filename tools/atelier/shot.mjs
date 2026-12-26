@@ -320,6 +320,30 @@ try {
     ws.close(); chrome.kill(); process.exit(0);
   }
 
+  // « rdl » reads the list as it stands with the imported folders, opens one folder, then a report of
+  // several tables. SHOT_SLUG names the report; without it, the one tools/atelier/rdl.mjs --keep leaves.
+  if (STEPS === "rdl") {
+    await go(BASE + "/sharpsight/atelier/rapports/");
+    await until("document.querySelector('#ss-atelier table.l tbody tr')", "the reports list");
+    await sleep(700);
+    await say("count", "document.getElementById('n').textContent");
+    await say("folders", "[...document.querySelectorAll('#tree .it')].map(b=>b.innerText.replace(/\\s+/g,' '))");
+    await say("rows drawn", "document.querySelectorAll('#list tbody tr').length");
+    await say("weight", "performance.getEntriesByType('resource').filter(e=>e.name.includes('light=1')).map(e=>Math.round(e.decodedBodySize/1024)+' KB, '+Math.round(e.duration)+' ms')");
+    await shot("50-rdl-list", false);
+    await js("[...document.querySelectorAll('#tree [data-at]')].pop().click()");
+    await js("const b=[...document.querySelectorAll('#tree [data-at]')].find(b=>/Outils|Quality/.test(b.innerText));b&&b.click()");
+    await sleep(300);
+    await shot("51-rdl-folder", false);
+    await go(BASE + "/sharpsight/atelier/lire/" + (process.env.SHOT_SLUG || "rdl209e64918cc053"));
+    await until("document.querySelector('#sheets .box')", "the report");
+    await until("!document.querySelector('#toc .dot.run')&&document.querySelector('#toc .dot.ok,#toc .dot.bad')", "the first tables", 45000);
+    await sleep(500);
+    await say("tables", "[...document.querySelectorAll('#sheets .box')].map(b=>b.querySelector('h2').innerText+' / '+b.querySelector('.m').innerText+' / '+b.querySelectorAll('tbody tr').length)");
+    await shot("52-rdl-read", false);
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
   // « yaml » drives the contract buttons on the list: export the file, then import it back and read the
   // plan the server answered with.
   if (STEPS === "yaml") {

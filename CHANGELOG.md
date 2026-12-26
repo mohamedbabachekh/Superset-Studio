@@ -3,6 +3,21 @@
 Versions are the date a bundle was built (`sharpsight-superset-devkit-<version>.tar.gz`). Everything below was
 built and verified on a running kit before it was written down.
 
+## Not in a bundle yet — SSRS reports carried into the Atelier (2026-12-26)
+
+- **« Importer des RDL » on the Rapports page** (administrators). Pick the exported folder, tie each RDL source to
+  a Superset connection, import. Each query comes over as written, relative dates included; each table keeps its
+  title, headings and order, cross-tables included; each report is filed in its original folder, private to the
+  importer. Importing again updates, and skips what has not changed. No source database is queried.
+- **Reports of several tables**, read at `/sharpsight/atelier/lire/<slug>`: each table loads and fails on its own,
+  two at a time, and exports to Excel. In YAML they are `bundle: 2` with `blocks:`; one-table files stay version 1.
+- **What did not come over is written on the table**: computed columns, table filters, charts (replaced by their
+  data). Queries built by a formula or waiting for a reader's parameter are marked « À reprendre ».
+- **The reports list** has folders, pages of 50 and an import-state filter, and no longer sends every report's
+  definition. Imported queries stay out of the list of published views.
+- Result on the 756 RDL files: 530 carried over, 167 with differences, 59 to rework. Execution was checked on the
+  kit's PostgreSQL only: no Oracle, SQL Server or CEM source was reachable that day.
+
 ## Not in a bundle yet — wave 1 of ADR 0027, the foundations of v1 (2026-10-24)
 
 The owner's decision of 2026-10-24 ([ADR 0027](docs/adr/0027-copilot-first-v1.md)) makes the engine's v1 one
