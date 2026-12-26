@@ -603,8 +603,14 @@ def install(app) -> None:  # noqa: ANN001
             return deny(explain(exc), 500)
 
         try:
-            saved = store.save_report(body.get("slug"), body.get("name") or "Rapport", who,
-                                      view["view_id"], state)
+            # An administrator editing somebody else's report keeps that person as the author and
+            # signs the change themselves. Everyone else owns what they save.
+            existing = store.get_report_any(body.get("slug")) if body.get("slug") else None
+            owner = existing["owner"] if (existing and may_release()) else who
+            saved = store.save_report(body.get("slug"), body.get("name") or "Rapport", owner,
+                                      view["view_id"], state,
+                                      description=body.get("description"),
+                                      tags=body.get("tags"), by=who)
         except PermissionError as exc:
             return deny(str(exc), 403)
         return jsonify(saved)
@@ -687,8 +693,208 @@ def install(app) -> None:  # noqa: ANN001
             return deny("Ce rapport appartient à quelqu’un d’autre.", 403)
         wanted = bool((request.get_json(silent=True) or {}).get("shared"))
         store.set_shared(slug, wanted, None if may_release() else who)
+        store.note_history(slug, who, "partagé" if wanted else "retiré du partage")
         log.info("atelier: %s %s report %s", who, "shared" if wanted else "unshared", slug)
         return jsonify({"ok": True, "shared": wanted})
+
+    # ── a report as a file ────────────────────────────────────────────────────────────────────────────
+    #
+    # The ask these answer, in the user's words: « if I select a report I can download the YAML, modify
+    # it, and import it back ». So a bundle holds the report AND every view it needs, because a report
+    # that arrives pointing at a view the receiving Superset has not got is not portable, it is a
+    # broken link with a filename.
+    #
+    # Export and import are both for people who may define views: the file contains SQL, composition
+    # recipes and column notes. A reader of a report never sees any of that, and gets 403 here.
+
+    def _views_behind(report: dict) -> list[dict]:
+        """Every view a report needs to run: the one it reads, plus a composition's parts."""
+        out, seen = [], set()
+
+        def take(view_id: str):
+            if not view_id or view_id in seen:
+                return
+            seen.add(view_id)
+            view = store.get_view(view_id, include_disabled=True)
+            if not view:
+                return
+            out.append(view)
+            for part in ((view.get("compose") or {}).get("parts") or []):
+                take(str(part.get("view") or ""))
+
+        take(report.get("view_id") or "")
+        # parts before the combination, so the file imports in the order it is written
+        return list(reversed(out))
+
+    def _bundle_for(reports: list[dict]):
+        views, seen = [], set()
+        for report in reports:
+            for view in _views_behind(report):
+                if view["view_id"] not in seen:
+                    seen.add(view["view_id"])
+                    views.append(view)
+        kinds = sources.kinds()
+        names = _connection_names()
+        connections = {v["database_id"]: (names.get(v["database_id"]) or f'#{v["database_id"]}',
+                                          kinds.get(v["database_id"]) or "?")
+                       for v in views}
+        return store.to_bundle(reports, views, connections)
+
+    def _readable(report: dict) -> bool:
+        """Whether this caller may have this report at all — the same rule the report routes use."""
+        who = getattr(current_user, "username", "?")
+        if report["owner"] == who or may_release():
+            return True
+        return bool(report.get("shared")) and bool(may_see_view(store.get_view(report["view_id"])))
+
+    @bp.route("/api/reports/<slug>/bundle")
+    def api_report_bundle(slug: str):
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        report = store.get_report_any(slug)
+        if not report or not _readable(report):
+            return deny("Rapport introuvable.", 404)
+        name = re.sub(r"[^a-zA-Z0-9_.-]+", "_", report.get("name") or slug).strip("_")[:60] or slug
+        return _as_file(_bundle_for([report]), f"rapport-{name}.yaml")
+
+    @bp.route("/api/reports/bundle")
+    def api_reports_bundle():
+        """Several reports in one file, or every one this person may have. The console sends the slugs
+        it ticked; no slugs means « all of mine, and everybody's if I may »."""
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        asked = [s for s in (request.args.get("slugs") or "").split(",") if s.strip()]
+        every = store.all_reports() if may_release() else store.reports_for(
+            getattr(current_user, "username", "?"))
+        if asked:
+            wanted = {s.strip() for s in asked}
+            every = [r for r in every if r["slug"] in wanted]
+        every = [r for r in every if _readable(r)]
+        if not every:
+            return deny("Aucun rapport à exporter.", 404)
+        return _as_file(_bundle_for(every), f"rapports-{len(every)}.yaml")
+
+    @bp.route("/api/reports/import", methods=["POST"])
+    def api_reports_import():
+        """Read a bundle: publish the views it carries, then save the reports that read them.
+
+        What the file does NOT decide: who owns a report, and who it is shared with. A report that is
+        new here belongs to whoever imported it and starts private; one that is replaced keeps its
+        author and its sharing. A file is an input, not a permission — the same sentence as for views,
+        and it has to stay true now that a file can carry both.
+        """
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        body = request.get_json(silent=True) or {}
+        dry = bool(body.get("dry_run"))
+        replace = bool(body.get("replace"))
+        replace_views = bool(body.get("replace_views"))
+        who = getattr(current_user, "username", "?")
+        try:
+            read = store.from_bundle(body.get("yaml") or "")
+        except store.ContractError as exc:
+            return deny(str(exc), 400)
+        if len(read["reports"]) > 200 or len(read["views"]) > 200:
+            return deny("Ce fichier est trop gros (200 rapports et 200 vues au maximum).", 400)
+
+        # THE VIEWS FIRST, THROUGH THE SAME DOOR AS THE VIEW BUTTON. `replace_views` is deliberately
+        # its own tick: importing a report is a routine act, and silently rewriting the shared view it
+        # reads is not — other people's reports read that view too.
+        vplan, vrefused, planned = _plan_views(read["views"], replace_views)
+        untouched = []
+        if not replace_views:
+            for item in list(vrefused):
+                if "existe déjà" in item["why"]:
+                    vrefused.remove(item)
+                    untouched.append(item["view_id"])
+                    planned.setdefault(item["view_id"], store.get_view(item["view_id"],
+                                                                      include_disabled=True) or {})
+
+        rplan, rrefused = [], []
+        for rec in read["reports"]:
+            vid = rec["view_id"]
+            view = store.get_view(vid) or (planned.get(vid) if planned.get(vid) else None)
+            if not view:
+                known = store.get_view(vid, include_disabled=True)
+                rrefused.append({"view_id": rec["name"], "why": (
+                    f"La vue « {vid} » est retirée sur ce Superset." if known else
+                    f"La vue « {vid} » n’existe pas ici et le fichier ne la contient pas.")})
+                continue
+            if not may_see_view(view if view.get("audience") else store.get_view(vid)):
+                rrefused.append({"view_id": rec["name"], "why": f"Vous n’avez pas accès à « {vid} »."})
+                continue
+            # A STATE IS CHECKED BY COMPILING IT, not by trusting that a file names real columns. A
+            # hand-edited bundle is the expected way to use this, so a typo has to come back as a
+            # sentence here rather than as a broken report later.
+            try:
+                probe = dict(view)
+                probe.setdefault("view_id", vid)
+                if compose.is_composed(probe):
+                    # a composition has no single connection; checking its recipe is the equivalent
+                    compose.check_recipe(probe["compose"], _members_for(probe))
+                    compose.catalogue(probe["compose"], _members_for(probe))
+                else:
+                    database = sources.get_database(probe["database_id"])
+                    if database is None:
+                        raise Refused("La connexion de cette vue n’existe plus.", 400)
+                    with sources.engine_for(database) as engine:
+                        compile_query(probe, engine, rec["state"].get("columns") or [],
+                                      rec["state"].get("filters") or [], rec["state"].get("sort"),
+                                      int(rec["state"].get("limit") or probe.get("max_rows") or 1000))
+            except Refused as exc:
+                rrefused.append({"view_id": rec["name"], "why": exc.message})
+                continue
+            except Exception as exc:  # noqa: BLE001
+                rrefused.append({"view_id": rec["name"], "why": explain(exc)})
+                continue
+            mine = store.get_report_any(rec["slug"]) if rec.get("slug") else None
+            if mine and not replace:
+                rrefused.append({"view_id": rec["name"],
+                                 "why": "Ce rapport existe déjà. Cochez « Remplacer »."})
+                continue
+            if mine and mine["owner"] != who and not may_release():
+                rrefused.append({"view_id": rec["name"], "why": "Ce rapport appartient à quelqu’un d’autre."})
+                continue
+            rplan.append({"record": rec, "replacing": bool(mine),
+                          "owner": mine["owner"] if mine else who,
+                          "shared": bool(mine["shared"]) if mine else False,
+                          "name": rec["name"], "data": vid})
+
+        done_views, done_reports = [], []
+        if not dry:
+            for item in vplan:
+                try:
+                    store.upsert(item["record"], who)
+                    done_views.append(item["view_id"])
+                except PermissionError as exc:
+                    vrefused.append({"view_id": item["view_id"], "why": str(exc)})
+            for item in rplan:
+                rec = item["record"]
+                try:
+                    saved = store.save_report(rec.get("slug"), rec["name"], item["owner"],
+                                              rec["view_id"], rec["state"],
+                                              description=rec.get("description"),
+                                              tags=rec.get("tags"), by=who)
+                    store.note_history(saved["slug"], who,
+                                       "importé" if not item["replacing"] else "remplacé par import")
+                    done_reports.append(saved["slug"])
+                except PermissionError as exc:
+                    rrefused.append({"view_id": item["name"], "why": str(exc)})
+            log.info("atelier: %s imported %d report(s), %d view(s)", who,
+                     len(done_reports), len(done_views))
+        return jsonify({
+            "dry_run": dry,
+            "views": [{"view_id": p["view_id"], "label": p["record"]["label"],
+                       "replacing": p["replacing"], "enabled": p["enabled"],
+                       "audience": p["audience"], "downgraded": p["asked"] != p["audience"]}
+                      for p in vplan],
+            "views_untouched": untouched,
+            "reports": [{"name": p["name"], "data": p["data"], "replacing": p["replacing"],
+                         "owner": p["owner"], "shared": p["shared"]} for p in rplan],
+            "refused": vrefused + rrefused,
+            "imported": done_reports,
+            "imported_views": done_views,
+        })
 
     # ── defining: what the analytics team publishes ────────────────────────────────────────────────────
     @bp.route("/api/sources")
@@ -1098,29 +1304,17 @@ def install(app) -> None:  # noqa: ANN001
                                           sorted(views, key=lambda v: v["view_id"]))
         return _as_file(body, f"atelier-contrats-{time.strftime('%Y%m%d')}.yaml")
 
-    @bp.route("/api/published/import", methods=["POST"])
-    def api_import():
-        """Publish from a contract file.
+    def _plan_views(records: list, replace: bool):
+        """Decide what each view contract WOULD do, writing nothing.
 
-        A contract decides presentation, filing and limits. It decides nothing about rights: the
-        connection must be one this person may use, the relation must actually read, a written
-        definition goes through the same refusals as one typed into the box, and « clients » is granted
-        only to somebody who may release. `dry_run` answers what WOULD happen and writes nothing.
+        Both importers run this and only this: the view button, and the report bundle that carries its
+        views inside it. A second copy of these checks is how a bundle would quietly become a way to
+        publish a view that the view button refuses.
+
+        Returns the plan, the refusals, and the views the plan would create — the last so a caller can
+        tell « this report reads a view this same file is about to publish » from « it reads nothing ».
         """
-        if not may_define():
-            return deny("Réservé à l’équipe analytique et aux administrateurs.")
-        body = request.get_json(silent=True) or {}
-        dry = bool(body.get("dry_run"))
-        replace = bool(body.get("replace"))
-        try:
-            records = store.from_contract(body.get("yaml") or "")
-        except store.ContractError as exc:
-            return deny(str(exc), 400)
-        if len(records) > 200:
-            return deny("Ce fichier contient trop de contrats (200 au maximum).", 400)
-
         by_name = {d["name"]: d["id"] for d in sources.list_databases()}
-        who = getattr(current_user, "username", "?")
         plan, refused = [], []
         # PARTS BEFORE THE COMBINATION THAT JOINS THEM. A bundle that carries a composition together
         # with the views it is built from used to be refused outright: recipes were checked against what
@@ -1229,6 +1423,31 @@ def install(app) -> None:  # noqa: ANN001
             plan.append({"record": record, "view_id": vid, "replacing": bool(known),
                          "audience": audience, "asked": rec["audience"],
                          "enabled": record["enabled"]})
+        return plan, refused, planned
+
+    @bp.route("/api/published/import", methods=["POST"])
+    def api_import():
+        """Publish from a contract file.
+
+        A contract decides presentation, filing and limits. It decides nothing about rights: the
+        connection must be one this person may use, the relation must actually read, a written
+        definition goes through the same refusals as one typed into the box, and « clients » is granted
+        only to somebody who may release. `dry_run` answers what WOULD happen and writes nothing.
+        """
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        body = request.get_json(silent=True) or {}
+        dry = bool(body.get("dry_run"))
+        replace = bool(body.get("replace"))
+        try:
+            records = store.from_contract(body.get("yaml") or "")
+        except store.ContractError as exc:
+            return deny(str(exc), 400)
+        if len(records) > 200:
+            return deny("Ce fichier contient trop de contrats (200 au maximum).", 400)
+        plan, refused, _planned = _plan_views(records, replace)
+        who = getattr(current_user, "username", "?")
+
 
         done = []
         if not dry:

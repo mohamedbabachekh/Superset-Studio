@@ -78,7 +78,21 @@ MIGRATIONS = (
     f"alter table {TABLE} add column if not exists definition_sql text",
     f"alter table {TABLE} add column if not exists compose_json text",
     f"alter table {REPORTS} add column if not exists shared boolean not null default false",
+    # WHAT A REPORT IS, BESIDES ITS QUERY. A description and free tags so a growing list stays
+    # navigable, and the two names a reader of someone else's report always asks for: who made it and
+    # who touched it last. `owner` already holds the author; `updated_by` is the one that was missing,
+    # because an administrator may change a report they do not own.
+    f"alter table {REPORTS} add column if not exists description text",
+    f"alter table {REPORTS} add column if not exists tags_json text",
+    f"alter table {REPORTS} add column if not exists updated_by text",
+    # An append-only trail of what happened to this report, newest last, kept to the most recent
+    # entries. It lives on the row because it is only ever read with the row.
+    f"alter table {REPORTS} add column if not exists history_json text",
 )
+
+#: How many entries of a report's history are kept. A report edited every day for a year would
+#: otherwise carry a few hundred kilobytes of its own past in every list query.
+HISTORY_KEPT = 50
 
 
 def _session():
@@ -252,7 +266,65 @@ def set_enabled(view_id: str, enabled: bool, username: str) -> None:
 CONTRACT_VERSION = 1
 
 
-def to_contract(view: dict, connection: str | None = None) -> str:
+class LiteralText(str):
+    """A multi-line SQL body belongs in a block scalar, not in one escaped line."""
+
+
+_DUMPER = None
+
+
+def _yaml():
+    """PyYAML plus the one dumper every file here is written with, built once.
+
+    Built once and cached, because the representer is registered ON the dumper class: a dumper made
+    fresh on each call does not know the `LiteralText` instance a previous call produced, and every
+    export with a SQL body in it dies with « cannot represent an object ».
+
+    Aliases are off because a bundle repeats the same column dict in several places. With anchors on,
+    PyYAML writes `&id001` / `*id001` and the file stops being something anyone would edit by hand.
+    """
+    global _DUMPER
+    import yaml
+
+    if _DUMPER is None:
+        class Dumper(yaml.SafeDumper):
+            def ignore_aliases(self, data):
+                return True
+
+        Dumper.add_representer(
+            LiteralText,
+            lambda d, v: d.represent_scalar("tag:yaml.org,2002:str", str(v), style="|"),
+        )
+        _DUMPER = Dumper
+    return yaml, _DUMPER, LiteralText
+
+
+def _dump(doc: dict) -> str:
+    yaml, Dumper, _ = _yaml()
+    return yaml.dump(doc, Dumper=Dumper, allow_unicode=True, sort_keys=False, default_flow_style=False)
+
+
+def _plain(value):
+    """Everything a hand-edited YAML can turn into a Python object, back to something json can hold.
+
+    An unquoted `2026-07-27` in a filter loads as `datetime.date`, and `json.dumps` then dies on the
+    state — which is how a file somebody edited in a text editor takes a report down. Dates become the
+    ISO text they were written as, and anything else unexpected becomes its own text.
+    """
+    import datetime as _dt
+
+    if isinstance(value, dict):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if isinstance(value, (_dt.datetime, _dt.date, _dt.time)):
+        return value.isoformat()
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def contract_doc(view: dict, connection: str | None = None) -> dict:
     """The same decision, as a registry YAML. The console offers it so a published view can be committed
     beside the platform's other governed files instead of living only in a table.
 
@@ -261,17 +333,7 @@ def to_contract(view: dict, connection: str | None = None) -> str:
     numeric id: ids differ per instance, names are what a team agrees on. `from_contract` resolves by
     name and falls back to the id only as a hint.
     """
-    import yaml
-
-    class LiteralText(str):
-        """A multi-line SQL body belongs in a block scalar, not in one escaped line."""
-
-    yaml.add_representer(
-        LiteralText,
-        lambda d, v: d.represent_scalar("tag:yaml.org,2002:str", str(v), style="|"),
-        Dumper=yaml.SafeDumper,
-    )
-
+    _, _, LiteralText = _yaml()
     sql = (view.get("definition_sql") or "").strip()
     doc = {
         "contract": CONTRACT_VERSION,
@@ -316,12 +378,165 @@ def to_contract(view: dict, connection: str | None = None) -> str:
         # without this would produce a file that imports as a view reading nothing.
         doc["view"]["relation"] = None
         doc["compose"] = view["compose"]
+    return doc
+
+
+def to_contract(view: dict, connection: str | None = None) -> str:
+    """One published view as a registry YAML, with the header comment a reader wants."""
     header = (
         f"# Published view, exported from the Atelier console on "
         f"{time.strftime('%Y-%m-%d')}.\n"
         f"# Source: database #{view['database_id']} · {view['schema_name']}.{view['object_name']}\n"
     )
-    return header + yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
+    return header + _dump(contract_doc(view, connection))
+
+
+# ── a report as a file ───────────────────────────────────────────────────────────────────────────────
+#
+# A view contract says what data exists. A BUNDLE says what somebody made of it: the report, with its
+# columns, its filters, its wording and its sort, together with every view contract it needs to run —
+# a composition's parts included. That is the whole point: the file is self-contained, so an admin on
+# another Superset imports it and the report runs, instead of importing a report that points at
+# nothing.
+#
+# What a bundle deliberately does NOT carry: a connection's address or credentials (only its name and
+# kind, so a reader knows what to point it at), who owned the report, and who it was shared with.
+# Ownership and sharing are decisions of the instance that receives the file, never of the file.
+
+BUNDLE_VERSION = 1
+
+
+def report_doc(report: dict) -> dict:
+    """One saved report as named fields. Not the stored state blob: that is an internal shape, and a
+    file somebody is expected to open and edit has to say what each line means."""
+    st = report.get("state") or {}
+    sort = st.get("sort")
+    sort = sort if isinstance(sort, list) else ([sort] if sort else [])
+    return {
+        "id": report.get("slug"),
+        "name": report.get("name"),
+        "description": report.get("description") or None,
+        "tags": report.get("tags") or [],
+        "data": report.get("view_id"),
+        "columns": [{"name": c.get("name"), "agg": c.get("agg") or "none"}
+                    for c in (st.get("columns") or []) if c.get("name")],
+        "filters": [_plain({"name": f.get("name"), "op": f.get("op"), "value": f.get("value")})
+                    for f in (st.get("filters") or []) if f.get("name")],
+        "sort": [{"name": o.get("name"), "dir": o.get("dir") or "asc"}
+                 for o in sort if isinstance(o, dict) and o.get("name")],
+        "limit": st.get("limit") or 1000,
+        "totals": st.get("totals") is not False,
+        "display": {"density": "tight" if st.get("dens") == "tight" else "normal"},
+    }
+
+
+def read_report_doc(doc, where: str = "") -> dict:
+    """The same fields back, as something `save_report` understands.
+
+    It reads the report and nothing around it: no owner, no sharing, no audience. Those belong to the
+    instance doing the importing, and a file that names them is simply ignored on those points.
+    """
+    if not isinstance(doc, dict):
+        raise ContractError(f"{where}attendu une section par rapport, pas {type(doc).__name__}.")
+    name = " ".join(str(doc.get("name") or "").split())[:200]
+    view_id = str(doc.get("data") or doc.get("view") or "").strip()
+    if not view_id:
+        raise ContractError(f"{where}il manque « data » : le rapport ne dit pas quelles données il lit.")
+    for key in ("columns", "filters", "sort", "tags"):
+        if doc.get(key) is not None and not isinstance(doc.get(key), list):
+            raise ContractError(f"{where}« {key} » doit être une liste.")
+    display = doc.get("display") or {}
+    if not isinstance(display, dict):
+        raise ContractError(f"{where}« display » doit être une section.")
+    limit = doc.get("limit")
+    limit = int(limit) if isinstance(limit, int) and limit > 0 else 1000
+    state = {
+        "view": view_id,
+        "columns": [{"name": str(c.get("name")), "agg": str(c.get("agg") or "none")}
+                    for c in (doc.get("columns") or []) if isinstance(c, dict) and c.get("name")],
+        "filters": [_plain({"name": str(f.get("name")), "op": str(f.get("op") or "="),
+                            "value": f.get("value")})
+                    for f in (doc.get("filters") or []) if isinstance(f, dict) and f.get("name")],
+        "sort": [{"name": str(o.get("name")), "dir": "desc" if o.get("dir") == "desc" else "asc"}
+                 for o in (doc.get("sort") or []) if isinstance(o, dict) and o.get("name")],
+        "limit": limit,
+        "totals": doc.get("totals") is not False,
+        "dens": "tight" if display.get("density") == "tight" else "",
+        "name": name or "Rapport",
+    }
+    return {
+        "slug": (str(doc.get("id")).strip() or None) if doc.get("id") else None,
+        "name": name or "Rapport",
+        "description": (str(doc.get("description")).strip() or None) if doc.get("description") else None,
+        "tags": clean_tags(doc.get("tags")),
+        "view_id": view_id,
+        "state": state,
+    }
+
+
+def to_bundle(reports: list[dict], views: list[dict], connections: dict) -> str:
+    """One file holding reports, every view they read, and the names of the connections behind them.
+
+    `connections` maps a database id to `(name, kind)`. Only those two travel: a bundle is meant to be
+    committed and mailed around, and an address or a password in it would be a credential leak with a
+    YAML extension.
+    """
+    doc = {
+        "bundle": BUNDLE_VERSION,
+        "exported": time.strftime("%Y-%m-%d"),
+        "connections": [{"name": n, "type": k}
+                        for n, k in sorted({(n, k) for n, k in connections.values()})],
+        "reports": [report_doc(r) for r in reports],
+        "views": [contract_doc(v, (connections.get(v["database_id"]) or (None, None))[0])
+                  for v in views],
+    }
+    header = (
+        f"# Rapports exportés de l\u2019Atelier le {time.strftime('%Y-%m-%d')}.\n"
+        f"# {len(doc['reports'])} rapport(s), {len(doc['views'])} vue(s). Tout ce qu\u2019il faut pour "
+        f"les rejouer ailleurs.\n"
+        f"# Ce fichier ne contient aucune adresse de base ni aucun mot de passe.\n"
+    )
+    return header + _dump(doc)
+
+
+def from_bundle(text_in: str) -> dict:
+    """Read a bundle into the view records and report records the route will check and write.
+
+    A plain view contract is still accepted here, so one import button reads both kinds of file.
+    """
+    import yaml
+
+    try:
+        docs = [d for d in yaml.safe_load_all(text_in or "") if d is not None]
+    except yaml.YAMLError as exc:
+        raise ContractError(f"Ce fichier n\u2019est pas un YAML lisible. {exc}".strip()[:300]) from exc
+    if not docs:
+        raise ContractError("Ce fichier est vide.")
+
+    bundles = [d for d in docs if isinstance(d, dict) and "bundle" in d]
+    if not bundles:
+        # not a bundle: read it as one or more view contracts, so the same button takes both
+        return {"views": read_contract_docs(docs), "reports": []}
+    if len(bundles) != len(docs):
+        raise ContractError("Ce fichier mélange un bundle et des contrats isolés. "
+                            "Exportez-le à nouveau depuis la console.")
+
+    views, reports = [], []
+    for bundle in bundles:
+        version = bundle.get("bundle")
+        if version != BUNDLE_VERSION:
+            raise ContractError(f"Ce fichier est en version {version}, et cette console lit la "
+                                f"version {BUNDLE_VERSION}.")
+        raw_views = bundle.get("views") or []
+        raw_reports = bundle.get("reports") or []
+        if not isinstance(raw_views, list) or not isinstance(raw_reports, list):
+            raise ContractError("« views » et « reports » doivent être des listes.")
+        views.extend(read_contract_docs(raw_views) if raw_views else [])
+        for n, doc in enumerate(raw_reports, 1):
+            reports.append(read_report_doc(doc, f"Rapport {n} : " if len(raw_reports) > 1 else ""))
+    if not views and not reports:
+        raise ContractError("Ce fichier ne contient ni vue ni rapport.")
+    return {"views": views, "reports": reports}
 
 
 class ContractError(ValueError):
@@ -344,6 +559,12 @@ def from_contract(text_in: str) -> list[dict]:
         raise ContractError(f"Ce fichier n\u2019est pas un YAML lisible. {exc}".strip()[:300]) from exc
     if not docs:
         raise ContractError("Ce fichier ne contient aucun contrat.")
+    return read_contract_docs(docs)
+
+
+def read_contract_docs(docs: list) -> list[dict]:
+    """The same reading, from documents already parsed — so a bundle can hand over its `views:` section
+    without writing it back out to text first."""
     out = []
     for n, doc in enumerate(docs, 1):
         where = f"Contrat {n} : " if len(docs) > 1 else ""
@@ -406,10 +627,40 @@ def from_contract(text_in: str) -> list[dict]:
 def _report_to_dict(row: Any) -> dict:
     d = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
     d["state"] = json.loads(d.pop("state_json") or "{}")
+    d["tags"] = json.loads(d.pop("tags_json", None) or "[]")
+    d["history"] = json.loads(d.pop("history_json", None) or "[]")
+    d["updated_by"] = d.get("updated_by") or d.get("owner")
     for key in ("created_at", "updated_at"):
         if d.get(key) is not None:
             d[key] = str(d[key])[:19]
     return d
+
+
+def clean_tags(value) -> list[str]:
+    """Free labels, deduplicated, trimmed and capped. They sort and filter a list; none of them is a
+    permission, so nothing here decides who may read anything."""
+    out = []
+    for t in (value or [])[:20]:
+        label = " ".join(str(t).split())[:40]
+        if label and label not in out:
+            out.append(label)
+    return out
+
+
+def note_history(slug: str, who: str, action: str, detail: str = "") -> None:
+    """Append one line to a report's trail. Sharing and renaming are events a reader asks about later,
+    and `updated_at` alone cannot answer « who » or « what »."""
+    session = _session()
+    row = session.execute(text(f"select history_json from {REPORTS} where slug = :s"),
+                          {"s": slug}).fetchone()
+    if row is None:
+        return
+    past = json.loads((row._mapping.get("history_json") if hasattr(row, "_mapping") else row[0]) or "[]")
+    past.append({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "who": who,
+                 "action": action, "detail": detail or None})
+    session.execute(text(f"update {REPORTS} set history_json = :h where slug = :s"),
+                    {"h": json.dumps(past[-HISTORY_KEPT:], ensure_ascii=False), "s": slug})
+    session.commit()
 
 
 def reports_for(owner: str) -> list[dict]:
@@ -435,31 +686,43 @@ def get_report(slug: str, owner: str | None) -> dict | None:
     return _report_to_dict(row) if row else None
 
 
-def save_report(slug: str | None, name: str, owner: str, view_id: str, state: dict) -> dict:
+def save_report(slug: str | None, name: str, owner: str, view_id: str, state: dict,
+                description: str | None = None, tags=None, by: str | None = None) -> dict:
     """Create a report, or replace the one this person owns under that slug.
 
     The owner is part of the key on purpose: a slug guessed from someone else's URL updates nothing.
+    `owner` is therefore WHOSE the report is, not who is saving: an administrator replacing somebody
+    else's report passes that person's name here and their own as `by`, so the row keeps its author
+    and the trail still says who actually changed it.
     """
     session = _session()
+    new_row = not slug
     slug = slug or f"r{int(time.time() * 1000):x}"
     params = {
         "slug": slug, "name": name or "Rapport", "owner": owner, "view_id": view_id,
-        "state_json": json.dumps(state or {}, ensure_ascii=False),
+        "state_json": json.dumps(_plain(state or {}), ensure_ascii=False),
+        "description": (description or None),
+        "tags_json": json.dumps(clean_tags(tags), ensure_ascii=False),
+        "by": by or owner,
     }
     session.execute(text(f"""
-        insert into {REPORTS} (slug, name, owner, view_id, state_json, created_at, updated_at)
-        values (:slug, :name, :owner, :view_id, :state_json, now(), now())
+        insert into {REPORTS} (slug, name, owner, view_id, state_json, description, tags_json,
+                               updated_by, created_at, updated_at)
+        values (:slug, :name, :owner, :view_id, :state_json, :description, :tags_json,
+                :by, now(), now())
         on conflict (slug) do update set
             name = excluded.name, view_id = excluded.view_id, state_json = excluded.state_json,
-            updated_at = now()
+            description = excluded.description, tags_json = excluded.tags_json,
+            updated_by = excluded.updated_by, updated_at = now()
         where {REPORTS}.owner = excluded.owner
     """), params)
     session.commit()
     saved = get_report(slug, owner)
     if saved is None:                    # the slug exists, but it is somebody else's
         raise PermissionError("Ce rapport appartient à quelqu’un d’autre.")
-    log.info("atelier: %s saved report %s (%s)", owner, slug, view_id)
-    return saved
+    note_history(slug, params["by"], "créé" if new_row else "modifié", name or None)
+    log.info("atelier: %s saved report %s (%s)", params["by"], slug, view_id)
+    return get_report(slug, owner) or saved
 
 
 def shared_reports() -> list[dict]:
@@ -483,8 +746,10 @@ def set_shared(slug: str, shared: bool, owner: str | None) -> bool:
     args = {"s": slug, "v": bool(shared)}
     if owner is not None:
         args["o"] = owner
+    # Sharing is not editing. Bumping `updated_at` here made « modifié le » point at the moment
+    # somebody flicked the share switch, which is the one question that column is asked.
     done = session.execute(
-        text(f"update {REPORTS} set shared = :v, updated_at = now() where slug = :s{mine}"), args).rowcount
+        text(f"update {REPORTS} set shared = :v where slug = :s{mine}"), args).rowcount
     session.commit()
     return bool(done)
 
