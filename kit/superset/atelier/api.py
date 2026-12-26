@@ -444,10 +444,17 @@ def install(app) -> None:  # noqa: ANN001
             view = None
         if not view:
             return deny("Ces données ne sont plus publiées.", 400)
+        column = request.args.get("column") or ""
+        # A composed column belongs to one of the parts. Ask THAT source for its values: the composition
+        # has no connection of its own, and the values of a key are the first part's values.
+        if compose.is_composed(view):
+            try:
+                view, column = compose.owner_of(view, _members_for(view), column)
+            except Refused as exc:
+                return jsonify({"error": exc.message}), exc.status
         try:
             with _open(view) as engine:
-                compiled = compile_values(view, engine, request.args.get("column") or "",
-                                          request.args.get("q") or None)
+                compiled = compile_values(view, engine, column, request.args.get("q") or None)
                 _names, rows, _ms, capped = _execute(engine, compiled)
         except Refused as exc:
             return jsonify({"error": exc.message}), exc.status

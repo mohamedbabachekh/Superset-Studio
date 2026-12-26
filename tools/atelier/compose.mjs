@@ -144,6 +144,18 @@ j = await r.json();
 ok("a filter owned by the second part is applied there", r.status === 200 && j.rows.length === 0,
    "HTTP " + r.status + ", " + (j.rows || []).length + " lignes");
 
+console.log("\n— the filter picker asks the source that holds the column —");
+r = await A.get(`/api/values?view=${encodeURIComponent(VID)}&column=region`);
+j = await r.json();
+ok("a key's values come from the first part", r.status === 200 && j.values.length === left.rows.length,
+   "HTTP " + r.status + ", " + (j.values || []).length + " valeurs");
+r = await A.get(`/api/values?view=${encodeURIComponent(VID)}&column=cem__rat`);
+j = await r.json();
+ok("a second part's values come from that part", r.status === 200 && (j.values || []).length > 0,
+   JSON.stringify((j.values || []).slice(0, 4)));
+r = await A.get(`/api/values?view=${encodeURIComponent(VID)}&column=nulle__part`);
+ok("a column of no part is refused", r.status >= 400, (await r.json()).error);
+
 // ── what it refuses ──────────────────────────────────────────────────────────────────────────────────
 console.log("\n— what it refuses —");
 for (const t of [

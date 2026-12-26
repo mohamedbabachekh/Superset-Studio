@@ -152,6 +152,23 @@ def catalogue(recipe: dict, member: dict) -> list[dict]:
     return cols
 
 
+def owner_of(view: dict, member: dict, column: str) -> tuple[dict, str]:
+    """Which published view actually holds a composed column, and what it is called there.
+
+    The filter picker needs real values, and a composition has no connection to ask. A key is answered by
+    the first part, since the key is the same value on every side.
+    """
+    recipe = view["compose"]
+    first = recipe["parts"][0]
+    if recipe["kind"] != "union" and column in first["key"]:
+        return member[first["view"]], column
+    prefix = _part_of(column, recipe)
+    if not prefix:
+        raise Refused(f"La colonne « {column} » n’appartient à aucune des vues combinées.")
+    part = next(p for p in recipe["parts"] if p["prefix"] == prefix)
+    return member[part["view"]], column.split("__", 1)[1]
+
+
 def _part_of(name: str, recipe: dict) -> str | None:
     head = name.split("__", 1)[0]
     return head if any(p["prefix"] == head for p in recipe["parts"]) else None
