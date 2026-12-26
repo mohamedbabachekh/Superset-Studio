@@ -66,6 +66,7 @@
       <div class="bar">
         <span id="count" class="muted" role="status"></span>
         <span class="tag warn" id="cut" hidden></span>
+        <button class="b ghost small" id="ran" hidden aria-haspopup="dialog"></button>
         <span class="grow"></span>
         <div class="menu">
           <button class="b ghost small" data-menu aria-expanded="false" id="btn-view"><svg class="ic"><use href="#i-cog"/></svg>Affichage</button>
@@ -276,11 +277,42 @@
   // a page that failed to draw.
   function blank(t,p,btn,icon){$('res').innerHTML='<div class="blank">'+(icon===null?'':'<span class="ill">'+ic(icon||'sheet')+'</span>')
     +'<h2>'+esc(t)+'</h2>'+(p?'<p>'+esc(p)+'</p>':'')+(btn||'')+'</div>';$('foot').hidden=true;}
+  // The execution panel. It reads what /api/run already answered — nothing new is asked of the
+  // database to draw it — and it is the place a freshness or cache line will belong when there is one.
+  function ranPanel(){
+    var L=st.last;if(!L)return;
+    var v=view()||{},n=L.rows.length;
+    var html='<h2>Cette exécution</h2><ul class="plan">'
+      +'<li><b>Lancée</b> le '+(st.ranAt||new Date()).toLocaleDateString('fr-FR')
+        +' à '+(st.ranAt||new Date()).toLocaleTimeString('fr-FR')+'</li>'
+      +'<li><b>Durée</b> '+(L.ms!=null?(L.ms<1000?L.ms+' ms':(L.ms/1000).toFixed(2)+' s'):'—')+'</li>'
+      +'<li><b>Lignes</b> '+fmt(n)+(L.truncated?' <span class="tag warn">limité à '+fmt(L.cap||n)+'</span>'
+        +' <small class="muted">la source en a davantage ; affinez les filtres ou regroupez</small>':'')+'</li>'
+      +'<li><b>Colonnes</b> '+(L.columns||[]).length+(L.grouped?' <span class="tag">regroupées</span>':'')+'</li>'
+      +'<li><b>Données</b> '+esc(S.nice(v.label,v.view_id||''))+'</li>';
+    if(L.parts&&L.parts.length){
+      html+='<li><b>Sources interrogées</b><ul class="plan" style="margin:6px 0 0">'
+        +L.parts.map(function(p){return '<li>'+esc(p.label||p.view||'?')
+          +' <small class="muted">'+fmt(p.rows!=null?p.rows:0)+' lignes'
+          +(p.ms!=null?' · '+p.ms+' ms':'')+'</small></li>';}).join('')+'</ul></li>';
+    }
+    html+='</ul><p class="help">Un rapport ne garde aucune donnée : rouvrir le rapport relance la même '
+      +'requête. Les chiffres ci-dessus sont ceux de cette exécution.</p>';
+    S.askRich(html,null);
+  }
+
   function render(all){
     var L=st.last,n=L?L.rows.length:0;
     $('cut').hidden=!(L&&L.truncated);
     $('count').textContent=L?(L.truncated?'':fmt(n)+(n>1?' lignes':' ligne')):'';
     if(L&&L.truncated)$('cut').textContent='Limité aux '+fmt(n)+' premières lignes';
+    // WHAT ACTUALLY RAN, where the result is. « Les chiffres sont-ils d'aujourd'hui, et d'où
+    // viennent-ils » is the first question anybody asks of a report they did not build, and until now
+    // the screen answered neither. The button carries the short answer; the dialog carries the rest.
+    var ran=$('ran');
+    if(ran){ran.hidden=!L;
+      if(L)ran.textContent=(L.ms!=null?(L.ms<1000?L.ms+' ms':(L.ms/1000).toFixed(1)+' s'):'')
+        +' · '+(st.ranAt||new Date()).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});}
     chrome();
     if(!L)return;
     if(st.sql){$('res').innerHTML='<pre>'+esc(L.sql||'')+(L.params&&Object.keys(L.params).length?'\n\n-- '+esc(JSON.stringify(L.params)):'')+'</pre>';$('foot').hidden=true;return;}
@@ -317,7 +349,7 @@
     }
     $('res').classList.add('busy');if(!st.last)blank('Chargement…','',null,null);
     S.api('run',{body:{view:st.view,columns:st.cols,filters:st.flts.filter(ready),sort:st.sort,limit:st.limit,totals:st.totals}})
-      .then(function(j){if(mine!==seq)return;$('res').classList.remove('busy');S.note('');st.last=j;st.page=0;render();$('res').scrollTop=0;})
+      .then(function(j){if(mine!==seq)return;$('res').classList.remove('busy');S.note('');st.last=j;st.ranAt=new Date();st.page=0;render();$('res').scrollTop=0;})
       .catch(function(e){if(mine!==seq)return;$('res').classList.remove('busy');st.last=null;render();
         blank('Le tableau n\u2019a pas pu être calculé',e.message,'<button class="b" data-do="run">'+ic('redo')+'Réessayer</button>','warn');});
   }
@@ -410,6 +442,7 @@
     function hit(a){var x=t.closest('['+a+']');return x?x.getAttribute(a):null;}
     var a,m=t.closest('[data-menu]');
     if(m){S.toggleMenu(m);return;}
+    if(t.closest('#ran')){ranPanel();return;}
     if(t.closest('.it'))S.closeMenus();
     if((a=hit('data-do'))!==null){ACT[a]();return;}
     if((a=hit('data-export'))!==null){exportAs(a);return;}

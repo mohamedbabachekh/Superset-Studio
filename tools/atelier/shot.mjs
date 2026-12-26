@@ -254,6 +254,21 @@ try {
     ws.close(); chrome.kill(); process.exit(0);
   }
 
+  // « ran » opens a report and asks the screen what actually ran.
+  if (STEPS === "ran") {
+    await go(BASE + "/sharpsight/atelier/");
+    await until("document.querySelector('#ss-atelier .f')", "the builder");
+    await sleep(1500);
+    await click('[data-do="all"]'); await settled();
+    await say("the run badge says", "(document.querySelector('#ss-atelier #ran')||{}).innerText");
+    await click("#ran");
+    await until("document.querySelector('#ss-atelier #dlg ul.plan')", "the execution panel");
+    await sleep(400);
+    await say("it reports", "[...document.querySelectorAll('#ss-atelier #dlg > .rich > ul.plan > li')].map(l=>l.innerText.replace(/\\s+/g,' ').trim())");
+    await shot("45-execution", false);
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
   // « list » walks the Rapports list the way an admin does: tick rows, read what the row says about
   // them, open the properties, and export the selection as a bundle.
   if (STEPS === "list") {
