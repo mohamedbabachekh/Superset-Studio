@@ -697,6 +697,33 @@ def install(app) -> None:  # noqa: ANN001
         log.info("atelier: %s %s report %s", who, "shared" if wanted else "unshared", slug)
         return jsonify({"ok": True, "shared": wanted})
 
+    @bp.route("/api/reports/<slug>/properties", methods=["POST"])
+    def api_report_properties(slug: str):
+        """The title, the description and the tags, without re-sending the query.
+
+        Its own route because the save route compiles the state before storing, and renaming a report
+        or filing it under a tag is not a reason to go back to the database — nor a reason to fail
+        because the view behind it is momentarily unreachable.
+        """
+        stop = refuse_read()
+        if stop:
+            return stop
+        who = getattr(current_user, "username", "?")
+        report = store.get_report_any(slug)
+        if not report:
+            return deny("Rapport introuvable.", 404)
+        if report["owner"] != who and not may_publish():
+            return deny("Ce rapport appartient à quelqu’un d’autre.", 403)
+        body = request.get_json(silent=True) or {}
+        name = " ".join(str(body.get("name") or report["name"]).split())[:200] or report["name"]
+        try:
+            saved = store.save_report(slug, name, report["owner"], report["view_id"], report["state"],
+                                      description=body.get("description"),
+                                      tags=body.get("tags"), by=who)
+        except PermissionError as exc:
+            return deny(str(exc), 403)
+        return jsonify(saved)
+
     # ── a report as a file ────────────────────────────────────────────────────────────────────────────
     #
     # The ask these answer, in the user's words: « if I select a report I can download the YAML, modify

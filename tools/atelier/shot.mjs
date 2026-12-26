@@ -254,6 +254,57 @@ try {
     ws.close(); chrome.kill(); process.exit(0);
   }
 
+  // « list » walks the Rapports list the way an admin does: tick rows, read what the row says about
+  // them, open the properties, and export the selection as a bundle.
+  if (STEPS === "list") {
+    await go(BASE + "/sharpsight/atelier/rapports/");
+    await until("document.querySelector('#ss-atelier table.l tbody tr')", "the reports list");
+    await sleep(600);
+    await say("header buttons", "[...document.querySelectorAll('#ss-atelier .head a, #ss-atelier .head button')].map(b=>b.innerText.trim()).filter(Boolean)");
+    await say("columns", "[...document.querySelectorAll('#ss-atelier table.l thead th')].map(h=>h.innerText.trim())");
+    await say("row actions", "[...document.querySelectorAll('#ss-atelier table.l tbody tr')][0] ? [...document.querySelectorAll('#ss-atelier table.l tbody tr')][0].querySelectorAll('td:last-child button').length : 0");
+    await shot("41-list", false);
+
+    await js("document.querySelector('#ss-atelier td.pick input').click();1");
+    await sleep(300);
+    await say("the export button now says", "document.querySelector('#ss-atelier #b-exp').innerText.trim()");
+    await say("the ticked row is held apart", "!!document.querySelector('#ss-atelier table.l tbody tr.on')");
+    await js("document.querySelector('#ss-atelier #all').click();1");
+    await sleep(300);
+    await say("ticking the header takes every shown row", "document.querySelector('#ss-atelier #b-exp').innerText.trim()");
+    await shot("42-list-picked", false);
+
+    await js("document.querySelector('#ss-atelier #all').click();1"); await sleep(200);
+    await js("var b=document.querySelector('#ss-atelier [data-prop]');if(b)b.click();1");
+    await until("document.querySelector('#ss-atelier #dlg #p-tags')", "the properties dialog");
+    await sleep(400);
+    await say("properties asks for", "[...document.querySelectorAll('#ss-atelier #dlg .lab')].map(l=>l.innerText.trim())");
+    await say("and shows the trail", "(document.querySelector('#ss-atelier #dlg .plan')||document.querySelector('#ss-atelier #dlg .help')||{}).innerText.replace(/\\s+/g,' ').trim().slice(0,120)");
+    await shot("43-properties", false);
+    await js("var b=[...document.querySelectorAll('#ss-atelier #dlg button')].find(x=>/Annuler/.test(x.innerText));if(b)b.click();1");
+    await sleep(300);
+
+    // THE IMPORT PLAN, DRIVEN THE WAY A PERSON DRIVES IT: a real file on the real file input. The API
+    // side is covered by reports.mjs; what only a browser can answer is whether the plan reads.
+    const sent = await js(`(async function(){
+      var slug = document.querySelector('#ss-atelier [data-yaml]').getAttribute('data-yaml');
+      var text = await (await fetch('/sharpsight/atelier/api/reports/' + encodeURIComponent(slug) + '/bundle')).text();
+      var dt = new DataTransfer();
+      dt.items.add(new File([text], 'rapport.yaml', {type:'text/yaml'}));
+      var input = document.getElementById('pick');
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', {bubbles:true}));
+      return text.length;})()`);
+    await say("bundle handed to the file input", JSON.stringify(String(sent)));
+    await until("document.querySelector('#ss-atelier #dlg ul.plan')", "the import plan");
+    await sleep(500);
+    await say("the plan says", "[...document.querySelectorAll('#ss-atelier #dlg ul.plan li')].map(l=>l.innerText.replace(/\\s+/g,' ').trim())");
+    await say("the button", "[...document.querySelectorAll('#ss-atelier #dlg .acts button')].map(b=>b.innerText.trim())");
+    await say("it offers to replace the view too", "!!document.querySelector('#ss-atelier #dlg #rv')");
+    await shot("44-import-plan", false);
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
   // « yaml » drives the contract buttons on the list: export the file, then import it back and read the
   // plan the server answered with.
   if (STEPS === "yaml") {

@@ -170,6 +170,16 @@ ok("admin", "and so is a share written in the file", got.shared === false, Strin
      JSON.stringify(j.views.map(v => v.view_id + ":" + v.replacing)));
 }
 
+// the list page itself must not offer a reader the buttons it would refuse
+{
+  const page = await (await C.get("/rapports/")).text();
+  ok("client", "the reader's list offers no import or export",
+     !page.includes('id="b-imp"') && !page.includes('id="b-exp"') && /MAY_DEFINE=false/.test(page),
+     (page.match(/MAY_DEFINE=\w+/) || ["(absent)"])[0]);
+  const mine = await (await A.get("/rapports/")).text();
+  ok("admin", "and an administrator's does", mine.includes('id="b-imp"') && /MAY_DEFINE=true/.test(mine));
+}
+
 // ── 5. a composition travels with its parts ──────────────────────────────────────────────────────────
 console.log("\n— a composition brings its parts along —");
 {

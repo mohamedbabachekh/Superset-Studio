@@ -291,6 +291,14 @@
   #ss-atelier .part .grow{flex:1 1 auto;min-width:0}
   #ss-atelier .part .lab{display:block;margin-bottom:4px}
   #ss-atelier .part button[data-drop]{margin-bottom:1px}
+  /* The reports list picks rows the way Superset's dashboard list does: a narrow tick column, and the
+     chosen rows held visibly apart from the rest. */
+  #ss-atelier th.pick, #ss-atelier td.pick { width: 36px; padding-right: 0; text-align: center; }
+  #ss-atelier td.pick input, #ss-atelier th.pick input { width: 15px; height: 15px; cursor: pointer; accent-color: var(--ss-accent, #1d4ed8); }
+  #ss-atelier table.l tbody tr.on { background: var(--ss-pick, #eef4ff); }
+  #ss-atelier button.tag.pick { cursor: pointer; border: 1px solid transparent; font: inherit; font-size: 11px; }
+  #ss-atelier button.tag.pick:hover { border-color: currentColor; }
+
   /* Jinja reads a brace followed by a hash as the start of a comment, and this file is included
      into a template: never let a brace sit directly before a selector that starts with a hash. */
   @media (max-width:900px){
@@ -308,7 +316,15 @@
   #ss-atelier ul.plan li:last-child{border-bottom:0}
   #ss-atelier ul.plan code{font-size:12px;color:var(--muted)}
   #ss-atelier ul.plan.bad li{color:var(--muted)}
-  #ss-atelier dialog .rich{min-width:min(620px,86vw)}
+  #ss-atelier dialog .rich{width:min(620px,86vw);max-width:100%;box-sizing:border-box}
+  /* A « .form » was written for a full-width page: twelve columns and its own outer padding. Dropped
+     into a dialog it pushed past both edges, so the headings sat off-screen on the left and the page
+     grew a horizontal scrollbar. Inside a dialog it keeps the grid and gives up the page padding. */
+  #ss-atelier dialog .rich .form{padding:0 0 4px;gap:12px 14px}
+  #ss-atelier dialog .rich .form > *{min-width:0}
+  #ss-atelier dialog .rich .form .in{width:100%;box-sizing:border-box}
+  #ss-atelier dialog .rich .form textarea.in{min-height:64px;resize:vertical}
+  #ss-atelier dialog .rich h2:not(:first-child){margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}
 
   @media print {
     @page { margin: 14mm; }
