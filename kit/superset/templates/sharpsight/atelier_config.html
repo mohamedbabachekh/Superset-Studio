@@ -95,7 +95,7 @@
   }
 
   function edit(v){
-    ed={db:v?v.database_id:'',schema:v?v.schema_name:'',rel:v?v.object_name:'',known:!!v,cols:null,
+    ed={db:v?v.database_id:'',schema:v?v.schema_name:'',rel:v?v.object_name:'',known:!!v,cols:null,view_id:v?v.view_id:null,
         meta:v?Object.assign({},v):null, savedCols:v?(v.columns||[]).slice():null, est:v?v.row_estimate:null,
         mode:(v&&v.definition_sql)?'sql':'rel',sql:(v&&v.definition_sql)||''};
     if(ed.mode==='sql'&&!ed.schema)ed.schema='atelier';
@@ -171,13 +171,20 @@
   function slow(sel,me){var t=setTimeout(function(){if(ed===me&&sel.disabled)sel.innerHTML=opt('','La source met du temps à répondre…');},3000);
     return function(){clearTimeout(t);};}
   function schemas(){
-    var me=ed,s=$('s-sc');s.disabled=true;s.innerHTML=opt('','Chargement…');$('s-rel').innerHTML='';$('s-rel').disabled=true;
+    // Switching to « Requête SQL » removes these two selects while a schema listing may still be in
+    // flight; a listing that comes back to a pane that is gone has nothing to do.
+    var me=ed,s=$('s-sc'),rel=$('s-rel');
+    if(!s)return;
+    s.disabled=true;s.innerHTML=opt('','Chargement…');
+    if(rel){rel.innerHTML='';rel.disabled=true;}
     var done=slow(s,me);
     S.api('sources/'+ed.db+'/schemas').then(function(j){done();if(ed!==me)return;s.innerHTML=opt('','Choisir',!ed.schema)+j.schemas.map(function(x){return opt(x,x,x===ed.schema);}).join('');s.disabled=false;if(ed.schema)relations();})
       .catch(function(e){done();if(ed!==me)return;s.innerHTML=opt('','Source injoignable');fail(e);});
   }
   function relations(){
-    var me=ed,s=$('s-rel');s.disabled=true;s.innerHTML=opt('','Chargement…');
+    var me=ed,s=$('s-rel');
+    if(!s)return;
+    s.disabled=true;s.innerHTML=opt('','Chargement…');
     var done=slow(s,me);
     S.api('sources/'+ed.db+'/relations?schema='+encodeURIComponent(ed.schema)).then(function(j){done();if(ed!==me)return;
       function grp(k,l){var r=j.relations.filter(function(x){return x.kind===k;});
@@ -199,8 +206,8 @@
     $('conf').innerHTML='<div class="box"><h2>Présentation</h2><div class="form">'
       +(ed.mode==='sql'?'<div style="grid-column:span 4"><label class="lab" for="m-rel">Identifiant technique</label>'
         +'<input class="in" id="m-rel" maxlength="60" value="'+esc(ed.rel||'')+'" placeholder="v_ma_synthese">'
-        +'<p class="help">Sert d’identifiant : '+esc(ed.schema||'(schéma)')+'.&lt;identifiant&gt;. Il ne crée rien dans la source.</p></div>':'')
-      +'<div style="grid-column:span '+(ed.mode==='sql'?'4':'5')+'"><label class="lab" for="m-label">Nom affiché</label><input class="in" id="m-label" maxlength="120" value="'+esc(S.nice(m.label,ed.rel))+'"></div>'
+        +'<p class="help">Sert d’identifiant : '+esc(ed.schema||'(schéma)')+'.&lt;identifiant&gt;. <b>Rien n’est créé dans la base source</b> : la requête est enregistrée ici et rejouée à chaque lecture.<br>Convention de la plateforme : <code>v_sujet_maille_période</code>, comme <code>v_qualite_region_jour</code>.</p></div>':'')
+      +'<div style="grid-column:span '+(ed.mode==='sql'?'4':'5')+'"><label class="lab" for="m-label">Nom affiché</label><input class="in" id="m-label" maxlength="120" value="'+esc(S.nice(m.label,ed.rel))+'"'+(ed.mode==='sql'&&!ed.known?' data-suggest':'')+'></div>'
       +'<div style="grid-column:span 7"><label class="lab" for="m-desc">Description</label><textarea class="in" id="m-desc" maxlength="400">'+esc(m.description||'')+'</textarea></div>'
       +'<div style="grid-column:span 5"><label class="lab" for="m-max">Lignes par rapport, au maximum</label><input class="in" type="number" id="m-max" min="1" max="10000" value="'+(m.max_rows||10000)+'"></div>'
       +(ed.est==null?'<div style="grid-column:span 7"><label class="lab">Exiger un calcul au-delà de</label><input class="in" type="number" id="m-deny" value="'+(m.deny_raw_over==null?'':m.deny_raw_over)+'" disabled><p class="help">Cette source ne donne pas d\u2019estimation du nombre de lignes, donc ce seuil ne pourrait jamais se déclencher.</p></div>'
@@ -229,6 +236,30 @@
             +'<td><div class="calc">'+AGGS.map(function(a){return '<label class="chk"'+(a[0]==='sum'&&RATIO.test(c.name)?' title="Additionner un taux ou un score donne un résultat faux"':'')+'><input type="checkbox" data-c="'+i+'" data-k="agg" value="'+a[0]+'"'+((c.aggs||[]).indexOf(a[0])>=0?' checked':'')+'>'+a[1]+'</label>';}).join('')+'</div></td>'
             :'<td></td><td></td><td></td>')+'</tr>';}).join('')+'</tbody></table></div>';
   }
+  // « Synthèse par région » → « v_synthese_par_region ». Accents dropped, the kit's own prefix kept, and
+  // only while nobody has typed an identifier: a suggestion that overwrites a decision is a bug.
+  function suggest(label){
+    var t=(label||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+      .replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'').replace(/_{2,}/g,'_').slice(0,57);
+    return t?(/^v_/.test(t)?t:'v_'+t):'';
+  }
+  // WHAT A CHANGE WOULD COST SOMEBODY ELSE. Asked before saving an edit, never before a first publish.
+  function impact(cols){
+    return S.api('published/'+encodeURIComponent(ed.view_id)+'/usage').then(function(j){
+      var live={};cols.forEach(function(c){if(!c.hidden)live[c.name]=1;});
+      var hurt=(j.reports||[]).map(function(r){
+        var lost=(r.columns||[]).filter(function(n){return !live[n];});
+        return lost.length?{name:r.name,owner:r.owner,lost:lost}:null;}).filter(Boolean);
+      if(!hurt.length)return true;
+      var who=hurt.slice(0,4).map(function(h){return '« '+h.name+' » ('+h.owner+') perdrait '+h.lost.join(', ');}).join(' ; ');
+      return S.ask('Des rapports utilisent ces colonnes',
+        hurt.length+(hurt.length>1
+          ?' rapports enregistrés ne retrouveront plus toutes leurs colonnes. '
+          :' rapport enregistré ne retrouvera plus toutes ses colonnes. ')
+        +who+(hurt.length>4?' ; et '+(hurt.length-4)+' autre.':'.')
+        +(hurt.length>1?' Ils s’ouvriront sans elles.':' Il s’ouvrira sans elles.'),'Enregistrer quand même',true);
+    }).catch(function(){return true;});   // the usage check is advice: it never blocks a save on its own
+  }
   function publish(btn){
     var cols=ed.cols.map(function(c,i){
       function g(k){return document.querySelector('#conf [data-c="'+i+'"][data-k="'+k+'"]');}
@@ -244,14 +275,34 @@
       if(!/^[a-z][a-z0-9_]{2,59}$/.test(ed.rel)){btn.disabled=false;
         return S.note('err','Donnez un identifiant technique : lettres minuscules, chiffres et « _ », à partir de trois caractères.');}
     }
-    S.api('published',{body:{database_id:+ed.db,schema_name:ed.schema,object_name:ed.rel,definition_sql:ed.mode==='sql'?ed.sql:'',label:$('m-label').value.trim()||ed.rel,description:$('m-desc').value.trim()||null,
-      certified:$('m-cert').checked,exportable:$('m-exp').checked,max_rows:+$('m-max').value||10000,deny_raw_over:deny===''?null:+deny,row_estimate:ed.est,columns:cols,
-      domaine:$('m-dom').value.trim(),thematique:$('m-the').value.trim(),
-      audience:MAY_RELEASE?$('m-aud').value:undefined}})
-      .then(function(){S.toast(was?'Modifications enregistrées':'Vue publiée');list();}).catch(function(e){btn.disabled=false;fail(e);});
+    var label=$('m-label').value.trim()||ed.rel;
+    (was?impact(cols):Promise.resolve(true)).then(function(go){
+      if(!go){btn.disabled=false;return;}
+      return S.api('published',{body:{database_id:+ed.db,schema_name:ed.schema,object_name:ed.rel,definition_sql:ed.mode==='sql'?ed.sql:'',label:label,description:$('m-desc').value.trim()||null,
+        certified:$('m-cert').checked,exportable:$('m-exp').checked,max_rows:+$('m-max').value||10000,deny_raw_over:deny===''?null:+deny,row_estimate:ed.est,columns:cols,
+        domaine:$('m-dom').value.trim(),thematique:$('m-the').value.trim(),creating:!was,
+        audience:MAY_RELEASE?$('m-aud').value:undefined}})
+        .then(function(j){
+          S.toast(was?'Modifications enregistrées':'Vue publiée');
+          if(was)return list();
+          // A view exists to be reported on. Offer the next step instead of dropping the analyst
+          // back on a list where they have to find their own work again.
+          return S.ask('Vue publiée','« '+label+' » est enregistrée. Voulez-vous construire un rapport dessus maintenant ?','Créer un rapport')
+            .then(function(y){if(y)location.href=S.ROOT+'/?vue='+encodeURIComponent(j.view_id||(ed.schema+'.'+ed.rel));else list();});
+        });
+    }).catch(function(e){btn.disabled=false;fail(e);});
   }
 
   var root=$('ss-atelier');
+  // The display name fills the technical identifier until somebody types one of their own.
+  root.addEventListener('input',function(e){
+    var t=e.target;
+    if(t&&t.hasAttribute&&t.hasAttribute('data-suggest')){
+      var id=$('m-rel');
+      if(id&&!id.dataset.touched){id.value=suggest(t.value);ed.rel=id.value;}
+    }
+    if(t&&t.id==='m-rel')t.dataset.touched='1';
+  });
   root.addEventListener('click',function(e){
     var t=e.target,a;
     if(t.closest('[data-new]')){edit(null);return;}

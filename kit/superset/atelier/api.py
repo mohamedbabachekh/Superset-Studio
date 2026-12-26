@@ -773,6 +773,11 @@ def install(app) -> None:  # noqa: ANN001
         if not any(not c.get("hidden") for c in columns):
             return deny("Publiez au moins une colonne visible.", 400)
         known = store.get_view(f'{body["schema_name"]}.{body["object_name"]}', include_disabled=True)
+        # « Je crée » is not « je modifie ». The console says which it is, and a name already taken is
+        # refused by its name rather than quietly becoming an edit of somebody else's work.
+        if known and body.get("creating"):
+            return deny(f'« {known.get("label") or known["view_id"]} » existe déjà sur cet identifiant. '
+                        "Choisissez-en un autre, ou ouvrez la vue existante pour la modifier.", 409)
         if known and not _mine(known):
             return deny("Cette vue appartient à quelqu’un d’autre, ou elle est déjà ouverte aux "
                         "clients. Demandez à un administrateur.", 403)
@@ -827,6 +832,33 @@ def install(app) -> None:  # noqa: ANN001
         body = request.get_json(silent=True) or {}
         store.set_enabled(view_id, bool(body.get("enabled")), getattr(current_user, "username", "?"))
         return jsonify({"ok": True})
+
+    @bp.route("/api/published/<path:view_id>/usage")
+    def api_view_usage(view_id: str):
+        """Which saved reports read this view, and which columns they name.
+
+        Changing a view is not a private act once somebody has built on it: hiding a column, or dropping
+        it from a rewritten query, silently empties a colleague's report the next time they open it. The
+        console asks this before it saves, and names the reports it would break.
+        """
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        view = store.get_view(view_id, include_disabled=True)
+        if not view:
+            return deny("Vue inconnue.", 404)
+        out = []
+        for r in store.all_reports():
+            if r["view_id"] != view_id:
+                continue
+            state = r.get("state") or {}
+            wanted = {c.get("name") for c in (state.get("columns") or []) if c.get("name")}
+            wanted |= {f.get("column") for f in (state.get("filters") or []) if f.get("column")}
+            for srt in (state.get("sort") if isinstance(state.get("sort"), list) else [state.get("sort")]):
+                if isinstance(srt, dict) and srt.get("name"):
+                    wanted.add(srt["name"])
+            out.append({"slug": r["slug"], "name": r["name"], "owner": r["owner"],
+                        "shared": bool(r.get("shared")), "columns": sorted(c for c in wanted if c)})
+        return jsonify({"reports": out})
 
     @bp.route("/api/published/<path:view_id>/contract")
     def api_contract(view_id: str):

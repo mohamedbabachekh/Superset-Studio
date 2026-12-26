@@ -495,8 +495,11 @@
     // Views somebody has named come first; one still showing its technical name is not what to open on.
     function raw(id){var l=VIEWS[id].label;return !l||l===id||l===id.split('.').pop()?1:0;}
     ORDER.sort(function(a,b){return raw(a)-raw(b)||S.nice(VIEWS[a].label,a).localeCompare(S.nice(VIEWS[b].label,b),'fr');});
-    var slug=new URLSearchParams(location.search).get('rapport');
-    if(slug)openReport(slug);else start(ORDER[0]||null);
+    var q=new URLSearchParams(location.search),slug=q.get('rapport'),vue=q.get('vue');
+    // « vue » is the console handing over a view it has just published: open the builder on it.
+    if(slug)openReport(slug);
+    else if(vue&&VIEWS[vue]){start(vue);S.note('','Nouveau rapport sur « '+S.nice(VIEWS[vue].label,vue)+' ». Choisissez les colonnes, puis enregistrez.');}
+    else start(ORDER[0]||null);
     listReports();
   }).catch(function(e){S.note('err',e.message);});
 })();

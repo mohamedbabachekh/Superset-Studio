@@ -175,6 +175,70 @@ try {
     await until("!document.querySelector('#ss-atelier .res.busy')", "the result"); await sleep(100); };
   const say = async (what, expr) => console.log("  " + what + ":", JSON.stringify(await js(expr)));
 
+  // « author » walks the authoring path an analyst actually takes: write the SELECT, let the name be
+  // suggested, publish, and be offered the report. Then prove the two guards: a name already taken, and
+  // an edit that would cost a saved report its columns.
+  if (STEPS === "author") {
+    await go(BASE + "/sharpsight/atelier/config/");
+    await until("document.querySelector('#ss-atelier [data-new]')", "the console");
+    await click("[data-new]"); await until("document.querySelector('#ss-atelier #s-db')", "the dialog");
+    await until('document.querySelector(\'#ss-atelier #s-db option[value="3"]\')', "the connections");
+    await set("#s-db", "3"); await sleep(500);
+    await click('[data-mode="sql"]'); await until("document.querySelector('#ss-atelier #s-sql')", "the SQL box");
+    await set("#s-sql", "select region, count(*) as jours, avg(qoe_score) as score_moyen from bi.mart_cem_qoe_daily group by region");
+    await click("[data-runsql]"); await until("document.querySelector('#ss-atelier #m-rel')", "the columns");
+    await sleep(600);
+    // a fresh name per run, so the walkthrough is repeatable and its rows are obviously test rows
+    const RUN = "t" + Date.now().toString(36).slice(-4);
+    await set("#m-label", "Score moyen par région " + RUN);
+    await sleep(400);
+    await say("suggested identifier", "document.querySelector('#ss-atelier #m-rel').value");
+    await shot("29-author-suggest", false);
+    await click("[data-publish]"); await sleep(1800);
+    await say("offered next", "(document.querySelector('#ss-atelier #dlg h2')||{}).innerText||'(no dialog)'");
+    await shot("30-author-published", false);
+    await js("[...document.querySelectorAll('#ss-atelier #dlg button')].find(b=>/Créer un rapport/.test(b.innerText)).click()");
+    await until("document.querySelector('#ss-atelier .f')", "the builder");
+    await sleep(1500);
+    await say("landed on", "document.querySelector('#ss-atelier #view') ? document.querySelector('#ss-atelier #view').value : (document.querySelector('#ss-atelier .note')||{}).innerText");
+    await shot("31-author-builder", false);
+
+    // build a report on it, so the next step has something to break
+    await click('[data-do="all"]'); await settled();
+    await set("#rname", "Rapport témoin " + RUN);
+    await until("!document.querySelector('#ss-atelier #btn-save').disabled", "the save button");
+    await click("#btn-save"); await sleep(2000);
+    await say("report saved", "(document.querySelector('#ss-atelier .note')||{}).innerText||'(saved)'");
+
+    // GUARD 1 — the same identifier a second time is a collision, not a silent edit
+    await go(BASE + "/sharpsight/atelier/config/");
+    await until("document.querySelector('#ss-atelier [data-new]')", "the console");
+    await click("[data-new]"); await until("document.querySelector('#ss-atelier #s-db')", "the dialog");
+    await until('document.querySelector(\'#ss-atelier #s-db option[value="3"]\')', "the connections");
+    await set("#s-db", "3"); await sleep(500);
+    await click('[data-mode="sql"]'); await until("document.querySelector('#ss-atelier #s-sql')", "the SQL box");
+    await set("#s-sql", "select region, count(*) as jours from bi.mart_cem_qoe_daily group by region");
+    await click("[data-runsql]"); await until("document.querySelector('#ss-atelier #m-rel')", "the columns");
+    await sleep(600);
+    await set("#m-rel", "v_score_moyen_par_region_" + RUN);
+    await click("[data-publish]"); await sleep(1800);
+    await say("name already taken", "(document.querySelector('#ss-atelier .note')||{}).innerText||'(no refusal)'");
+    await shot("32-author-duplicate", false);
+
+    // GUARD 2 — hiding a column a saved report reads must say whose report, and which column
+    await go(BASE + "/sharpsight/atelier/config/");
+    await until("document.querySelector('#ss-atelier table.l tbody tr')", "the view list");
+    await sleep(700);
+    await js("[...document.querySelectorAll('#ss-atelier table.l tbody tr')].find(r=>r.innerText.indexOf('" + RUN + "')>=0).querySelector('[data-edit]').click()");
+    await until("document.querySelector('#ss-atelier #conf table.l tbody tr')", "the column table");
+    await sleep(900);
+    await js("var c=[...document.querySelectorAll('#ss-atelier #conf [data-k=\"vis\"]')];c[c.length-1].click();1");
+    await click("[data-publish]"); await sleep(1800);
+    await say("impact warning", "(document.querySelector('#ss-atelier #dlg h2')||{}).innerText+' — '+((document.querySelector('#ss-atelier #dlg p')||{}).innerText||'')");
+    await shot("33-author-impact", false);
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
   // « kinds » checks the database-type facet, which only shows itself once two families are published.
   if (STEPS === "kinds") {
     await go(BASE + "/sharpsight/atelier/");
