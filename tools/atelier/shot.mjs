@@ -180,7 +180,16 @@ try {
   if (STEPS === "mix") {
     await go(BASE + "/sharpsight/atelier/config/");
     await until("document.querySelector('#ss-atelier [data-new]')", "the console");
-    await click("[data-new]"); await until("document.querySelector('#ss-atelier [data-mode=\"mix\"]')", "the modes");
+    // THE RUN REUSES ITS OWN ROW INSTEAD OF ADDING ONE. Publishing a fresh identifier every time left a
+    // withdrawn combination behind on each run; publishing the same one twice is refused by the
+    // collision guard, and rightly so. So a later run opens the row the first one made, which has the
+    // side benefit of walking the edit path as well as the create path.
+    const AGAIN = await js(`(function(){var b=[...document.querySelectorAll('#ss-atelier [data-edit]')]
+      .find(function(x){return /Combinaison de contr/.test(x.innerText);});
+      if(b){b.click();return true;} return false;})()`);
+    await say("reopening the row from an earlier run", JSON.stringify(String(AGAIN)));
+    if (!AGAIN) await click("[data-new]");
+    await until("document.querySelector('#ss-atelier [data-mode=\"mix\"]')", "the modes");
     await say("definition modes", "[...document.querySelectorAll('#ss-atelier [data-mode]')].map(b=>b.innerText.trim())");
     await click('[data-mode="mix"]');
     await until("document.querySelector('#ss-atelier .part select[data-k=\"view\"] option[value]')", "the view pickers");
@@ -207,16 +216,29 @@ try {
     await say("derived columns", "[...document.querySelectorAll('#ss-atelier #conf table.l tbody tr')].map(r=>r.children[1].innerText.trim())");
     await shot("39-mix-columns", false);
 
-    const RUN = "m" + Date.now().toString(36).slice(-4);
-    await set("#m-label", "Qualité croisée " + RUN);
+    // A FIXED IDENTIFIER, SO THE RUN DOES NOT GROW THE CATALOGUE. A per-run name left one more withdrawn
+    // combination behind every time, which is the same drift this harness is supposed to catch.
+    const IDENT = "v_mix_test";
+    await set("#m-label", "Combinaison de contrôle");
     await sleep(400);
-    const IDENT = await js("document.querySelector('#ss-atelier #m-rel').value");
     await say("suggested identifier", "document.querySelector('#ss-atelier #m-rel').value");
+    await set("#m-rel", IDENT);
+    await sleep(200);
     await click("[data-publish]"); await sleep(2000);
     await say("published", "(document.querySelector('#ss-atelier #dlg h2')||{}).innerText||(document.querySelector('#ss-atelier .note')||{}).innerText||'(nothing)'");
-    await js("var b=[...document.querySelectorAll('#ss-atelier #dlg button')].find(x=>/Créer un rapport/.test(x.innerText));if(b)b.click();1");
+    // Creating offers « Créer un rapport » in the dialog; saving an edit just saves, so a later run
+    // reaches the builder by URL. Either way the next lines read the same composed view back.
+    const OFFERED = await js(`(function(){var b=[...document.querySelectorAll('#ss-atelier #dlg button')]
+      .find(function(x){return /Créer un rapport/.test(x.innerText);}); if(b){b.click();return true;}
+      return false;})()`);
+    await say("the dialog offered a report", JSON.stringify(String(OFFERED)));
+    if (!OFFERED) await go(BASE + "/sharpsight/atelier/?vue=atelier." + IDENT);
     await until("document.querySelector('#ss-atelier .f')", "the builder");
-    await sleep(1800);
+    // Wait for the catalogue itself, not for a guessed delay: reached by URL the builder has to fetch
+    // the view before it has any column to offer.
+    await until("document.querySelectorAll('#ss-atelier .f input[type=\"checkbox\"]').length > 5",
+                "the columns of the combination");
+    await sleep(600);
     await click('[data-do="all"]'); await settled();
     await say("the composed report reads", "document.querySelectorAll('#ss-atelier table.r tbody tr').length + ' lignes, colonnes: ' + [...document.querySelectorAll('#ss-atelier table.r thead th')].map(h=>h.innerText.trim()).join(' | ')");
     await shot("40-mix-report", false);

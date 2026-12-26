@@ -931,6 +931,10 @@ def install(app) -> None:  # noqa: ANN001
                 return deny(probe, 400)
 
         record["exportable"] = bool(body.get("exportable", True))
+        # Pressing « Publier » on a view that was withdrawn means publishing it. The form is the one
+        # caller allowed to decide that, so it says so here rather than relying on what upsert defaults
+        # to; `enabled` is never read from the request body, so nobody can withdraw a view this way.
+        record["enabled"] = True
         try:
             return jsonify(store.upsert(record, getattr(current_user, "username", "?")))
         except PermissionError as exc:
@@ -1178,7 +1182,11 @@ def install(app) -> None:  # noqa: ANN001
                 "certified": rec.get("certified"),
                 "max_rows": min(int(rec.get("max_rows") or HARD_MAX_ROWS), HARD_MAX_ROWS),
                 "deny_raw_over": rec.get("deny_raw_over"),
-                "row_estimate": None,
+                # A ROW COUNT IS THIS INSTANCE'S MEASUREMENT, NOT A CONTRACT TERM. `to_contract` writes
+                # one into the file for a reader, and `from_contract` deliberately never reads it back.
+                # Nulling it here lost it on every replace, and with it the « exiger un calcul au-delà
+                # de » threshold, which cannot fire without an estimate.
+                "row_estimate": (known or {}).get("row_estimate"),
                 # a composed catalogue was just derived here and already carries which part each
                 # column came from; the shaper is for columns a file described
                 "columns": rec["columns"] if recipe else _shape_contract_columns(rec["columns"]),
@@ -1187,6 +1195,12 @@ def install(app) -> None:  # noqa: ANN001
                 "definition_sql": definition or ("" if not rec.get("definition_sql") else None),
                 "compose": recipe,
                 "exportable": True,
+                # A FILE DOES NOT DECIDE WHAT IS IN FRONT OF THE CLIENTS. A contract carries the
+                # definition, the presentation and the filing; whether the view is currently published
+                # is this instance's own decision, and a view withdrawn here stays withdrawn when its
+                # contract is imported again. A view this Superset has never seen arrives published —
+                # the audience clamp above already governs who that means.
+                "enabled": bool(known["enabled"]) if known else True,
             }
             if not any(not c.get("hidden") for c in record["columns"]):
                 refused.append({"view_id": vid, "why": "Ce contrat ne publie aucune colonne visible."})
@@ -1197,7 +1211,8 @@ def install(app) -> None:  # noqa: ANN001
                     refused.append({"view_id": vid, "why": probe})
                     continue
             plan.append({"record": record, "view_id": vid, "replacing": bool(known),
-                         "audience": audience, "asked": rec["audience"]})
+                         "audience": audience, "asked": rec["audience"],
+                         "enabled": record["enabled"]})
 
         done = []
         if not dry:
@@ -1212,6 +1227,7 @@ def install(app) -> None:  # noqa: ANN001
             "dry_run": dry,
             "ready": [{"view_id": p["view_id"], "label": p["record"]["label"], "replacing": p["replacing"],
                        "columns": len(p["record"]["columns"]), "audience": p["audience"],
+                       "enabled": p["enabled"],
                        "downgraded": p["asked"] != p["audience"]} for p in plan],
             "refused": refused,
             "imported": done,

@@ -373,7 +373,8 @@
             +'<ul class="plan">'+ready.map(function(r){
               return '<li>'+(r.replacing?'<span class="tag warn">Remplace</span> ':'<span class="tag ok">Nouvelle</span> ')
                 +'<b>'+esc(r.label||r.view_id)+'</b> <code>'+esc(r.view_id)+'</code> — '+r.columns+' colonnes'
-                +(r.downgraded?' <span class="tag">audience ramenée à « Équipe »</span>':'')+'</li>';}).join('')+'</ul>';
+                +(r.downgraded?' <span class="tag">audience ramenée à « Équipe »</span>':'')
+                +(r.enabled===false?' <span class="tag">reste retirée</span>':'')+'</li>';}).join('')+'</ul>';
         }
         if(bad.length){
           html+='<p class="muted">'+bad.length+(bad.length>1?' contrats ne seront pas importés':' contrat ne sera pas importé')+' :</p>'

@@ -186,7 +186,13 @@ def upsert(record: dict, username: str) -> dict:
         "deny_raw_over": record.get("deny_raw_over"),
         "row_estimate": record.get("row_estimate"),
         "columns_json": json.dumps(record.get("columns") or [], ensure_ascii=False),
-        "enabled": True,
+        # WITHDRAWN IS A DECISION, AND A CALLER THAT SAYS NOTHING DOES NOT UNDO IT. This used to be a
+        # hardcoded `true`, so any republish put a withdrawn view back in front of its audience. A
+        # contract import is the caller that made it bite: importing eleven contracts on 2026-12-26 put
+        # all eight withdrawn views back, `bi.dim_region` among them — and that one is open to clients.
+        # Publishing from the form still means « publish », because that route says so explicitly.
+        "enabled": (bool(record["enabled"]) if record.get("enabled") is not None
+                    else (bool(existing["enabled"]) if existing else True)),
         "exportable": bool(record.get("exportable", True)),
         # A FIELD NOT MENTIONED IS A FIELD NOT CHANGED. `check_api.py` republishes a view with the
         # payload it cares about and nothing else, and the first version of this read that silence as
@@ -223,11 +229,13 @@ def upsert(record: dict, username: str) -> dict:
             exportable = excluded.exportable, domaine = excluded.domaine,
             thematique = excluded.thematique, audience = excluded.audience,
             definition_sql = excluded.definition_sql, compose_json = excluded.compose_json,
-            enabled = true, updated_at = now()
+            enabled = excluded.enabled, updated_at = now()
     """), params)
     session.commit()
     log.info("atelier: %s published %s", username, record["view_id"])
-    return get_view(record["view_id"]) or {}
+    # include_disabled, because a republish that kept a withdrawn row withdrawn must still answer with
+    # the row it just wrote rather than with an empty object.
+    return get_view(record["view_id"], include_disabled=True) or {}
 
 
 def set_enabled(view_id: str, enabled: bool, username: str) -> None:

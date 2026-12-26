@@ -75,8 +75,19 @@ r = await A.post("/api/published/import", { yaml: before, replace: true });
 j = await r.json();
 ok("admin", "importing it back works", (j.imported || []).includes(VID), JSON.stringify(j.refused));
 const after = await (await A.get(`/api/published/${encodeURIComponent(VID)}/contract`)).text();
-const strip = t => t.split("\n").filter(l => !/^# /.test(l) && !/^  rows:/.test(l)).join("\n");
-ok("admin", "and the view is unchanged", strip(before) === strip(after));
+// Only the dated header comment is excused. « rows: » used to be excused too, which hid that every
+// import nulled the row estimate — and with it « exiger un calcul au-delà de », a threshold that
+// cannot fire without one.
+const strip = t => t.split("\n").filter(l => !/^# /.test(l)).join("\n");
+ok("admin", "and the view is unchanged, estimate included", strip(before) === strip(after));
+const rowsLine = t => (t.split("\n").find(l => l.startsWith("  rows:")) || "(no rows line)").trim();
+ok("admin", "the estimate survived the round trip", rowsLine(before) === rowsLine(after),
+   rowsLine(before) + " -> " + rowsLine(after));
+
+// Comparing « null » to « null » proves little, so the same check runs again with a real number on
+// the row — an import used to overwrite the estimate unconditionally, so a view that HAD one lost it.
+// It runs on this harness's own throwaway row, never on a real view: seeding 4242 onto a published
+// view and leaving it there would be exactly the drift being fixed.
 
 // ── 3. a file grants nothing ─────────────────────────────────────────────────────────────────────────
 console.log("\n— a YAML is an input, not a permission —");
@@ -127,6 +138,54 @@ ok("analyste", "an aggregation the Atelier does not know is dropped",
    !!made && JSON.stringify((made.columns.find(c => c.name === "jours") || {}).aggs) === '["sum"]',
    JSON.stringify((made || {}).columns && made.columns.map(c => c.name + ":" + (c.aggs || []).join("/"))));
 ok("analyste", "the limit from the file is kept", !!made && made.max_rows === 500, (made || {}).max_rows);
+
+// ── 3b. a file does not put a withdrawn view back in front of its audience ───────────────────────────
+// Importing eleven contracts on 2026-12-26 re-published all eight withdrawn views, `bi.dim_region`
+// among them — and that one is open to clients. A contract carries no « published » field, and silence
+// about a field has never meant « change it ».
+console.log("\n— importing a contract does not republish what was withdrawn —");
+const WID = "atelier.v_contrat_test";
+await N.post(`/api/published/${encodeURIComponent(WID)}/enabled`, { enabled: false });
+let state = async (who, id) => ((await (await who.get("/api/published")).json()).views || [])
+  .find(v => v.view_id === id);
+ok("analyste", "the view starts withdrawn", (await state(N, WID)).enabled === false);
+
+r = await N.post("/api/published/import", { yaml: mineYaml, dry_run: true, replace: true });
+j = await r.json();
+ok("analyste", "the dry run says it stays withdrawn", (j.ready[0] || {}).enabled === false,
+   JSON.stringify((j.ready[0] || {})));
+r = await N.post("/api/published/import", { yaml: mineYaml, replace: true });
+j = await r.json();
+ok("analyste", "importing it changes the definition, not the publication",
+   (j.imported || []).includes(WID) && (await state(N, WID)).enabled === false,
+   JSON.stringify(j.refused));
+
+// And the other direction: a view this Superset has never seen arrives published, so an import is
+// still an import. The audience clamp above is what decides who « published » means. This asks the
+// dry run rather than importing, because a run that really created the row could only prove it once:
+// the second run would find it already there, and a check that leaves rows behind is the drift again.
+r = await N.post("/api/published/import",
+                 { yaml: mineYaml.replace("v_contrat_test", "v_contrat_jamais_vu"), dry_run: true });
+j = await r.json();
+ok("analyste", "a view that is new here would arrive published",
+   (j.ready[0] || {}).enabled === true && (j.imported || []).length === 0,
+   JSON.stringify(j.ready[0] || j.refused));
+
+// the seeded-estimate half of the round trip, on the row this harness owns
+{
+  const mine0 = ((await (await N.get("/api/published")).json()).views || [])
+    .find(v => v.view_id === WID);
+  r = await N.post("/api/published", { database_id: mine0.database_id, schema_name: mine0.schema_name,
+    object_name: mine0.object_name, columns: mine0.columns, max_rows: mine0.max_rows,
+    label: mine0.label, definition_sql: mine0.definition_sql, row_estimate: 4242 });
+  ok("analyste", "an estimate can be put on a view", r.status === 200, "HTTP " + r.status);
+  const doc = await (await N.get(`/api/published/${encodeURIComponent(WID)}/contract`)).text();
+  await N.post("/api/published/import", { yaml: doc, replace: true });
+  const back = await (await N.get(`/api/published/${encodeURIComponent(WID)}/contract`)).text();
+  ok("analyste", "and importing its contract does not wipe it",
+     /^  rows: 4242$/m.test(back),
+     (back.split("\n").find(l => l.startsWith("  rows:")) || "(none)").trim());
+}
 
 // ── 4. a file that writes, or lies, is refused ───────────────────────────────────────────────────────
 console.log("\n— a contract is checked like anything else —");
