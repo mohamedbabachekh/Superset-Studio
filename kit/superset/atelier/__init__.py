@@ -19,35 +19,41 @@ place for secrets, another for exposure, and neither can be changed by accident 
 from __future__ import annotations
 
 import logging
+import os
 
 log = logging.getLogger("sharpsight.atelier")
 
 CATEGORY = "SharpSight"
 
-#: name, label, href, and who the entry is for. "client" entries are granted to every role named in
-#: SHARPSIGHT_ATELIER_ROLES; "admin" entries stay with Admin, because the page behind one decides what
-#: the whole client audience is allowed to read.
+#: name, label, href, and who the entry is granted to. "client" is the reading audience; "analyst" is
+#: the team that defines the views and writes the reports they read. An administrator keeps every entry.
 MENU = (
-    ("Atelier de rapports", "Atelier de rapports", "/sharpsight/atelier/", "client"),
-    ("Rapports", "Rapports", "/sharpsight/atelier/rapports/", "client"),
-    ("Vues publiées", "Vues publiées", "/sharpsight/atelier/config/", "admin"),
+    ("Atelier de rapports", "Atelier de rapports", "/sharpsight/atelier/", ("client", "analyst")),
+    ("Rapports", "Rapports", "/sharpsight/atelier/rapports/", ("client", "analyst")),
+    ("Vues publiées", "Vues publiées", "/sharpsight/atelier/config/", ("analyst",)),
 )
 
-#: Roles that may use the Atelier. A role named here and absent from the database is skipped, so the same
-#: value is safe on the dev kit and on .119. The grant is `menu_access` on « Atelier de rapports », and
+def _roles(var: str, default: str) -> tuple[str, ...]:
+    return tuple(r.strip() for r in os.environ.get(var, default).split(",") if r.strip())
+
+
+#: Who may READ through the Atelier. The grant is `menu_access` on « Atelier de rapports », and
 #: `api.may_read()` asks for exactly that before answering a reader call — so this list decides who may
-#: read, not merely who sees a link. Nothing else is granted: the role keeps whatever permissions it
-#: already has, and in particular gains no `datasource_access`, `schema_access` or `can_sqllab`, which is
-#: the reason this layer exists at all.
+#: read, not merely who sees a link. A role named here and absent from the database is skipped, so the
+#: same value is safe on the dev kit and on .119.
 #:
 #: The default is deliberately NOT Superset's built-in Gamma: Gamma is handed out widely, and a layer that
 #: reads client data on the reader's behalf should start with the role somebody chose on purpose.
-import os
+CLIENT_ROLES = _roles("SHARPSIGHT_ATELIER_ROLES", "sharpsight_reader")
 
-CLIENT_ROLES = tuple(
-    r.strip() for r in os.environ.get("SHARPSIGHT_ATELIER_ROLES", "sharpsight_reader").split(",")
-    if r.strip()
-)
+#: Who may DEFINE views and release reports. The analytics team: they publish a relation or write a SELECT,
+#: build a report on it and share it. What they may NOT do is hand a view to the client audience, or touch
+#: a connection Superset has not granted them — both are checked on the server, in `api.may_define`,
+#: `may_release` and `_may_use_database`.
+#:
+#: The default is the role the BI Factory already uses for this team. Like CLIENT_ROLES it grants nothing
+#: but menu entries: no `datasource_access`, no `schema_access`, no `can_sqllab`.
+ANALYST_ROLES = _roles("SHARPSIGHT_ATELIER_ANALYST_ROLES", "sharpsight_bi_developer")
 
 
 def install(app) -> None:  # noqa: ANN001

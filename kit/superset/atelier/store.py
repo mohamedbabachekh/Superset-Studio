@@ -64,6 +64,19 @@ create table if not exists {REPORTS} (
 MIGRATIONS = (
     f"alter table {TABLE} add column if not exists exportable boolean not null default true",
     f"alter table {TABLE} add column if not exists default_sort text",
+    # HOW A VIEW IS FILED. Two free labels, because the client's own words for these are not ours to
+    # invent and no list of them exists in this repository. They sort and filter a growing catalogue;
+    # neither is a permission, and `audience` is the field that decides who may read.
+    f"alter table {TABLE} add column if not exists domaine text",
+    f"alter table {TABLE} add column if not exists thematique text",
+    # WHO A VIEW IS FOR. Rows that existed before this column were published for clients, which is what
+    # the default makes them. A view an analyst defines starts at 'team' and only an administrator moves
+    # it to 'clients' — releasing data to the client audience is not a step one takes by accident.
+    f"alter table {TABLE} add column if not exists audience text not null default 'clients'",
+    # A view an analyst wrote as a SELECT rather than picked from the catalogue. It is compiled as a
+    # derived table; nothing is ever created in the source.
+    f"alter table {TABLE} add column if not exists definition_sql text",
+    f"alter table {REPORTS} add column if not exists shared boolean not null default false",
 )
 
 
@@ -131,8 +144,21 @@ def get_view(view_id: str, include_disabled: bool = False) -> dict | None:
 
 
 def upsert(record: dict, username: str) -> dict:
-    """Publish a relation, or republish it with a changed configuration."""
+    """Publish a relation, or republish it with a changed configuration.
+
+    `view_id` is `schema.object` and says nothing about the connection. Several of the connections on
+    this Superset point at the same database, so two of them can offer the same `schema.object`; before
+    2026-12-26 the upsert simply overwrote `database_id`, which silently repointed a published view — and
+    every saved report reading it — at another source. A republish that names a different connection is
+    now refused, and the view has to be withdrawn and published again on purpose.
+    """
     session = _session()
+    existing = get_view(record["view_id"], include_disabled=True)
+    if existing and int(existing["database_id"]) != int(record["database_id"]):
+        raise PermissionError(
+            "Cette vue est déjà publiée sur la connexion « %s ». Retirez-la avant de la publier sur une "
+            "autre connexion : les rapports enregistrés la lisent sur celle d’origine."
+            % existing.get("database_name", existing["database_id"]))
     params = {
         "view_id": record["view_id"],
         "database_id": int(record["database_id"]),
@@ -147,22 +173,31 @@ def upsert(record: dict, username: str) -> dict:
         "columns_json": json.dumps(record.get("columns") or [], ensure_ascii=False),
         "enabled": True,
         "exportable": bool(record.get("exportable", True)),
+        "domaine": (record.get("domaine") or "").strip() or None,
+        "thematique": (record.get("thematique") or "").strip() or None,
+        # Only an administrator may hand a view to the client audience; the route checks that and passes
+        # the value through. A republish that says nothing keeps what the row already had.
+        "audience": record.get("audience") or (existing or {}).get("audience") or "clients",
+        "definition_sql": record.get("definition_sql") or None,
         "who": username,
     }
     session.execute(text(f"""
         insert into {TABLE} (view_id, database_id, schema_name, object_name, label, description,
                              certified, max_rows, deny_raw_over, row_estimate, columns_json, enabled,
-                             exportable, created_by, created_at, updated_at)
+                             exportable, domaine, thematique, audience, definition_sql,
+                             created_by, created_at, updated_at)
         values (:view_id, :database_id, :schema_name, :object_name, :label, :description,
                 :certified, :max_rows, :deny_raw_over, :row_estimate, :columns_json, :enabled,
-                :exportable, :who, now(), now())
+                :exportable, :domaine, :thematique, :audience, :definition_sql, :who, now(), now())
         on conflict (view_id) do update set
             database_id = excluded.database_id, schema_name = excluded.schema_name,
             object_name = excluded.object_name, label = excluded.label,
             description = excluded.description, certified = excluded.certified,
             max_rows = excluded.max_rows, deny_raw_over = excluded.deny_raw_over,
             row_estimate = excluded.row_estimate, columns_json = excluded.columns_json,
-            exportable = excluded.exportable, enabled = true, updated_at = now()
+            exportable = excluded.exportable, domaine = excluded.domaine,
+            thematique = excluded.thematique, audience = excluded.audience,
+            definition_sql = excluded.definition_sql, enabled = true, updated_at = now()
     """), params)
     session.commit()
     log.info("atelier: %s published %s", username, record["view_id"])
@@ -281,6 +316,33 @@ def save_report(slug: str | None, name: str, owner: str, view_id: str, state: di
     return saved
 
 
+def shared_reports() -> list[dict]:
+    """The reports their author released. Who may actually open one still depends on its view, which the
+    route checks: sharing a report never widens what the underlying data is open to."""
+    rows = _session().execute(
+        text(f"select * from {REPORTS} where shared order by updated_at desc")).fetchall()
+    return [_report_to_dict(r) for r in rows]
+
+
+def get_report_any(slug: str) -> dict | None:
+    """One report whoever owns it, for a caller that has already established its own right to see it."""
+    row = _session().execute(text(f"select * from {REPORTS} where slug = :s"), {"s": slug}).fetchone()
+    return _report_to_dict(row) if row else None
+
+
+def set_shared(slug: str, shared: bool, owner: str | None) -> bool:
+    """Share a report, or take it back. `owner=None` is an administrator acting on anybody's."""
+    session = _session()
+    mine = "" if owner is None else " and owner = :o"
+    args = {"s": slug, "v": bool(shared)}
+    if owner is not None:
+        args["o"] = owner
+    done = session.execute(
+        text(f"update {REPORTS} set shared = :v, updated_at = now() where slug = :s{mine}"), args).rowcount
+    session.commit()
+    return bool(done)
+
+
 def delete_report(slug: str, owner: str) -> bool:
     session = _session()
     done = session.execute(
@@ -289,6 +351,14 @@ def delete_report(slug: str, owner: str) -> bool:
     session.commit()
     if done:
         log.info("atelier: %s deleted report %s", owner, slug)
+    return bool(done)
+
+
+def delete_report_any(slug: str) -> bool:
+    """Delete whoever's it is. The route checks the caller is an administrator before asking."""
+    session = _session()
+    done = session.execute(text(f"delete from {REPORTS} where slug = :s"), {"s": slug}).rowcount
+    session.commit()
     return bool(done)
 
 

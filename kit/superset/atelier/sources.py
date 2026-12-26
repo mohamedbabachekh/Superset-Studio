@@ -47,8 +47,35 @@ def list_databases() -> list[dict]:
             "id": d.id,
             "name": d.database_name,
             "backend": getattr(d, "backend", None),
+            "kind": kind_of(getattr(d, "backend", None)),
         })
     return out
+
+
+#: What a Superset backend is called in the interface. The key is SQLAlchemy's dialect name, which comes
+#: off the stored URL and needs no connection — ten of this dev kit's eighteen connections point at a host
+#: this machine cannot reach, so anything that had to connect first would hang the page instead of
+#: grouping it.
+KINDS = {
+    "postgresql": "PostgreSQL",
+    "oracle": "Oracle",
+    "mssql": "SQL Server",
+    "mysql": "MySQL",
+    "mariadb": "MySQL",
+    "yacht": "CEM",
+    "hive": "Hive",
+    "sparksql": "Spark",
+    "sqlite": "SQLite",
+}
+
+
+def kind_of(backend: str | None) -> str:
+    return KINDS.get((backend or "").lower(), (backend or "Autre").title())
+
+
+def kinds() -> dict[int, str]:
+    """Connection id to the family it belongs to, for grouping and filtering."""
+    return {d["id"]: d["kind"] for d in list_databases()}
 
 
 def engine_for(database):

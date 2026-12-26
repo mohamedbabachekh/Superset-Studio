@@ -116,6 +116,57 @@ def install(app) -> None:  # noqa: ANN001
         except Exception:  # noqa: BLE001 — if we cannot establish it, the answer is no
             return False
 
+    def may_define() -> bool:
+        """Whether this person may define views and release reports — the analytics team.
+
+        Deliberately NOT `may_publish()`. That one answers « may you administer a Superset connection »,
+        and it also governs all eighteen connections, everybody's reports and whether the compiled SQL
+        comes back in an answer. An analyst needs none of that; they need the « Vues publiées » page.
+        """
+        if not signed_in():
+            return False
+        if may_publish():
+            return True
+        try:
+            return bool(appbuilder.sm.has_access("menu_access", "Vues publiées"))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def may_release() -> bool:
+        """Whether this person may hand a view to the client audience, or share somebody else's report.
+        An administrator only: releasing data to every client is not an analyst's call to make."""
+        return may_publish()
+
+    def _may_use_database(database_id) -> bool:
+        """Whether this person may define a view on that connection.
+
+        An administrator may use any. Everybody else gets what Superset itself granted them, asked of
+        Superset rather than inferred here — otherwise « analyst » would quietly mean « every connection
+        on this server », including the metadata database and the one holding the bootstrap superuser.
+        """
+        if may_publish():
+            return True
+        try:
+            database = sources.get_database(int(database_id))
+            if database is None:
+                return False
+            return bool(appbuilder.sm.can_access_database(database))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def may_see_view(view) -> bool:
+        """THE one answer to « may this person read this view », asked by every route that touches data.
+
+        Filtering only the list would be theatre: a client who knows a view_id could still run, page
+        through and export a team view by calling the API with it. So /views, /run, /values, /export,
+        /describe and opening a report all come through here.
+        """
+        if not view:
+            return False
+        if may_define():                       # the team sees its own work and the released views
+            return True
+        return (view.get("audience") or "clients") == "clients"
+
     def deny(message: str, status: int = 403):
         return jsonify({"error": message}), status
 
@@ -148,16 +199,18 @@ def install(app) -> None:  # noqa: ANN001
         if not may_read():
             return render_template("sharpsight/atelier_closed.html", **spa_context()), 403
         return render_template("sharpsight/atelier.html", **spa_context(),
-                               may_publish=may_publish())
+                               may_publish=may_publish(), may_define=may_define(),
+                               may_release=may_release())
 
     @bp.route("/config/")
     def page_config():
         if not signed_in():
             return redirect(f"{appbuilder.get_url_for_login}?next={request.path}")
-        if not may_publish():
+        if not may_define():
             return redirect("/sharpsight/atelier/")
         return render_template("sharpsight/atelier_config.html", **spa_context(),
-                               may_publish=may_publish())
+                               may_publish=may_publish(), may_define=may_define(),
+                               may_release=may_release())
 
     @bp.route("/rapports/")
     def page_reports():
@@ -166,7 +219,8 @@ def install(app) -> None:  # noqa: ANN001
         if not may_read():
             return render_template("sharpsight/atelier_closed.html", **spa_context()), 403
         return render_template("sharpsight/atelier_rapports.html", **spa_context(),
-                               may_publish=may_publish())
+                               may_publish=may_publish(), may_define=may_define(),
+                               may_release=may_release())
 
     # ── reading: what a client may use ────────────────────────────────────────────────────────────────
     @bp.route("/api/views")
@@ -175,16 +229,25 @@ def install(app) -> None:  # noqa: ANN001
         if stop:
             return stop
         out = []
+        kinds = sources.kinds()
         for v in store.all_views():
+            if not may_see_view(v):
+                continue
             out.append({
                 "id": v["view_id"], "label": v["label"], "description": v.get("description"),
                 "certified": v["certified"], "rows": v.get("row_estimate"),
-                "relation": f'{v["schema_name"]}.{v["object_name"]}',
+                # The relation, and with it the schema and the connection, is for whoever defines a view.
+                # A client picks « Qualité par région », not rapports.v_qualite_region_jour.
+                "relation": f'{v["schema_name"]}.{v["object_name"]}' if may_define() else None,
                 "max_rows": v["max_rows"],
                 "exportable": v.get("exportable", True),
+                "domaine": v.get("domaine"), "thematique": v.get("thematique"),
+                "kind": kinds.get(v["database_id"]),
+                "audience": v.get("audience") or "clients",
                 "columns": [c for c in v["columns"] if not c.get("hidden")],
             })
-        return jsonify({"views": out, "hard_max_rows": HARD_MAX_ROWS, "may_publish": may_publish()})
+        return jsonify({"views": out, "hard_max_rows": HARD_MAX_ROWS, "may_publish": may_publish(),
+                        "may_define": may_define(), "may_release": may_release()})
 
     def _open(view):
         """The view's source, as an engine, or a Refused with a reason the client can read."""
@@ -240,6 +303,8 @@ def install(app) -> None:  # noqa: ANN001
             return stop
         body = request.get_json(silent=True) or {}
         view = store.get_view(body.get("view") or "")
+        if not may_see_view(view):
+            view = None
         if not view:
             return deny("Ces données ne sont plus publiées.", 400)
 
@@ -297,6 +362,8 @@ def install(app) -> None:  # noqa: ANN001
         if stop:
             return stop
         view = store.get_view(request.args.get("view") or "")
+        if not may_see_view(view):
+            view = None
         if not view:
             return deny("Ces données ne sont plus publiées.", 400)
         try:
@@ -335,6 +402,8 @@ def install(app) -> None:  # noqa: ANN001
             return deny("Requête illisible.", 400)
 
         view = store.get_view(payload.get("view") or "")
+        if not may_see_view(view):
+            view = None
         if not view:
             return deny("Ces données ne sont plus publiées.", 400)
         if view.get("exportable") is False:
@@ -386,19 +455,35 @@ def install(app) -> None:  # noqa: ANN001
         who = getattr(current_user, "username", "?")
         if request.method == "GET":
             everyone = request.args.get("scope") == "all" and may_publish()
-            reports = store.all_reports() if everyone else store.reports_for(who)
+            if everyone:
+                reports = store.all_reports()
+            else:
+                # One's own, plus the ones the team shared. A shared report widens nothing: it still
+                # reads its view, and a view this person may not see takes the report with it, below.
+                reports = store.reports_for(who)
+                seen = {r["slug"] for r in reports}
+                reports += [r for r in store.shared_reports() if r["slug"] not in seen]
             views = {v["view_id"]: v for v in store.all_views(include_disabled=True)}
+            out = []
             for r in reports:
                 v = views.get(r["view_id"]) or {}
+                if r["owner"] != who and not may_see_view(v):
+                    continue
                 r["mine"] = r["owner"] == who
+                r["may_change"] = r["owner"] == who or may_publish()
                 r["view_label"] = v.get("label")
+                r["domaine"] = v.get("domaine")
+                r["thematique"] = v.get("thematique")
                 r["published"] = bool(v.get("enabled"))
                 r["exportable"] = v.get("exportable", True)
-            return jsonify({"reports": reports})
+                out.append(r)
+            return jsonify({"reports": out, "may_share": may_define()})
 
         body = request.get_json(silent=True) or {}
         state = body.get("state") or {}
         view = store.get_view(state.get("view") or "")
+        if not may_see_view(view):
+            view = None
         if not view:
             return deny("Ces données ne sont plus publiées.", 400)
 
@@ -432,17 +517,34 @@ def install(app) -> None:  # noqa: ANN001
             return stop
         who = getattr(current_user, "username", "?")
         if request.method == "DELETE":
+            # Deleting stays with the owner (or an administrator), whatever sharing says. GET and DELETE
+            # share this route, so widening the lookup for reading would have made every shared report
+            # deletable by whoever could open it.
+            if may_publish() and store.get_report_any(slug):
+                return jsonify({"ok": store.delete_report_any(slug)})
             return jsonify({"ok": store.delete_report(slug, who)})
 
-        # An administrator may open anybody's report. Changing or deleting it stays with its owner.
+        # One's own, or one the team shared, or — for an administrator — anybody's. A shared report is
+        # still gated on its view just below: sharing a report never opens the data behind it.
         report = store.get_report(slug, None if may_publish() else who)
+        if report is None:
+            # A shared report is reachable only through the view it reads. Handing one over because it
+            # was shared, and only then noticing the view is off-limits, still gave away the recipe —
+            # the columns, the filters, the relation somebody chose — to a client who may not see it.
+            candidate = store.get_report_any(slug)
+            if (candidate and candidate.get("shared")
+                    and may_see_view(store.get_view(candidate["view_id"]))):
+                report = candidate
         if not report:
             return deny("Rapport introuvable.", 404)
         report["mine"] = report["owner"] == who
+        report["may_change"] = report["owner"] == who or may_publish()
 
         # Re-check it against what is published TODAY, and say so plainly rather than failing later.
         # This is the answer to "withdrawing a view silently breaks the reports built on it".
         view = store.get_view(report["view_id"])
+        if not may_see_view(view):
+            view = None
         report["stale"] = None
         if not view:
             report["stale"] = (f"La vue « {report['view_id']} » n’est plus publiée. "
@@ -456,17 +558,46 @@ def install(app) -> None:  # noqa: ANN001
                                    + ", ".join(f"« {m} »" for m in missing) + ".")
         return jsonify(report)
 
-    # ── publishing: what an administrator configures ──────────────────────────────────────────────────
+    @bp.route("/api/reports/<slug>/shared", methods=["POST"])
+    def api_report_shared(slug: str):
+        """Share a report with everybody who may read its view, or take it back.
+
+        This is how the analytics team hands its work on: the report is the recipe, the view decides who
+        may run it. Sharing therefore opens no data that was not already open — a client who may not see
+        the view does not get the report either, which `/api/reports` and this route both check.
+        """
+        stop = refuse_read()
+        if stop:
+            return stop
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        who = getattr(current_user, "username", "?")
+        report = store.get_report_any(slug)
+        if not report:
+            return deny("Rapport introuvable.", 404)
+        if report["owner"] != who and not may_release():
+            return deny("Ce rapport appartient à quelqu’un d’autre.", 403)
+        wanted = bool((request.get_json(silent=True) or {}).get("shared"))
+        store.set_shared(slug, wanted, None if may_release() else who)
+        log.info("atelier: %s %s report %s", who, "shared" if wanted else "unshared", slug)
+        return jsonify({"ok": True, "shared": wanted})
+
+    # ── defining: what the analytics team publishes ────────────────────────────────────────────────────
     @bp.route("/api/sources")
     def api_sources():
-        if not may_publish():
-            return deny("Réservé aux administrateurs des connexions.")
-        return jsonify({"databases": sources.list_databases()})
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        # Only the connections Superset granted this person — an analyst must not be handed
+        # the metadata database or the one holding the image’s bootstrap superuser.
+        every = sources.list_databases()
+        return jsonify({"databases": [d for d in every if _may_use_database(d["id"])]})
 
     @bp.route("/api/sources/<int:database_id>/schemas")
     def api_schemas(database_id: int):
-        if not may_publish():
-            return deny("Réservé aux administrateurs des connexions.")
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        if not _may_use_database(database_id):
+            return deny("Cette connexion ne vous est pas ouverte.")
         try:
             return jsonify({"schemas": sources.list_schemas(database_id)})
         except Exception as exc:  # noqa: BLE001
@@ -475,8 +606,10 @@ def install(app) -> None:  # noqa: ANN001
 
     @bp.route("/api/sources/<int:database_id>/relations")
     def api_relations(database_id: int):
-        if not may_publish():
-            return deny("Réservé aux administrateurs des connexions.")
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        if not _may_use_database(database_id):
+            return deny("Cette connexion ne vous est pas ouverte.")
         schema = request.args.get("schema", "")
         published = {v["view_id"] for v in store.all_views(include_disabled=True)}
         try:
@@ -490,8 +623,10 @@ def install(app) -> None:  # noqa: ANN001
 
     @bp.route("/api/sources/<int:database_id>/describe")
     def api_describe(database_id: int):
-        if not may_publish():
-            return deny("Réservé aux administrateurs des connexions.")
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        if not _may_use_database(database_id):
+            return deny("Cette connexion ne vous est pas ouverte.")
         schema, name = request.args.get("schema", ""), request.args.get("name", "")
         existing = store.get_view(f"{schema}.{name}", include_disabled=True)
         try:
@@ -537,25 +672,53 @@ def install(app) -> None:  # noqa: ANN001
             return f"Publication impossible. {explain(exc)}"
         return None
 
+    def _mine(view) -> bool:
+        """Whether this person may change that view. An administrator may change any; an analyst may
+        change the ones they defined, and only while those are still their team's. Once a view is
+        released to clients it is the administrator's to maintain, because every client now reads it."""
+        if may_release():
+            return True
+        if (view.get("audience") or "clients") != "team":
+            return False
+        return view.get("created_by") == getattr(current_user, "username", "?")
+
     @bp.route("/api/published", methods=["GET", "POST"])
     def api_published():
-        if not may_publish():
-            return deny("Réservé aux administrateurs des connexions.")
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
         if request.method == "GET":
             names = {d["id"]: d["name"] for d in sources.list_databases()}
+            kinds = sources.kinds()
             used = store.report_counts()
             views = store.all_views(include_disabled=True)
             for v in views:
                 v["database_name"] = names.get(v["database_id"])
+                v["database_kind"] = kinds.get(v["database_id"])
                 v["reports"] = used.get(v["view_id"], 0)
-            return jsonify({"views": views})
+                v["may_edit"] = _mine(v)
+            return jsonify({"views": views, "may_release": may_release(),
+                            "domaines": sorted({v["domaine"] for v in views if v.get("domaine")}),
+                            "thematiques": sorted({v["thematique"] for v in views if v.get("thematique")})})
         body = request.get_json(silent=True) or {}
         for field in ("database_id", "schema_name", "object_name"):
             if not body.get(field):
                 return deny(f"Champ manquant : {field}.", 400)
+        if not _may_use_database(body["database_id"]):
+            return deny("Cette connexion ne vous est pas ouverte.")
         columns = [c for c in (body.get("columns") or []) if c.get("name")]
         if not any(not c.get("hidden") for c in columns):
             return deny("Publiez au moins une colonne visible.", 400)
+        known = store.get_view(f'{body["schema_name"]}.{body["object_name"]}', include_disabled=True)
+        if known and not _mine(known):
+            return deny("Cette vue appartient à quelqu’un d’autre, ou elle est déjà ouverte aux "
+                        "clients. Demandez à un administrateur.", 403)
+        # WHO THE VIEW IS FOR. An analyst's work stays with the team until an administrator releases it;
+        # asking for « clients » without the right to release simply keeps it where it was.
+        asked = body.get("audience") or (known or {}).get("audience") or "team"
+        if asked not in ("team", "clients"):
+            asked = "team"
+        if asked == "clients" and not may_release():
+            asked = (known or {}).get("audience") or "team"
         record = {
             "view_id": f'{body["schema_name"]}.{body["object_name"]}',
             "database_id": body["database_id"],
@@ -568,6 +731,9 @@ def install(app) -> None:  # noqa: ANN001
             "deny_raw_over": body.get("deny_raw_over"),
             "row_estimate": body.get("row_estimate"),
             "columns": columns,
+            "domaine": body.get("domaine"),
+            "thematique": body.get("thematique"),
+            "audience": asked,
         }
         # PROVE IT CAN BE READ BEFORE PUBLISHING IT. Superset listing a relation means the connection
         # may see it in the catalogue, not that it may select from it. We published `bi.dim_region` this
@@ -578,12 +744,21 @@ def install(app) -> None:  # noqa: ANN001
             return deny(probe, 400)
 
         record["exportable"] = bool(body.get("exportable", True))
-        return jsonify(store.upsert(record, getattr(current_user, "username", "?")))
+        try:
+            return jsonify(store.upsert(record, getattr(current_user, "username", "?")))
+        except PermissionError as exc:
+            return deny(str(exc), 409)
 
     @bp.route("/api/published/<path:view_id>/enabled", methods=["POST"])
     def api_enabled(view_id: str):
-        if not may_publish():
-            return deny("Réservé aux administrateurs des connexions.")
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        known = store.get_view(view_id, include_disabled=True)
+        if not known:
+            return deny("Vue inconnue.", 404)
+        if not _mine(known):
+            return deny("Cette vue appartient à quelqu’un d’autre, ou elle est déjà ouverte aux "
+                        "clients. Demandez à un administrateur.", 403)
         body = request.get_json(silent=True) or {}
         store.set_enabled(view_id, bool(body.get("enabled")), getattr(current_user, "username", "?"))
         return jsonify({"ok": True})
@@ -591,8 +766,8 @@ def install(app) -> None:  # noqa: ANN001
     @bp.route("/api/published/<path:view_id>/contract")
     def api_contract(view_id: str):
         """The same decision as a registry YAML, so it can be committed beside the governed files."""
-        if not may_publish():
-            return deny("Réservé aux administrateurs des connexions.")
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
         view = store.get_view(view_id, include_disabled=True)
         if not view:
             return deny("Vue inconnue.", 404)
@@ -609,7 +784,7 @@ def install(app) -> None:  # noqa: ANN001
             log.exception("atelier: its table could not be prepared — the pages will not work")
             published = 0
 
-        from . import CATEGORY, CLIENT_ROLES, MENU
+        from . import ANALYST_ROLES, CATEGORY, CLIENT_ROLES, MENU
 
         def already_there(entry_name: str) -> bool:
             for cat in (appbuilder.menu.menu or []):
@@ -634,23 +809,25 @@ def install(app) -> None:  # noqa: ANN001
         # the whole client audience may read. A menu entry is all a role receives: the pages themselves
         # check `may_publish()` on every administrative call, so a stray grant exposes a link, not data.
         granted = []
+        wanted = {"client": CLIENT_ROLES, "analyst": ANALYST_ROLES}
         try:
             sm = appbuilder.sm
             admin = sm.find_role("Admin")
-            readers = [(n, sm.find_role(n)) for n in CLIENT_ROLES]
-            for name, _label, _href, who in (*MENU, (CATEGORY, None, None, "client")):
+            found = {n: sm.find_role(n) for n in (*CLIENT_ROLES, *ANALYST_ROLES)}
+            # The category itself has to reach everybody, or the entries hang under a heading no one sees.
+            for name, _label, _href, who in (*MENU, (CATEGORY, None, None, ("client", "analyst"))):
                 pv = sm.add_permission_view_menu("menu_access", name)
                 if pv is None:
                     continue
                 if admin is not None:
                     sm.add_permission_role(admin, pv)
-                if who != "client":
-                    continue
-                for role_name, role in readers:
-                    if role is None:
-                        continue
-                    sm.add_permission_role(role, pv)
-                    granted.append(role_name)
+                for audience in who:
+                    for role_name in wanted[audience]:
+                        role = found.get(role_name)
+                        if role is None:
+                            continue
+                        sm.add_permission_role(role, pv)
+                        granted.append(role_name)
             # FAB commits each grant itself; Superset 6.1's security manager has no `get_session`
             # (AttributeError, measured 2026-12-21) and asking for one is how this line used to fail.
             from superset.extensions import db as _db
@@ -659,7 +836,7 @@ def install(app) -> None:  # noqa: ANN001
         except Exception:  # noqa: BLE001
             log.exception("atelier: the menu entries exist but could not be granted")
 
-        missing = [n for n in CLIENT_ROLES if n not in granted]
+        missing = [n for n in (*CLIENT_ROLES, *ANALYST_ROLES) if n not in granted]
         if missing:
             log.info("atelier: no such role, so nothing was granted to it: %s", ", ".join(missing))
 
