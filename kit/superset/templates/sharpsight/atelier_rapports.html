@@ -90,7 +90,7 @@
       if(y)S.api('reports/'+encodeURIComponent(a),{method:'DELETE'}).then(function(){S.toast('Rapport supprimé');return load();}).catch(function(e){fail(e);return load();});});}
   });
   $('q').addEventListener('input',draw);
-  ['f-view','f-who'].forEach(function(i){if($(i))$(i).addEventListener('change',draw);});
+  ['f-view','f-who','f-dom','f-the','f-kind'].forEach(function(i){if($(i))$(i).addEventListener('change',draw);});
   load();
 })();
 </script>

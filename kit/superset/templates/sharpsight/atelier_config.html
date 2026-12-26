@@ -43,11 +43,12 @@
   }
   function values(key){var o={},out=[];views.forEach(function(v){var x=v[key];if(x&&!o[x]){o[x]=1;out.push(x);}});return out.sort();}
   // A filter with one value filters nothing and only costs a reader a decision, so it is not drawn.
+  var SAY={team:'Équipe analytique',clients:'Clients'};          // the stored word, in French
   function picker(key,label,list){
     if(list.length<2)return '';
     return '<label class="lab" for="f-'+key+'" style="position:absolute;left:-9999px">'+esc(label)+'</label>'
       +'<select class="in sm" id="f-'+key+'" data-filter="'+key+'"><option value="">'+esc(label)+' : tout</option>'
-      +list.map(function(x){return opt(x,x,F[key]===x);}).join('')+'</select>';
+      +list.map(function(x){return opt(x,SAY[x]||x,F[key]===x);}).join('')+'</select>';
   }
   function bar(shown,total){
     return '<div class="filters">'+ic('filter')

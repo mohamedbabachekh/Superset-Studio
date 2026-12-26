@@ -175,6 +175,28 @@ try {
     await until("!document.querySelector('#ss-atelier .res.busy')", "the result"); await sleep(100); };
   const say = async (what, expr) => console.log("  " + what + ":", JSON.stringify(await js(expr)));
 
+  // « kinds » checks the database-type facet, which only shows itself once two families are published.
+  if (STEPS === "kinds") {
+    await go(BASE + "/sharpsight/atelier/");
+    await until("document.querySelector('#ss-atelier #facets')", "the builder facets");
+    await sleep(1000);
+    await say("builder facets", "[...document.querySelectorAll('#ss-atelier #facets select')].map(s=>s.id+': '+[...s.options].map(o=>o.text).join(' | '))");
+    await shot("27-facet-builder", false);
+    await go(BASE + "/sharpsight/atelier/config/");
+    await until("document.querySelector('#ss-atelier #f-q')", "the console filters");
+    await sleep(800);
+    await say("console facets", "[...document.querySelectorAll('#ss-atelier .filters select')].map(s=>s.id+': '+[...s.options].map(o=>o.text).join(' | '))");
+    await go(BASE + "/sharpsight/atelier/rapports/");
+    await until("document.querySelector('#ss-atelier #list')", "the report list");
+    await sleep(800);
+    await say("rapports facets", "[...document.querySelectorAll('#ss-atelier select[id^=\"f-\"]')].map(s=>s.id+(s.hidden?' (caché)':'')+': '+[...s.options].map(o=>o.text).join(' | '))");
+    await js("var s=document.querySelector('#ss-atelier #f-kind');s.value='Oracle';s.dispatchEvent(new Event('change',{bubbles:true}))");
+    await sleep(700);
+    await say("filtered to Oracle", "[...document.querySelectorAll('#ss-atelier #list tbody tr')].map(r=>r.children[0].innerText.replace(/\\s+/g,' ').trim())");
+    await shot("28-facet-rapports", false);
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
   // « oracle » picks a connection whose host is unreachable: it must say so, not spin forever.
   if (STEPS === "oracle") {
     await go(BASE + "/sharpsight/atelier/config/");
@@ -214,6 +236,17 @@ try {
     await go(BASE + "/sharpsight/atelier/");
     await until("document.querySelector('#ss-atelier #reports .rep')", "the side panel list");
     await say("side panel", "[...document.querySelectorAll('#ss-atelier #reports .rep')].map(r=>r.querySelector('.it b').innerText+'  ['+[...r.querySelectorAll('button')].map(b=>b.getAttribute('data-killr')?'Supprimer':'ouvrir').join(',')+']')");
+    if (USER === "client") {
+      // the whole point of sharing: open somebody else's report, and keep a copy of one's own
+      await js("[...document.querySelectorAll('#ss-atelier #reports .it')][0].click()");
+      await until("document.querySelector('#ss-atelier [data-tick=\"region\"], #ss-atelier tbody tr')", "the rows");
+      await sleep(1200);
+      await say("opened", "document.querySelector('#ss-atelier #rname').value + '  — rows: ' + document.querySelectorAll('#ss-atelier .grid tbody tr').length");
+      await set("#rname", "Ma copie");
+      await until("!document.querySelector('#ss-atelier #btn-save').disabled", "the save button");
+      await click("#btn-save"); await sleep(2000);
+      await say("after saving", "[...document.querySelectorAll('#ss-atelier #reports .rep')].map(r=>r.querySelector('.it b').innerText+' ['+[...r.querySelectorAll('button')].map(b=>b.getAttribute('data-killr')?'Supprimer':'ouvrir').join(',')+']')");
+    }
     await go(BASE + "/sharpsight/atelier/rapports/");
     await until("document.querySelector('#ss-atelier #list tbody tr')", "the report list");
     await sleep(600);
@@ -237,7 +270,8 @@ try {
     await click("[data-runsql]");
     await until("document.querySelector('#ss-atelier #m-rel')", "the columns of the query");
     await sleep(600); await shot("22-sql-described", false);
-    await say("columns found", "[...document.querySelectorAll('#ss-atelier #conf table.l tbody tr')].map(r=>r.children[1].textContent+':'+(r.children[3]?'num':''))");
+    await say("column header", "[...document.querySelectorAll('#ss-atelier #conf table.l thead th')].map(h=>h.textContent.trim())");
+    await say("columns found", "[...document.querySelectorAll('#ss-atelier #conf table.l tbody tr')].map(r=>[...r.children].map(c=>(c.innerText||'').replace(/\\s+/g,' ').trim()).join(' | '))");
     await set("#m-rel", "v_synthese_regions");
     await set("#m-label", "Synthèse par région");
     await set("#m-dom", "Réseau"); await set("#m-the", "Synthèse");

@@ -357,8 +357,8 @@
   function state(){return {view:st.view,columns:st.cols,filters:st.flts.filter(ready),sort:st.sort,limit:st.limit,dens:st.dens,totals:st.totals,name:$('rname').value.trim()||'Rapport'};}
   function listReports(){return S.api('reports').then(function(j){REPORTS=j.reports||[];
     $('reports').innerHTML=REPORTS.slice(0,8).map(function(r){return '<div class="rep"><button class="it" data-openr="'+esc(r.slug)+'"><span class="grow"><b>'+esc(r.name)+'</b><small>'
-      +esc((VIEWS[r.view_id]?S.nice(VIEWS[r.view_id].label,r.view_id):'Données retirées')+(r.owner&&r.may_change===false?', de '+r.owner:'')+', modifié le '+day(r.updated_at))+'</small></span></button>'
-      +(r.may_change===false?'':'<button class="b ghost small icon" data-killr="'+esc(r.slug)+'" aria-label="Supprimer '+esc(r.name)+'" title="Supprimer">'+ic('bin')+'</button>')+'</div>';}).join('')
+      +esc((VIEWS[r.view_id]?S.nice(VIEWS[r.view_id].label,r.view_id):'Données retirées')+(r.mine?'':', de '+r.owner)+', modifié le '+day(r.updated_at))+'</small></span></button>'
+      +(r.mine?'<button class="b ghost small icon" data-killr="'+esc(r.slug)+'" aria-label="Supprimer '+esc(r.name)+'" title="Supprimer">'+ic('bin')+'</button>':'')+'</div>';}).join('')
       ||'<p class="pad muted">Aucun rapport enregistré.</p>';
     $('reports').innerHTML+='<hr><a class="it" href="'+S.ROOT+'/rapports/">'+ic('folder')+'Voir tous les rapports</a>';}).catch(function(e){$('reports').innerHTML='<p class="pad">'+esc(e.message)+'</p>';});}
   function save(){

@@ -233,31 +233,38 @@ def check_definition(sql: str, backend: str = "postgresql") -> str:
     if script.has_mutation() or _SELECT_INTO.search(sql):
         raise Refused("Seule une requête de lecture est acceptée : pas d\u2019insert, d\u2019update, "
                       "de delete, de create ni de select into.")
-    _refuse_banned_functions(script, backend or "postgresql")
+    _refuse_banned(script, backend or "postgresql")
     return sql
 
 
-def _refuse_banned_functions(script, backend: str) -> None:
-    """Superset already keeps a per-dialect list of functions that read the server rather than the data —
-    `pg_read_file`, `xp_cmdshell`, `pg_sleep` and the rest. A definition is written by an analyst and then
-    read by clients, so it is held to the same list SQL Lab is."""
+def _refuse_banned(script, backend: str) -> None:
+    """Superset keeps two per-dialect lists of things that read the server rather than the data —
+    `pg_read_file`, `xp_cmdshell`, `version()`, and the catalog tables that hold roles and passwords. A
+    definition is written by an analyst and then read by clients, so it is held to the lists SQL Lab is.
+
+    As everywhere else in this check, a list that cannot be read or a statement that cannot be inspected
+    is a refusal, not a pass: the whole point of the check is that it does not guess.
+    """
     try:
         from flask import current_app
-        banned = (current_app.config.get("DISALLOWED_SQL_FUNCTIONS") or {}).get(backend) or set()
+        config = current_app.config
+        functions = (config.get("DISALLOWED_SQL_FUNCTIONS") or {}).get(backend) or set()
+        tables = (config.get("DISALLOWED_SQL_TABLES") or {}).get(backend) or set()
     except Exception as exc:  # noqa: BLE001
-        log.warning("atelier: the disallowed-function list is unreachable: %s", exc)
-        return
-    if not banned:
-        return
+        log.warning("atelier: Superset's disallowed-SQL lists are unreachable: %s", exc)
+        raise Refused("La requête ne peut pas être vérifiée pour l\u2019instant. Réessayez plus tard.", 503)
     for statement in script.statements:
         try:
-            hit = statement.check_functions_present(banned)
+            bad_fn = bool(functions) and statement.check_functions_present(functions)
+            bad_tb = bool(tables) and statement.check_tables_present(tables)
         except Exception as exc:  # noqa: BLE001
-            log.warning("atelier: could not check functions: %s", exc)
-            return
-        if hit:
+            log.warning("atelier: a definition could not be inspected: %s", exc)
+            raise Refused("Cette requête ne peut pas être vérifiée. Simplifiez-la.", 400)
+        if bad_fn:
             raise Refused("Cette requête appelle une fonction que Superset interdit "
                           "(lecture du serveur, de la session ou de fichiers).")
+        if bad_tb:
+            raise Refused("Cette requête lit une table système que Superset interdit.")
 
 
 def compile_query(view: dict, engine, columns: list, filters: list, sort=None, limit: int = 0) -> Compiled:
