@@ -27,9 +27,11 @@ from .compiler import (
     HARD_MAX_ROWS,
     HARD_TIMEOUT_MS,
     Refused,
+    check_definition,
     compile_query,
     compile_totals,
     compile_values,
+    relation_of,
 )
 
 log = logging.getLogger("sharpsight.atelier")
@@ -621,6 +623,27 @@ def install(app) -> None:  # noqa: ANN001
             r["published"] = f"{schema}.{r['name']}" in published
         return jsonify({"relations": rels})
 
+    @bp.route("/api/sources/<int:database_id>/describe-sql", methods=["POST"])
+    def api_describe_sql(database_id: int):
+        """What an analyst's SELECT produces: its columns, ready to configure."""
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        if not _may_use_database(database_id):
+            return deny("Cette connexion ne vous est pas ouverte.")
+        body = request.get_json(silent=True) or {}
+        try:
+            database = sources.get_database(database_id)
+            backend = getattr(database, "backend", None) if database else None
+            sql = check_definition(body.get("sql") or "", backend or "postgresql")
+            out = sources.describe_sql(database_id, sql)
+        except Refused as exc:
+            return deny(exc.message, exc.status)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("atelier: describe-sql failed: %s", exc)
+            return deny(explain(exc), 500)
+        out["sql"] = sql
+        return jsonify(out)
+
     @bp.route("/api/sources/<int:database_id>/describe")
     def api_describe(database_id: int):
         if not may_define():
@@ -654,8 +677,7 @@ def install(app) -> None:  # noqa: ANN001
             return "Cette source n’existe plus dans Superset."
         try:
             with sources.engine_for(database) as engine:
-                relation = (f'{sources.quote(engine, record["schema_name"])}.'
-                            f'{sources.quote(engine, record["object_name"])}')
+                relation = relation_of(record, engine)
                 names = [c["name"] for c in record["columns"] if not c.get("hidden")][:25]
                 picked = ", ".join(sources.quote(engine, n) for n in names) or "*"
                 top, tail = ("top (1) ", "") if getattr(engine.dialect, "name", "") == "mssql" \
@@ -705,6 +727,15 @@ def install(app) -> None:  # noqa: ANN001
                 return deny(f"Champ manquant : {field}.", 400)
         if not _may_use_database(body["database_id"]):
             return deny("Cette connexion ne vous est pas ouverte.")
+        # A definition is checked again HERE, not only where it was described. The describe call is a
+        # convenience of the page; this route is the one anybody can reach with curl.
+        definition = (body.get("definition_sql") or "").strip()
+        if definition:
+            try:
+                database = sources.get_database(int(body["database_id"]))
+                definition = check_definition(definition, getattr(database, "backend", None) or "postgresql")
+            except Refused as exc:
+                return deny(exc.message, exc.status)
         columns = [c for c in (body.get("columns") or []) if c.get("name")]
         if not any(not c.get("hidden") for c in columns):
             return deny("Publiez au moins une colonne visible.", 400)
@@ -734,6 +765,7 @@ def install(app) -> None:  # noqa: ANN001
             "domaine": body.get("domaine"),
             "thematique": body.get("thematique"),
             "audience": asked,
+            "definition_sql": definition or ("" if body.get("definition_sql") == "" else None),
         }
         # PROVE IT CAN BE READ BEFORE PUBLISHING IT. Superset listing a relation means the connection
         # may see it in the catalogue, not that it may select from it. We published `bi.dim_region` this

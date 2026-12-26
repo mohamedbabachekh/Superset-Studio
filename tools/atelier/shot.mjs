@@ -175,6 +175,40 @@ try {
     await until("!document.querySelector('#ss-atelier .res.busy')", "the result"); await sleep(100); };
   const say = async (what, expr) => console.log("  " + what + ":", JSON.stringify(await js(expr)));
 
+  // « sql » drives the written-definition path the way an analyst does: new view, switch to the query
+  // mode, type a SELECT, read its columns, fill the form, publish.
+  if (STEPS === "sql") {
+    await go(BASE + "/sharpsight/atelier/config/");
+    await until("document.querySelector('#ss-atelier [data-new]')", "the console");
+    await click("[data-new]"); await until("document.querySelector('#ss-atelier #s-db')", "the source card");
+    // The connections arrive from the server; setting the value before they do selects nothing.
+    await until("document.querySelector('#ss-atelier #s-db option[value=\"3\"]')", "the connections");
+    await set("#s-db", "3"); await sleep(400);
+    await click('[data-mode="sql"]'); await until("document.querySelector('#ss-atelier #s-sql')", "the query box");
+    await set("#s-sql", "select r.region,\n       sum(m.active_users) as clients_actifs,\n       avg(m.qoe_score) as score_qoe\nfrom bi.mart_cem_qoe_daily m\njoin bi.dim_region r on r.region = m.region\ngroup by r.region");
+    await sleep(200); await shot("21-sql-editor", false);
+    await click("[data-runsql]");
+    await until("document.querySelector('#ss-atelier #m-rel')", "the columns of the query");
+    await sleep(600); await shot("22-sql-described", false);
+    await say("columns found", "[...document.querySelectorAll('#ss-atelier #conf table.l tbody tr')].map(r=>r.children[1].textContent+':'+(r.children[3]?'num':''))");
+    await set("#m-rel", "v_synthese_regions");
+    await set("#m-label", "Synthèse par région");
+    await set("#m-dom", "Réseau"); await set("#m-the", "Synthèse");
+    await click("[data-publish]");
+    await until("document.querySelector('#ss-atelier .filters')", "the list again");
+    await sleep(800); await shot("23-sql-published", false);
+    await say("published", "[...document.querySelectorAll('#ss-atelier table.l tbody tr')].map(r=>r.children[0].textContent.trim()).filter(x=>/Synth/.test(x))");
+    // a refusal has to read as a refusal
+    await click("[data-new]"); await until("document.querySelector('#ss-atelier #s-db')", "the source card");
+    await until("document.querySelector('#ss-atelier #s-db option[value=\"3\"]')", "the connections");
+    await set("#s-db", "3"); await sleep(400); await click('[data-mode="sql"]');
+    await until("document.querySelector('#ss-atelier #s-sql')", "the query box");
+    await set("#s-sql", "drop table bi.dim_region");
+    await click("[data-runsql]"); await sleep(1200); await shot("24-sql-refused", false);
+    await say("refusal", "(document.querySelector('#ss-atelier #errbox')||{}).innerText");
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
   // « config » takes the console alone, for whichever user signed in — the quickest way to compare what
   // an analyst sees with what an administrator sees.
   if (STEPS === "config") {
@@ -264,9 +298,11 @@ try {
   await sleep(1200);
   await shot("08-console", false);
   if (STEPS === "built") {
-    await js("[...document.querySelectorAll('#ss-atelier [data-edit]')].filter(b=>b.textContent.indexOf('région')>=0)[0].click()");
+    // A view backed by a RELATION, not one written as a SELECT: only the first kind has the schema and
+    // relation selects this step is here to photograph, and « Synthèse par région » also matches « région ».
+    await js("[...document.querySelectorAll('#ss-atelier table.l tbody tr')].filter(r=>/rapports\\./.test(r.innerText))[0].querySelector('[data-edit]').click()");
     await until("document.querySelector('#ss-atelier #m-label')", "the editor");
-    await until("document.querySelector('#ss-atelier #s-rel').value", "the source selects");
+    await until("document.querySelector('#ss-atelier #s-rel') && document.querySelector('#ss-atelier #s-rel').value", "the source selects");
     await sleep(300); await shot("09-editor", false);
     await click("[data-back]"); await until("document.querySelector('#ss-atelier [data-toggle]')", "the list");
     // A withdrawn view's button says « Republier » and asks nothing, so aim at a published row.

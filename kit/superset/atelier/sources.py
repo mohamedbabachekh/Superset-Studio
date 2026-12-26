@@ -134,6 +134,12 @@ def describe(database_id: int, schema: str, name: str) -> dict:
         kind = "view" if name in set(insp.get_view_names(schema=schema)) else "table"
         estimate = _estimate(engine, schema, name)
 
+    return {"kind": kind, "columns": shape_columns(raw), "row_estimate": estimate}
+
+
+def shape_columns(raw) -> list[dict]:
+    """Turn a driver's column descriptions into the Atelier's default configuration. Shared by a relation
+    we inspected and by a SELECT an analyst wrote, so both arrive configured the same way."""
     looks_ratio = re.compile(r"(_pct|_rate|_ratio|score|avg_|_avg|moyenne|taux)", re.I)
     cols = []
     for c in raw:
@@ -155,7 +161,65 @@ def describe(database_id: int, schema: str, name: str) -> dict:
             "aggs": aggs,
             "hidden": False,
         })
-    return {"kind": kind, "columns": cols, "row_estimate": estimate}
+    return cols
+
+
+def describe_sql(database_id: int, sql: str) -> dict:
+    """The columns an analyst's SELECT produces.
+
+    It is run with a limit of zero rows, inside a transaction that is rolled back, and on PostgreSQL in
+    a read-only transaction the server itself enforces. The statement has already been through
+    `compiler.check_definition`; this is the second lock, not the first, because a parser that is sure a
+    statement only reads is still a parser.
+    """
+    from .compiler import Refused
+
+    database = get_database(database_id)
+    if database is None:
+        raise Refused("Cette source n\u2019existe plus dans Superset.", 400)
+    with engine_for(database) as engine:
+        backend = engine.dialect.name
+        wrapped = f"select * from (\n{sql}\n) as ss_src where 1 = 0"
+        try:
+            with engine.connect() as conn:
+                trans = conn.begin()
+                try:
+                    if backend == "postgresql":
+                        conn.execute(text("set transaction read only"))
+                    result = conn.execute(text(wrapped))
+                    dbapi = engine.dialect.dbapi
+                    cursor = getattr(result, "cursor", None)
+                    described = getattr(cursor, "description", None) if cursor else None
+                    raw = ([{"name": c[0], "type": _type_name(dbapi, c[1])} for c in described]
+                           if described else [{"name": k, "type": "TEXT"} for k in result.keys()])
+                finally:
+                    trans.rollback()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("atelier: a definition would not run: %s", exc)
+            raise Refused(f"La source refuse cette requête. {exc}".strip()[:300], 400)
+    if not raw:
+        raise Refused("Cette requête ne renvoie aucune colonne.", 400)
+    return {"kind": "sql", "columns": shape_columns(raw), "row_estimate": None}
+
+
+def _type_name(dbapi, type_code) -> str:
+    """A DBAPI type code turned into a type NAME the Atelier's rules can match on.
+
+    A cursor describes a column with a numeric code, not a name: PostgreSQL answers 25 for text and 1700
+    for numeric, and feeding those to the rules that look for « int » or « timestamp » made every column
+    of a written view a string — no aggregates offered, and `sum` over a number refused as if it were a
+    label. Every DBAPI driver publishes NUMBER, DATETIME and STRING objects that compare equal to the
+    codes they cover, which is the portable way to ask, so that is what we use.
+    """
+    try:
+        if dbapi is not None:
+            if getattr(dbapi, "NUMBER", None) == type_code:
+                return "NUMERIC"
+            if getattr(dbapi, "DATETIME", None) == type_code:
+                return "TIMESTAMP"
+    except Exception:  # noqa: BLE001
+        pass
+    return "TEXT"
 
 
 def _estimate(engine, schema: str, name: str):

@@ -17,7 +17,11 @@ string becomes part of the query text.
 
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import dataclass, field
+
+log = logging.getLogger("sharpsight.atelier")
 
 AGGREGATES = {"sum", "avg", "min", "max", "count", "count_distinct"}
 
@@ -163,6 +167,58 @@ def _where(view: dict, engine, catalog: dict, filters: list) -> tuple[list, dict
     return where, params, expanding
 
 
+def relation_of(view: dict, engine) -> str:
+    """What a query reads FROM: a quoted schema.object, or an analyst's SELECT as a derived table.
+
+    Nothing is ever created in the source. A view somebody wrote in the Atelier is stored here and
+    wrapped in parentheses at query time, so withdrawing it withdraws it everywhere at once and the
+    source database never carries an object we put there.
+    """
+    from . import sources
+
+    sql = (view.get("definition_sql") or "").strip().rstrip(";").strip()
+    if sql:
+        return f"(\n{sql}\n) as ss_src"
+    return f'{sources.quote(engine, view["schema_name"])}.{sources.quote(engine, view["object_name"])}'
+
+
+#: `select ... into newt from t` CREATES A TABLE in PostgreSQL, and Superset's parser reports it as
+#: read-only (measured 2026-12-26 against this build). Wrapping the definition as a derived table already
+#: makes it a syntax error rather than a write, but a hole we know about is one we close where we can see
+#: it, not one we leave to a property of the wrapper.
+_SELECT_INTO = re.compile(r"(?is)\bselect\b(?:(?!\bfrom\b).)*?\binto\b")
+
+
+def check_definition(sql: str, backend: str = "postgresql") -> str:
+    """Accept one read-only statement, or say why not.
+
+    The check is Superset's own parser, not a regular expression of ours: it is the thing that already
+    decides whether a statement mutates, it is kept up to date with the dialects, and a hand-rolled
+    keyword list is the classic way to wave through `select ... into`, a CTE that writes, or a second
+    statement after a semicolon. If the parser cannot be reached we refuse rather than guess.
+    """
+    sql = (sql or "").strip().rstrip(";").strip()
+    if not sql:
+        raise Refused("Écrivez une requête SELECT.")
+    if len(sql) > 20000:
+        raise Refused("Cette requête est trop longue (20 000 caractères au maximum).")
+    try:
+        from superset.sql.parse import SQLScript
+    except Exception as exc:  # noqa: BLE001
+        log.warning("atelier: Superset's SQL parser is unavailable: %s", exc)
+        raise Refused("La requête ne peut pas être vérifiée pour l\u2019instant. Réessayez plus tard.", 503)
+    try:
+        script = SQLScript(sql, engine=backend or "postgresql")
+    except Exception as exc:  # noqa: BLE001
+        raise Refused(f"Cette requête ne peut pas être analysée. {exc}".strip()[:300])
+    if len(script.statements) != 1:
+        raise Refused("Une seule instruction SELECT, sans point-virgule au milieu.")
+    if script.has_mutation() or _SELECT_INTO.search(sql):
+        raise Refused("Seule une requête de lecture est acceptée : pas d\u2019insert, d\u2019update, "
+                      "de delete, de create ni de select into.")
+    return sql
+
+
 def compile_query(view: dict, engine, columns: list, filters: list, sort=None, limit: int = 0) -> Compiled:
     """Build the statement a run or an export executes. `engine` is used only to quote identifiers and to
     name the backend; nothing is sent over it here.
@@ -178,7 +234,7 @@ def compile_query(view: dict, engine, columns: list, filters: list, sort=None, l
     if len(columns) > MAX_COLUMNS:
         raise Refused(f"{MAX_COLUMNS} colonnes au maximum dans un rapport.")
 
-    relation = f'{sources.quote(engine, view["schema_name"])}.{sources.quote(engine, view["object_name"])}'
+    relation = relation_of(view, engine)
 
     select, group, seen = [], [], set()
     measures, dimensions = [], []
@@ -274,7 +330,7 @@ def compile_totals(view: dict, engine, columns: list, filters: list) -> Compiled
 
     from . import sources
 
-    relation = f'{sources.quote(engine, view["schema_name"])}.{sources.quote(engine, view["object_name"])}'
+    relation = relation_of(view, engine)
     select, measures = [], []
     for idx, item in enumerate(columns):
         agg = item.get("agg") or "none"
@@ -311,7 +367,7 @@ def compile_values(view: dict, engine, column: str, search: str | None, limit: i
         raise Refused(f"La colonne « {column} » n’est pas publiée dans cette vue.")
 
     q = sources.quote(engine, column)
-    relation = f'{sources.quote(engine, view["schema_name"])}.{sources.quote(engine, view["object_name"])}'
+    relation = relation_of(view, engine)
     params: dict = {}
     sql = f"select distinct {q}\nfrom {relation}\nwhere {q} is not null"
     if search:

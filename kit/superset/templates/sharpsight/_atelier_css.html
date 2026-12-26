@@ -105,6 +105,9 @@
   #ss-atelier .facets[hidden] { display: none; }
   /* A shared report's own button stays lit, so a glance down the column says which ones are out there. */
   #ss-atelier .b.ghost.on { color: var(--primary); background: var(--tint); }
+  /* A written definition. Monospace, because it is code, and tall enough to hold a join without
+     scrolling — the commonest reason to write one instead of picking a relation. */
+  #ss-atelier textarea.in.code { font: 400 12.5px/1.6 var(--mono); resize: vertical; min-height: 150px; white-space: pre; overflow-wrap: normal; overflow-x: auto; }
 
   #ss-atelier .tag { font: 500 11px/1 var(--font); padding: 4px 6px; border-radius: 4px; background: var(--hover); color: var(--muted); white-space: nowrap; }
   #ss-atelier .tag.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 11%, transparent); }

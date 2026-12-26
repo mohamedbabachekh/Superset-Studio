@@ -94,14 +94,57 @@
   }
 
   function edit(v){
-    ed={db:v?v.database_id:'',schema:v?v.schema_name:'',rel:v?v.object_name:'',known:!!v,cols:null,meta:null};
+    ed={db:v?v.database_id:'',schema:v?v.schema_name:'',rel:v?v.object_name:'',known:!!v,cols:null,meta:null,
+        mode:(v&&v.definition_sql)?'sql':'rel',sql:(v&&v.definition_sql)||''};
+    if(ed.mode==='sql'&&!ed.schema)ed.schema='atelier';
     S.note('');head();
     $('page').innerHTML='<div class="box"><h2>Source</h2><div class="form">'
       +'<div style="grid-column:span 4"><label class="lab" for="s-db">Connexion</label><select class="in" id="s-db"></select></div>'
-      +'<div style="grid-column:span 3"><label class="lab" for="s-sc">Schéma</label><select class="in" id="s-sc" disabled></select></div>'
-      +'<div style="grid-column:span 5"><label class="lab" for="s-rel">Vue ou table</label><select class="in" id="s-rel" disabled></select></div></div></div><div id="conf"></div>';
-    S.api('sources').then(function(j){dbs=j.databases;$('s-db').innerHTML=opt('','Choisir',!ed.db)+dbs.map(function(d){return opt(d.id,d.name,d.id===ed.db);}).join('');if(ed.db)schemas();}).catch(fail);
-    if(v)describe();
+      +'<div style="grid-column:span 8"><span class="lab">Définition</span><div class="pair" style="max-width:340px">'
+      +'<button class="b'+(ed.mode==='rel'?' on':'')+'" data-mode="rel">'+ic('sheet')+'Vue existante</button>'
+      +'<button class="b'+(ed.mode==='sql'?' on':'')+'" data-mode="sql">'+ic('code')+'Requête SQL</button></div></div>'
+      +'<div id="src" style="grid-column:span 12;display:contents"></div>'
+      +'</div></div><div id="conf"></div>';
+    src();
+    // The connection list is grouped by family: eighteen connections in one flat list is a list nobody
+    // reads, and the family is the first thing somebody knows about the source they want.
+    S.api('sources').then(function(j){dbs=j.databases;
+      var fam={},order=[];dbs.forEach(function(d){var k=d.kind||'Autre';if(!fam[k]){fam[k]=[];order.push(k);}fam[k].push(d);});
+      $('s-db').innerHTML=opt('','Choisir',!ed.db)+order.sort().map(function(k){
+        return '<optgroup label="'+esc(k)+'">'+fam[k].map(function(d){return opt(d.id,d.name,d.id===ed.db);}).join('')+'</optgroup>';}).join('');
+      if(ed.db&&ed.mode==='rel')schemas();}).catch(fail);
+    if(v)ed.mode==='sql'?sqlPane():describe();
+  }
+
+  // WHERE THE DATA COMES FROM. Either a relation already in the catalogue, or a SELECT written here —
+  // which is stored and wrapped as a derived table at query time. Nothing is ever created in the source.
+  function src(){
+    if(ed.mode==='sql'){
+      $('src').innerHTML='<div style="grid-column:span 12"><label class="lab" for="s-sql">Requête SELECT</label>'
+        +'<textarea class="in code" id="s-sql" rows="9" spellcheck="false" placeholder="select ...\nfrom ...">'+esc(ed.sql||'')+'</textarea>'
+        +'<p class="help">Une seule instruction de lecture. Rien n’est créé dans la source : la requête est enregistrée ici et lue comme une sous-requête.</p>'
+        +'<div style="margin-top:8px;display:flex;gap:10px;align-items:center"><button class="b tint" data-runsql'+(ed.db?'':' disabled')+'>'+ic('redo')+'Vérifier et lire les colonnes</button>'
+        +(ed.db?'':'<span class="muted" style="font-size:12px">Choisissez d’abord une connexion.</span>')+'</div></div>';
+      return;
+    }
+    $('src').innerHTML='<div style="grid-column:span 3"><label class="lab" for="s-sc">Schéma</label><select class="in" id="s-sc" disabled></select></div>'
+      +'<div style="grid-column:span 5"><label class="lab" for="s-rel">Vue ou table</label><select class="in" id="s-rel" disabled></select></div>';
+    if(ed.db)schemas();
+  }
+
+  function sqlPane(){
+    var sql=($('s-sql')||{}).value||ed.sql||'';
+    ed.sql=sql;ed.cols=null;head();
+    $('conf').innerHTML='<div class="box"><p class="muted" style="padding:16px">Vérification de la requête…</p></div>';
+    var me=ed;
+    S.api('sources/'+ed.db+'/describe-sql',{body:{sql:sql}}).then(function(j){
+      if(ed!==me)return;
+      ed.cols=j.columns;ed.est=null;ed.sql=j.sql;
+      // The object name is what the view is called in view_id, and the analyst picks it.
+      if(!ed.rel)ed.rel='';
+      ed.meta=ed.meta||{label:'',description:'',certified:false,max_rows:10000,deny_raw_over:null,exportable:true,domaine:'',thematique:'',audience:'team'};
+      conf();head();
+    }).catch(function(e){if(ed!==me)return;$('conf').innerHTML='';fail(e);});
   }
   function head(){
     $('head').innerHTML='<button class="b ghost icon" data-back aria-label="Retour à la liste" title="Retour à la liste">'+ic('left')+'</button><h1>'+(ed.known?esc(S.nice(ed.meta&&ed.meta.label,ed.rel)):'Publier une vue')+'</h1><span class="grow"></span>'
@@ -133,7 +176,10 @@
   function conf(){
     var m=ed.meta;
     $('conf').innerHTML='<div class="box"><h2>Présentation</h2><div class="form">'
-      +'<div style="grid-column:span 5"><label class="lab" for="m-label">Nom affiché</label><input class="in" id="m-label" maxlength="120" value="'+esc(S.nice(m.label,ed.rel))+'"></div>'
+      +(ed.mode==='sql'?'<div style="grid-column:span 4"><label class="lab" for="m-rel">Identifiant technique</label>'
+        +'<input class="in" id="m-rel" maxlength="60" value="'+esc(ed.rel||'')+'" placeholder="v_ma_synthese">'
+        +'<p class="help">Sert d’identifiant : '+esc(ed.schema||'(schéma)')+'.&lt;identifiant&gt;. Il ne crée rien dans la source.</p></div>':'')
+      +'<div style="grid-column:span '+(ed.mode==='sql'?'4':'5')+'"><label class="lab" for="m-label">Nom affiché</label><input class="in" id="m-label" maxlength="120" value="'+esc(S.nice(m.label,ed.rel))+'"></div>'
       +'<div style="grid-column:span 7"><label class="lab" for="m-desc">Description</label><textarea class="in" id="m-desc" maxlength="400">'+esc(m.description||'')+'</textarea></div>'
       +'<div style="grid-column:span 5"><label class="lab" for="m-max">Lignes par rapport, au maximum</label><input class="in" type="number" id="m-max" min="1" max="10000" value="'+(m.max_rows||10000)+'"></div>'
       +'<div style="grid-column:span 7"><label class="lab" for="m-deny">Exiger un calcul au-delà de</label><input class="in" type="number" id="m-deny" min="0" value="'+(m.deny_raw_over==null?'':m.deny_raw_over)+'"><p class="help">Si la vue dépasse ce nombre de lignes, les valeurs détaillées sont refusées.</p></div>'
@@ -169,7 +215,14 @@
         o.aggs=Array.prototype.map.call(document.querySelectorAll('#conf [data-c="'+i+'"][data-k="agg"]:checked'),function(x){return x.value;});}
       return o;});
     var was=ed.known,deny=$('m-deny').value.trim();btn.disabled=true;
-    S.api('published',{body:{database_id:+ed.db,schema_name:ed.schema,object_name:ed.rel,label:$('m-label').value.trim()||ed.rel,description:$('m-desc').value.trim()||null,
+    if(ed.mode==='sql'){
+      ed.sql=($('s-sql')||{}).value||ed.sql;
+      ed.rel=($('m-rel')||{}).value.trim()||ed.rel;
+      ed.schema=ed.schema||'atelier';
+      if(!/^[a-z][a-z0-9_]{2,59}$/.test(ed.rel)){btn.disabled=false;
+        return S.note('err','Donnez un identifiant technique : lettres minuscules, chiffres et « _ », à partir de trois caractères.');}
+    }
+    S.api('published',{body:{database_id:+ed.db,schema_name:ed.schema,object_name:ed.rel,definition_sql:ed.mode==='sql'?ed.sql:'',label:$('m-label').value.trim()||ed.rel,description:$('m-desc').value.trim()||null,
       certified:$('m-cert').checked,exportable:$('m-exp').checked,max_rows:+$('m-max').value||10000,deny_raw_over:deny===''?null:+deny,row_estimate:ed.est,columns:cols,
       domaine:$('m-dom').value.trim()||null,thematique:$('m-the').value.trim()||null,
       audience:MAY_RELEASE?$('m-aud').value:undefined}})
@@ -181,6 +234,15 @@
     var t=e.target,a;
     if(t.closest('[data-new]')){edit(null);return;}
     if(t.closest('[data-clear]')){F={domaine:'',thematique:'',kind:'',audience:'',q:''};rows();return;}
+    if((a=t.closest('[data-mode]'))){var m=a.getAttribute('data-mode');if(m===ed.mode)return;
+      ed.mode=m;ed.cols=null;ed.known=false;$('conf').innerHTML='';
+      if(m==='sql'&&!ed.schema)ed.schema='atelier';
+      if(m==='rel'&&ed.schema==='atelier')ed.schema='';
+      // Switching away from a written query keeps it, so a mistaken click costs nothing.
+      if(m==='rel'){ed.sql=($('s-sql')||{}).value||ed.sql;}
+      [].forEach.call(document.querySelectorAll('#ss-atelier [data-mode]'),function(b){b.classList.toggle('on',b.getAttribute('data-mode')===m);});
+      src();head();return;}
+    if(t.closest('[data-runsql]')){ed.sql=$('s-sql').value;sqlPane();return;}
     if(t.closest('[data-back]')){list();return;}
     if((a=t.closest('[data-publish]'))){publish(a);return;}
     if((a=t.closest('[data-edit]'))){edit(views[+a.getAttribute('data-edit')]);return;}
@@ -199,7 +261,9 @@
   root.addEventListener('change',function(e){
     var t=e.target,k=t.getAttribute&&t.getAttribute('data-filter');
     if(k&&k!=='q'){F[k]=t.value;rows();return;}
-    if(t.id==='s-db'){ed.db=+t.value||'';ed.schema=ed.rel='';ed.cols=null;ed.known=false;$('conf').innerHTML='';head();if(ed.db)schemas();return;}
+    if(t.id==='s-db'){ed.db=+t.value||'';ed.schema=ed.rel='';ed.cols=null;ed.known=false;$('conf').innerHTML='';head();
+      if(ed.mode==='sql'){src();return;}
+      if(ed.db)schemas();return;}
     if(t.id==='s-sc'){ed.schema=t.value;ed.rel='';ed.cols=null;ed.known=false;$('conf').innerHTML='';head();if(ed.schema)relations();return;}
     if(t.id==='s-rel'){ed.rel=t.value;ed.known=false;if(ed.rel)describe();return;}
     if(t.getAttribute('data-k')==='vis')t.closest('tr').className=t.checked?'':'off';
