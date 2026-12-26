@@ -1062,6 +1062,29 @@ def install(app) -> None:  # noqa: ANN001
             if known and not replace:
                 refused.append({"view_id": vid, "why": "Cette vue existe déjà. Cochez « Remplacer » pour la mettre à jour."})
                 continue
+            # A COMPOSITION IMPORTS AS A COMPOSITION, or not at all. Its parts are resolved against what
+            # is published HERE and re-validated, so a bundle cannot smuggle in a view it was not given.
+            recipe = None
+            if rec.get("compose"):
+                member = {}
+                for part in (rec["compose"].get("parts") or []):
+                    psrc = store.get_view(str(part.get("view") or ""), include_disabled=True)
+                    if psrc and may_see_view(psrc) and psrc.get("enabled"):
+                        member[psrc["view_id"]] = psrc
+                try:
+                    recipe = compose.check_recipe(rec["compose"], member)
+                except Refused as exc:
+                    refused.append({"view_id": vid, "why": exc.message})
+                    continue
+                saved = {c.get("name"): c for c in rec["columns"]}
+                rec["columns"] = []
+                for col in compose.catalogue(recipe, member):
+                    said = saved.get(col["name"]) or {}
+                    out_col = dict(col)
+                    out_col["label"] = said.get("label") or col.get("label") or col["name"]
+                    out_col["hidden"] = bool(said.get("hidden"))
+                    rec["columns"].append(out_col)
+
             definition = None
             if rec.get("definition_sql"):
                 try:
@@ -1080,19 +1103,23 @@ def install(app) -> None:  # noqa: ANN001
                 "max_rows": min(int(rec.get("max_rows") or HARD_MAX_ROWS), HARD_MAX_ROWS),
                 "deny_raw_over": rec.get("deny_raw_over"),
                 "row_estimate": None,
-                "columns": _shape_contract_columns(rec["columns"]),
+                # a composed catalogue was just derived here and already carries which part each
+                # column came from; the shaper is for columns a file described
+                "columns": rec["columns"] if recipe else _shape_contract_columns(rec["columns"]),
                 "domaine": rec.get("domaine"), "thematique": rec.get("thematique"),
                 "audience": audience,
                 "definition_sql": definition or ("" if not rec.get("definition_sql") else None),
+                "compose": recipe,
                 "exportable": True,
             }
             if not any(not c.get("hidden") for c in record["columns"]):
                 refused.append({"view_id": vid, "why": "Ce contrat ne publie aucune colonne visible."})
                 continue
-            probe = _probe(record)
-            if probe:
-                refused.append({"view_id": vid, "why": probe})
-                continue
+            if not recipe:
+                probe = _probe(record)
+                if probe:
+                    refused.append({"view_id": vid, "why": probe})
+                    continue
             plan.append({"record": record, "view_id": vid, "replacing": bool(known),
                          "audience": audience, "asked": rec["audience"]})
 

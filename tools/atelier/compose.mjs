@@ -204,6 +204,31 @@ r = await C.post("/api/run", { view: VID, limit: 10, filters: [], columns: [{ na
 ok("withdrawing a part stops the composition at once", r.status >= 400, (await r.json()).error);
 await A.post(`/api/published/${encodeURIComponent(RIGHT)}/enabled`, { enabled: true });
 
+// ── a composition travels as a contract too ─────────────────────────────────────────────────────────
+console.log("\n— a composition exports and imports like any other view —");
+await publish({ audience: "team" });
+r = await A.get(`/api/published/${encodeURIComponent(VID)}/contract`);
+const yaml = await r.text();
+ok("it exports", r.status === 200 && yaml.includes("compose:"), yaml.split("\n").find(l => /relation:/.test(l)));
+ok("the recipe names its parts", yaml.includes(LEFT) && yaml.includes(RIGHT));
+r = await A.post("/api/published/import", { yaml, dry_run: true, replace: true });
+j = await r.json();
+ok("it imports back", (j.ready || []).length === 1 && !(j.refused || []).length,
+   JSON.stringify((j.refused || [])[0] || (j.ready || [])[0]));
+r = await A.post("/api/published/import", { yaml, replace: true });
+ok("and really imports", ((await r.json()).imported || []).includes(VID));
+r = await A.post("/api/run", { view: VID, limit: 5000, filters: [],
+  columns: [{ name: "region" }, { name: "dk__active_users", agg: "sum" }] });
+j = await r.json();
+ok("the re-imported composition still runs", r.status === 200 && j.rows.length === left.rows.length,
+   "HTTP " + r.status + " " + (j.error || j.rows.length));
+
+const broken = yaml.replace(RIGHT, "nulle.part");
+r = await A.post("/api/published/import", { yaml: broken, replace: true });
+j = await r.json();
+ok("a recipe naming a view we have not got is refused", !(j.imported || []).length,
+   ((j.refused || [])[0] || {}).why);
+
 // ── putting it back ──────────────────────────────────────────────────────────────────────────────────
 console.log("\n— putting it back —");
 await publish({ audience: "team" });

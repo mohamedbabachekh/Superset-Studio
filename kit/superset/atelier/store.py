@@ -296,6 +296,11 @@ def to_contract(view: dict, connection: str | None = None) -> str:
     }
     if sql:
         doc["definition_sql"] = LiteralText(sql + "\n")
+    if view.get("compose"):
+        # A composition has no relation and no SQL of its own: what it IS, is the recipe. Exporting it
+        # without this would produce a file that imports as a view reading nothing.
+        doc["view"]["relation"] = None
+        doc["compose"] = view["compose"]
     header = (
         f"# Published view, exported from the Atelier console on "
         f"{time.strftime('%Y-%m-%d')}.\n"
@@ -342,6 +347,7 @@ def from_contract(text_in: str) -> list[dict]:
                 schema, obj = (p.strip() for p in rel.split("."))
         if not schema or not obj:
             raise ContractError(f"{where}il manque le schéma et l\u2019objet (source.schema / source.object).")
+        # `relation: null` is how a written or composed view exports; it is not a missing field.
         cols = doc.get("columns")
         if cols is not None and not isinstance(cols, list):
             raise ContractError(f"{where}« columns » doit être une liste.")
@@ -351,7 +357,11 @@ def from_contract(text_in: str) -> list[dict]:
         audience = str(view.get("audience") or "team").strip().lower()
         if audience not in ("team", "clients"):
             raise ContractError(f"{where}« audience » vaut « team » ou « clients », pas « {audience} ».")
+        composed = doc.get("compose")
+        if composed is not None and not isinstance(composed, dict):
+            raise ContractError(f"{where}« compose » doit être une section.")
         out.append({
+            "compose": composed,
             "connection": (str(src.get("connection")).strip() if src.get("connection") else None),
             "database_id": src.get("database_id"),
             "schema_name": schema,
