@@ -31,6 +31,7 @@ async function signIn(user, pass) {
   const page = await (await fetch(ROOT + "/", { headers: { cookie: ck() } })).text();
   const csrf = (page.match(/id="csrf_token"[^>]*value="([^"]+)"/) || [])[1];
   return {
+    ck, csrf,
     get: p => fetch(ROOT + p, { headers: { cookie: ck() } }),
     post: (p, body) => fetch(ROOT + p, { method: "POST",
       headers: { cookie: ck(), "content-type": "application/json", "X-CSRFToken": csrf, Referer: ROOT + "/" },
@@ -39,6 +40,7 @@ async function signIn(user, pass) {
 }
 
 const A = await signIn(process.env.DEVKIT_ADMIN_USER || "admin", process.env.DEVKIT_ADMIN_PASSWORD || "");
+const CK = A.ck, CSRF = A.csrf;
 const C = await signIn("client", "AtelierClient2026");
 
 const LEFT = "rapports.v_qualite_region_jour";   // connection 1, Dev kit store
@@ -203,6 +205,20 @@ await A.post(`/api/published/${encodeURIComponent(RIGHT)}/enabled`, { enabled: f
 r = await C.post("/api/run", { view: VID, limit: 10, filters: [], columns: [{ name: "region" }] });
 ok("withdrawing a part stops the composition at once", r.status >= 400, (await r.json()).error);
 await A.post(`/api/published/${encodeURIComponent(RIGHT)}/enabled`, { enabled: true });
+
+console.log("\n— the file is the screen —");
+await publish({ audience: "clients" });
+r = await fetch(BASE + "/sharpsight/atelier/api/export", { method: "POST",
+  headers: { cookie: CK(), "content-type": "application/x-www-form-urlencoded", Referer: ROOT + "/" },
+  body: new URLSearchParams({ csrf_token: CSRF, format: "csv",
+    state: JSON.stringify({ view: VID, columns: [{ name: "region" }, { name: "dk__active_users", agg: "sum" }] }) }).toString() });
+const csv = await r.text();
+ok("a composed view exports", r.status === 200 && !(r.headers.get("content-type") || "").includes("json"),
+   "HTTP " + r.status + ", " + csv.length + " octets");
+ok("the file holds every joined line", csv.split("\n").filter(l => l.trim()).length >= left.rows.length,
+   csv.split("\n").filter(l => l.trim()).length + " lignes");
+ok("and no part of the recipe", !csv.includes(RIGHT) && !csv.toLowerCase().includes("select"));
+await publish({ audience: "team" });
 
 // ── a composition travels as a contract too ─────────────────────────────────────────────────────────
 console.log("\n— a composition exports and imports like any other view —");

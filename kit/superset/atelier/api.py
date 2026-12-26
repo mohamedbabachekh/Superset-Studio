@@ -498,19 +498,31 @@ def install(app) -> None:  # noqa: ANN001
         filters = payload.get("filters") or []
         who = getattr(current_user, "username", "?")
 
+        cap = int(payload.get("limit") or view["max_rows"])
         try:
-            with _open(view) as engine:
-                compiled = compile_query(view, engine, columns, filters, payload.get("sort"),
-                                         int(payload.get("limit") or view["max_rows"]))
-                _names, rows, ms, truncated = _execute(engine, compiled)
-                totals = None
-                tot = compile_totals(view, engine, columns, filters)
-                if tot is not None:
-                    _n, trows, _m, _cut = _execute(engine, tot)
-                    if trows:
-                        totals = [None] * len(columns)
-                        for slot, (idx, _name, _agg) in enumerate(tot.measures):
-                            totals[idx] = _jsonable(trows[0][slot])
+            if compose.is_composed(view):
+                # The file is the screen, so it takes the same path: the same parts, the same caps and
+                # the same refusal when one of them is truncated.
+                out = compose.run(view, _members_for(view), columns, filters, payload.get("sort"),
+                                  cap, _fetch_part())
+                rows, ms, truncated = out["rows"], out["ms"], out["truncated"]
+                totals = [_jsonable(v) for v in compose.totals(view, out["names"], rows, columns)]
+                cap = int(view["max_rows"])
+                # the exporter writes columns in the caller's order; compose.run already returned them
+                # that way, so nothing is reshuffled here
+            else:
+                with _open(view) as engine:
+                    compiled = compile_query(view, engine, columns, filters, payload.get("sort"), cap)
+                    _names, rows, ms, truncated = _execute(engine, compiled)
+                    cap = compiled.cap
+                    totals = None
+                    tot = compile_totals(view, engine, columns, filters)
+                    if tot is not None:
+                        _n, trows, _m, _cut = _execute(engine, tot)
+                        if trows:
+                            totals = [None] * len(columns)
+                            for slot, (idx, _name, _agg) in enumerate(tot.measures):
+                                totals[idx] = _jsonable(trows[0][slot])
         except Refused as exc:
             return deny(exc.message, exc.status)
         except Exception as exc:  # noqa: BLE001
@@ -519,7 +531,7 @@ def install(app) -> None:  # noqa: ANN001
 
         values = [[_jsonable(c) for c in r] for r in rows]
         build = exporters.to_xlsx if shape == "xlsx" else exporters.to_csv
-        buf = build(view, columns, values, totals, filters, who, truncated, compiled.cap)
+        buf = build(view, columns, values, totals, filters, who, truncated, cap)
 
         stem = re.sub(r"[^\w\-]+", "-", (payload.get("name") or view["view_id"]), flags=re.UNICODE).strip("-")
         name = f"{stem or 'rapport'}-{dt.datetime.now():%Y%m%d-%H%M}.{shape}"
