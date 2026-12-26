@@ -833,7 +833,14 @@ def install(app) -> None:  # noqa: ANN001
         for field in ("database_id", "schema_name", "object_name"):
             if not body.get(field):
                 return deny(f"Champ manquant : {field}.", 400)
-        if not _may_use_database(body["database_id"]):
+        # A COMPOSITION IS NOT GATED ON ITS FILING CONNECTION. It never opens one: each part is read
+        # through its own published view, and /api/run and /api/export both branch away from the home
+        # connection for a composed row. Publishing one therefore asks exactly what reading one asks —
+        # that every part is published and visible — and the parts are checked just below. Demanding
+        # « database_access » here instead would refuse an analyst a combination of two views they are
+        # already free to report on one at a time. The filing connection is still pinned to a part's,
+        # so the row cannot name a connection the composition does not actually touch.
+        if not body.get("compose") and not _may_use_database(body["database_id"]):
             return deny("Cette connexion ne vous est pas ouverte.")
         # A definition is checked again HERE, not only where it was described. The describe call is a
         # convenience of the page; this route is the one anybody can reach with curl.
@@ -858,6 +865,10 @@ def install(app) -> None:  # noqa: ANN001
                 recipe = compose.check_recipe(body["compose"], member)
             except Refused as exc:
                 return deny(exc.message, exc.status)
+            homes = {member[p["view"]]["database_id"] for p in recipe["parts"]}
+            if int(body["database_id"]) not in homes:
+                return deny("La connexion de classement d’une combinaison doit être celle d’une de ses "
+                            "sources.", 400)
             derived = {c["name"]: c for c in compose.catalogue(recipe, member)}
             asked = {c.get("name"): c for c in (body.get("columns") or []) if c.get("name")}
             columns = []
@@ -1014,6 +1025,59 @@ def install(app) -> None:  # noqa: ANN001
             return deny("Vue inconnue.", 404)
         name = _connection_names().get(view["database_id"])
         return _as_file(store.to_contract(view, name), f"{view_id}.yaml")
+
+    @bp.route("/api/compose/sources")
+    def api_compose_sources():
+        """The published views a composition may be built from, with their columns.
+
+        Only views this person may see, and never a composition: the console needs to offer the key
+        columns of each candidate, and a composition of compositions is refused anyway.
+        """
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        names = _connection_names()
+        out = []
+        for v in store.all_views():
+            if compose.is_composed(v) or not may_see_view(v):
+                continue
+            out.append({
+                "id": v["view_id"], "label": v.get("label") or v["view_id"],
+                "connection": names.get(v["database_id"]), "database_id": v["database_id"],
+                "domaine": v.get("domaine"), "thematique": v.get("thematique"),
+                "columns": [{"name": c["name"], "type": c.get("type"),
+                             "label": c.get("label") or c["name"]}
+                            for c in v.get("columns", []) if not c.get("hidden")],
+            })
+        return jsonify({"views": out, "kinds": compose.KINDS, "max_parts": compose.MAX_PARTS})
+
+    @bp.route("/api/compose/preview", methods=["POST"])
+    def api_compose_preview():
+        """What a recipe WOULD publish: its columns, and which part each one comes from.
+
+        It writes nothing, so the console can show the shape while the analyst is still choosing — and
+        refuse a recipe with a sentence instead of a failed publish.
+        """
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        body = request.get_json(silent=True) or {}
+        member = {}
+        for part in ((body.get("compose") or {}).get("parts") or []):
+            src = store.get_view(str(part.get("view") or ""))
+            if src and may_see_view(src):
+                member[src["view_id"]] = src
+        try:
+            recipe = compose.check_recipe(body.get("compose") or {}, member)
+        except Refused as exc:
+            return deny(exc.message, exc.status)
+        names = _connection_names()
+        return jsonify({
+            "compose": recipe,
+            "columns": compose.catalogue(recipe, member),
+            "parts": [{"prefix": p["prefix"], "view": p["view"],
+                       "label": member[p["view"]].get("label") or p["view"],
+                       "connection": names.get(member[p["view"]]["database_id"]),
+                       "key": p["key"]} for p in recipe["parts"]],
+        })
 
     @bp.route("/api/published/contracts")
     def api_contracts():

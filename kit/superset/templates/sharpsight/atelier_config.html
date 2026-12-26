@@ -101,14 +101,16 @@
   function edit(v){
     ed={db:v?v.database_id:'',schema:v?v.schema_name:'',rel:v?v.object_name:'',known:!!v,cols:null,view_id:v?v.view_id:null,
         meta:v?Object.assign({},v):null, savedCols:v?(v.columns||[]).slice():null, est:v?v.row_estimate:null,
-        mode:(v&&v.definition_sql)?'sql':'rel',sql:(v&&v.definition_sql)||''};
-    if(ed.mode==='sql'&&!ed.schema)ed.schema='atelier';
+        mode:(v&&v.compose)?'mix':(v&&v.definition_sql)?'sql':'rel',sql:(v&&v.definition_sql)||'',
+        mix:(v&&v.compose)?JSON.parse(JSON.stringify(v.compose)):{kind:'enrich',parts:[]}};
+    if((ed.mode==='sql'||ed.mode==='mix')&&!ed.schema)ed.schema='atelier';
     S.note('');head();
     $('page').innerHTML='<div class="box"><h2>Source</h2><div class="form">'
-      +'<div style="grid-column:span 4"><label class="lab" for="s-db">Connexion</label><select class="in" id="s-db"></select></div>'
-      +'<div style="grid-column:span 8"><span class="lab">Définition</span><div class="pair" style="max-width:340px">'
+      +'<div style="grid-column:span 4" id="dbcell"><label class="lab" for="s-db">Connexion</label><select class="in" id="s-db"></select></div>'
+      +'<div style="grid-column:span 8"><span class="lab">Définition</span><div class="pair" style="max-width:480px">'
       +'<button class="b'+(ed.mode==='rel'?' on':'')+'" data-mode="rel">'+ic('sheet')+'Vue existante</button>'
-      +'<button class="b'+(ed.mode==='sql'?' on':'')+'" data-mode="sql">'+ic('code')+'Requête SQL</button></div></div>'
+      +'<button class="b'+(ed.mode==='sql'?' on':'')+'" data-mode="sql">'+ic('code')+'Requête SQL</button>'
+      +'<button class="b'+(ed.mode==='mix'?' on':'')+'" data-mode="mix">'+ic('share')+'Vues combinées</button></div></div>'
       +'<div id="src" style="grid-column:span 12;display:contents"></div>'
       +'</div></div><div id="conf"></div>';
     src();
@@ -119,12 +121,98 @@
       $('s-db').innerHTML=opt('','Choisir',!ed.db)+order.sort().map(function(k){
         return '<optgroup label="'+esc(k)+'">'+fam[k].map(function(d){return opt(d.id,d.name,d.id===ed.db);}).join('')+'</optgroup>';}).join('');
       if(ed.db&&ed.mode==='rel')schemas();}).catch(fail);
-    if(v)ed.mode==='sql'?sqlPane():describe();
+    if(v){if(ed.mode==='mix')mixPane();else if(ed.mode==='sql')sqlPane();else describe();}
   }
 
   // WHERE THE DATA COMES FROM. Either a relation already in the catalogue, or a SELECT written here —
   // which is stored and wrapped as a derived table at query time. Nothing is ever created in the source.
+  // ── COMBINING PUBLISHED VIEWS ─────────────────────────────────────────────────────────────────────
+  //
+  // The screen asks for exactly what a recipe is: which views, what links them, and what to do with the
+  // rows that only one side has. It never shows a connection picker, because each part brings its own —
+  // that is the entire point. The columns under it are what the SERVER says the recipe would publish,
+  // fetched fresh on every change, so an impossible combination is a sentence here rather than a failed
+  // publish three cards later.
+  var MIX=null;                                  // the publishable views, read once per editor
+  function mixViews(){
+    if(MIX)return Promise.resolve(MIX);
+    return S.api('compose/sources').then(function(j){MIX=j;return j;});
+  }
+  function partRow(p,i){
+    var src=(MIX.views||[]).filter(function(v){return v.id===p.view;})[0];
+    var cols=src?src.columns:[];
+    var union=ed.mix.kind==='union';
+    return '<div class="part" data-part="'+i+'">'
+      +'<span class="num">'+(i+1)+'</span>'
+      +'<div class="grow"><label class="lab">Vue publiée</label><select class="in" data-p="'+i+'" data-k="view">'
+        +opt('','Choisir une vue',!p.view)
+        +(MIX.views||[]).map(function(v){return opt(v.id,v.label+' — '+(v.connection||''),v.id===p.view);}).join('')+'</select></div>'
+      +(union?'':'<div style="width:190px"><label class="lab">Colonne de liaison</label><select class="in" data-p="'+i+'" data-k="key"'+(cols.length?'':' disabled')+'>'
+        +opt('','—',!(p.key||[])[0])
+        +cols.map(function(c){return opt(c.name,c.label,(p.key||[])[0]===c.name);}).join('')+'</select></div>')
+      +'<div style="width:120px"><label class="lab">Préfixe</label><input class="in" data-p="'+i+'" data-k="prefix" maxlength="16" value="'+esc(p.prefix||'')+'" placeholder="src'+(i+1)+'"></div>'
+      +'<button class="b ghost small icon" data-drop="'+i+'" aria-label="Retirer cette vue" title="Retirer"'+(ed.mix.parts.length>2?'':' disabled')+'>'+ic('bin')+'</button>'
+      +'</div>';
+  }
+  function mixPane(){
+    mixViews().then(function(){
+      while(ed.mix.parts.length<2)ed.mix.parts.push({view:'',prefix:'',key:[]});
+      var k=ed.mix.kind;
+      $('src').innerHTML='<div style="grid-column:span 12">'
+        +'<span class="lab">Comment les combiner</span><div class="pair" style="max-width:420px;margin-bottom:12px">'
+        +'<button class="b'+(k==='enrich'?' on':'')+'" data-kind="enrich">Compléter</button>'
+        +'<button class="b'+(k==='compare'?' on':'')+'" data-kind="compare">Comparer</button>'
+        +'<button class="b'+(k==='union'?' on':'')+'" data-kind="union">Empiler</button></div>'
+        +'<p class="help" style="margin:-8px 0 12px">'+esc(
+            k==='enrich'?'La première vue décide des lignes ; les suivantes ajoutent leurs colonnes. Une ligne sans correspondance reste, avec des cases vides — sauf si vous filtrez sur la vue qui manque.'
+          : k==='compare'?'Seules les lignes présentes dans toutes les vues sont gardées.'
+          : 'Les vues sont empilées les unes sous les autres. Aucune colonne de liaison n’est nécessaire.')+'</p>'
+        +ed.mix.parts.map(partRow).join('')
+        +'<div style="display:flex;gap:10px;align-items:center;margin-top:10px">'
+        +(ed.mix.parts.length<(MIX.max_parts||3)?'<button class="b ghost" data-addpart>'+ic('plus')+'Ajouter une vue</button>':'')
+        +'<button class="b tint" data-runmix>'+ic('redo')+'Vérifier et lire les colonnes</button>'
+        +'<span class="muted" style="font-size:12px">Chaque vue est lue sur sa propre connexion, puis les résultats sont rapprochés.</span>'
+        +'</div></div>';
+    }).catch(fail);
+  }
+  function readMix(){
+    [].forEach.call(document.querySelectorAll('#src [data-p]'),function(el){
+      var p=ed.mix.parts[+el.getAttribute('data-p')],k=el.getAttribute('data-k');
+      if(!p)return;
+      if(k==='key')p.key=el.value?[el.value]:[];
+      else p[k]=el.value.trim();
+    });
+    ed.mix.parts.forEach(function(p,i){if(!p.prefix)p.prefix='src'+(i+1);});
+  }
+  // The table keeps a connection per row, and a composition has none of its own. It is filed under its
+  // FIRST part's connection — the one that decides which rows exist — so the list still says where the
+  // view comes from, and `upsert`'s refusal to repoint a view keeps meaning something.
+  function mixHome(){
+    var first=(ed.mix.parts||[])[0]||{},src=((MIX||{}).views||[]).filter(function(v){return v.id===first.view;})[0];
+    return src?src.database_id:(ed.db||0);
+  }
+  function mixCheck(){
+    readMix();
+    var saved=ed.cols||ed.savedCols||null;ed.cols=null;head();
+    $('conf').innerHTML='<div class="box"><p class="muted" style="padding:16px">Vérification de la combinaison…</p></div>';
+    var me=ed;
+    S.api('compose/preview',{body:{compose:ed.mix}}).then(function(j){
+      if(ed!==me)return;
+      ed.mix=j.compose;ed.cols=mergeColumns(j.columns,saved);ed.est=null;
+      ed.meta=ed.meta||{label:'',description:'',certified:false,max_rows:10000,deny_raw_over:null,exportable:true,domaine:'',thematique:'',audience:'team'};
+      if(!ed.rel)ed.rel='';
+      conf();head();
+      S.note('','Combinaison vérifiée : '+j.columns.length+' colonnes, '+j.parts.length+' sources ('
+        +j.parts.map(function(p){return p.connection||p.label;}).join(', ')+').');
+    }).catch(function(e){if(ed!==me)return;$('conf').innerHTML='';fail(e);});
+  }
+
   function src(){
+    if(ed.mode==='mix'){
+      var cell=$('dbcell');if(cell)cell.style.display='none';
+      mixPane();return;
+    }
+    var cell=$('dbcell');if(cell)cell.style.display='';
     if(ed.mode==='sql'){
       $('src').innerHTML='<div style="grid-column:span 12"><label class="lab" for="s-sql">Requête SELECT</label>'
         +'<textarea class="in code" id="s-sql" rows="9" spellcheck="false" placeholder="select ...\nfrom ...">'+esc(ed.sql||'')+'</textarea>'
@@ -208,10 +296,10 @@
   function conf(){
     var m=ed.meta;
     $('conf').innerHTML='<div class="box"><h2>Présentation</h2><div class="form">'
-      +(ed.mode==='sql'?'<div style="grid-column:span 4"><label class="lab" for="m-rel">Identifiant technique</label>'
+      +(ed.mode==='sql'||ed.mode==='mix'?'<div style="grid-column:span 4"><label class="lab" for="m-rel">Identifiant technique</label>'
         +'<input class="in" id="m-rel" maxlength="60" value="'+esc(ed.rel||'')+'" placeholder="v_ma_synthese">'
-        +'<p class="help">Sert d’identifiant : '+esc(ed.schema||'(schéma)')+'.&lt;identifiant&gt;. <b>Rien n’est créé dans la base source</b> : la requête est enregistrée ici et rejouée à chaque lecture.<br>Convention de la plateforme : <code>v_sujet_maille_période</code>, comme <code>v_qualite_region_jour</code>.</p></div>':'')
-      +'<div style="grid-column:span '+(ed.mode==='sql'?'4':'5')+'"><label class="lab" for="m-label">Nom affiché</label><input class="in" id="m-label" maxlength="120" value="'+esc(S.nice(m.label,ed.rel))+'"'+(ed.mode==='sql'&&!ed.known?' data-suggest':'')+'></div>'
+        +'<p class="help">Sert d’identifiant : '+esc(ed.schema||'(schéma)')+'.&lt;identifiant&gt;. '+(ed.mode==='mix'?'<b>Rien n’est créé dans la base source</b> : la combinaison est enregistrée ici et rejouée à chaque lecture.':'<b>Rien n’est créé dans la base source</b> : la requête est enregistrée ici et rejouée à chaque lecture.')+'<br>Convention de la plateforme : <code>v_sujet_maille_période</code>, comme <code>v_qualite_region_jour</code>.</p></div>':'')
+      +'<div style="grid-column:span '+(ed.mode==='rel'?'5':'4')+'"><label class="lab" for="m-label">Nom affiché</label><input class="in" id="m-label" maxlength="120" value="'+esc(S.nice(m.label,ed.rel))+'"'+((ed.mode==='sql'||ed.mode==='mix')&&!ed.known?' data-suggest':'')+'></div>'
       +'<div style="grid-column:span 7"><label class="lab" for="m-desc">Description</label><textarea class="in" id="m-desc" maxlength="400">'+esc(m.description||'')+'</textarea></div>'
       +'<div style="grid-column:span 5"><label class="lab" for="m-max">Lignes par rapport, au maximum</label><input class="in" type="number" id="m-max" min="1" max="10000" value="'+(m.max_rows||10000)+'"></div>'
       +(ed.est==null?'<div style="grid-column:span 7"><label class="lab">Exiger un calcul au-delà de</label><input class="in" type="number" id="m-deny" value="'+(m.deny_raw_over==null?'':m.deny_raw_over)+'" disabled><p class="help">Cette source ne donne pas d\u2019estimation du nombre de lignes, donc ce seuil ne pourrait jamais se déclencher.</p></div>'
@@ -313,6 +401,12 @@
         o.aggs=Array.prototype.map.call(document.querySelectorAll('#conf [data-c="'+i+'"][data-k="agg"]:checked'),function(x){return x.value;});}
       return o;});
     var was=ed.known,deny=$('m-deny').value.trim();btn.disabled=true;
+    if(ed.mode==='mix'){
+      ed.schema=ed.schema||'atelier';
+      ed.rel=($('m-rel')||{}).value.trim()||ed.rel;
+      if(!/^[a-z][a-z0-9_]{2,59}$/.test(ed.rel)){btn.disabled=false;
+        return S.note('err','Donnez un identifiant technique : lettres minuscules, chiffres et « _ », à partir de trois caractères.');}
+    }
     if(ed.mode==='sql'){
       ed.sql=($('s-sql')||{}).value||ed.sql;
       ed.rel=($('m-rel')||{}).value.trim()||ed.rel;
@@ -323,7 +417,8 @@
     var label=$('m-label').value.trim()||ed.rel;
     (was?impact(cols):Promise.resolve(true)).then(function(go){
       if(!go){btn.disabled=false;return;}
-      return S.api('published',{body:{database_id:+ed.db,schema_name:ed.schema,object_name:ed.rel,definition_sql:ed.mode==='sql'?ed.sql:'',label:label,description:$('m-desc').value.trim()||null,
+      return S.api('published',{body:{database_id:+(ed.mode==='mix'?mixHome():ed.db),schema_name:ed.schema,object_name:ed.rel,
+        definition_sql:ed.mode==='sql'?ed.sql:'',compose:ed.mode==='mix'?ed.mix:null,label:label,description:$('m-desc').value.trim()||null,
         certified:$('m-cert').checked,exportable:$('m-exp').checked,max_rows:+$('m-max').value||10000,deny_raw_over:deny===''?null:+deny,row_estimate:ed.est,columns:cols,
         domaine:$('m-dom').value.trim(),thematique:$('m-the').value.trim(),creating:!was,
         audience:MAY_RELEASE?$('m-aud').value:undefined}})
@@ -356,9 +451,14 @@
     if(t.closest('[data-new]')){edit(null);return;}
     if(t.closest('[data-import]')){var f=$('pick');f.value='';f.click();return;}
     if(t.closest('[data-clear]')){F={domaine:'',thematique:'',kind:'',audience:'',q:''};rows();return;}
+    if((a=t.closest('[data-kind]'))){readMix();ed.mix.kind=a.getAttribute('data-kind');mixPane();return;}
+    if(t.closest('[data-addpart]')){readMix();ed.mix.parts.push({view:'',prefix:'',key:[]});mixPane();return;}
+    if((a=t.closest('[data-drop]'))){readMix();ed.mix.parts.splice(+a.getAttribute('data-drop'),1);mixPane();return;}
+    if(t.closest('[data-runmix]')){mixCheck();return;}
     if((a=t.closest('[data-mode]'))){var m=a.getAttribute('data-mode');if(m===ed.mode)return;
+      if(ed.mode==='mix')readMix();                      // a mistaken click must not lose the recipe
       ed.mode=m;ed.cols=null;ed.known=false;$('conf').innerHTML='';
-      if(m==='sql'&&!ed.schema)ed.schema='atelier';
+      if((m==='sql'||m==='mix')&&!ed.schema)ed.schema='atelier';
       if(m==='rel'&&ed.schema==='atelier')ed.schema='';
       // Switching away from a written query keeps it, so a mistaken click costs nothing.
       if(m==='rel'){ed.sql=($('s-sql')||{}).value||ed.sql;}
@@ -383,6 +483,10 @@
   root.addEventListener('change',function(e){
     var t=e.target,k=t.getAttribute&&t.getAttribute('data-filter');
     if(k&&k!=='q'){F[k]=t.value;rows();return;}
+    if(t.getAttribute&&t.getAttribute('data-p')!==null&&ed&&ed.mode==='mix'){
+      readMix();
+      if(t.getAttribute('data-k')==='view'){ed.mix.parts[+t.getAttribute('data-p')].key=[];mixPane();}
+      return;}
     if(t.id==='s-db'){ed.db=+t.value||'';ed.schema=ed.rel='';ed.cols=null;ed.known=false;$('conf').innerHTML='';head();
       if(ed.mode==='sql'){src();return;}
       if(ed.db)schemas();return;}

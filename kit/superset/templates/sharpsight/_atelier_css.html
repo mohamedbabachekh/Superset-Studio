@@ -283,6 +283,21 @@
     #ss-atelier .title { width: 220px; }
   }
   #ss-atelier .paper { display: none; }
+  /* One source of a combination: numbered, because the first one decides which rows exist. */
+  #ss-atelier .part{display:flex;gap:12px;align-items:flex-end;padding:10px 12px;margin-bottom:8px;
+    border:1px solid var(--line);border-radius:var(--rb);background:var(--off)}
+  #ss-atelier .part .num{flex:0 0 22px;height:22px;border-radius:50%;background:var(--tint);color:var(--ink);
+    font-size:12px;font-weight:600;display:grid;place-items:center;margin-bottom:6px}
+  #ss-atelier .part .grow{flex:1 1 auto;min-width:0}
+  #ss-atelier .part .lab{display:block;margin-bottom:4px}
+  #ss-atelier .part button[data-drop]{margin-bottom:1px}
+  /* Jinja reads a brace followed by a hash as the start of a comment, and this file is included
+     into a template: never let a brace sit directly before a selector that starts with a hash. */
+  @media (max-width:900px){
+    #ss-atelier .part{flex-wrap:wrap}
+    #ss-atelier .part .grow{flex-basis:100%}
+  }
+
   /* The import plan: a list the eye can scan before it says yes. */
   #ss-atelier .rich h2{margin:0 0 10px;font-size:17px}
   #ss-atelier .rich p{margin:0 0 10px}

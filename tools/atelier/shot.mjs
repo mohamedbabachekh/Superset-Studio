@@ -175,6 +175,63 @@ try {
     await until("!document.querySelector('#ss-atelier .res.busy')", "the result"); await sleep(100); };
   const say = async (what, expr) => console.log("  " + what + ":", JSON.stringify(await js(expr)));
 
+  // « mix » builds a composed view the way an analyst does: pick two published views, say what links
+  // them, check, then publish — and read it back in the builder.
+  if (STEPS === "mix") {
+    await go(BASE + "/sharpsight/atelier/config/");
+    await until("document.querySelector('#ss-atelier [data-new]')", "the console");
+    await click("[data-new]"); await until("document.querySelector('#ss-atelier [data-mode=\"mix\"]')", "the modes");
+    await say("definition modes", "[...document.querySelectorAll('#ss-atelier [data-mode]')].map(b=>b.innerText.trim())");
+    await click('[data-mode="mix"]');
+    await until("document.querySelector('#ss-atelier .part select[data-k=\"view\"] option[value]')", "the view pickers");
+    await sleep(700);
+    await say("connection picker hidden", "document.querySelector('#ss-atelier #dbcell').style.display === 'none'");
+    await say("offered views", "[...document.querySelectorAll('#ss-atelier .part')][0].querySelector('select').length - 1");
+    await shot("37-mix-empty", false);
+
+    await js(`(function(){var p=[...document.querySelectorAll('#ss-atelier .part')];
+      function pick(row,val){var s=row.querySelector('select[data-k=\"view\"]');s.value=val;s.dispatchEvent(new Event('change',{bubbles:true}));}
+      pick(p[0],'rapports.v_qualite_region_jour');})();1`);
+    await sleep(500);
+    await js(`(function(){var p=[...document.querySelectorAll('#ss-atelier .part')];
+      var s=p[1].querySelector('select[data-k=\"view\"]');s.value='bi.mart_cem_qoe_daily';s.dispatchEvent(new Event('change',{bubbles:true}));})();1`);
+    await sleep(600);
+    await say("keys offered", "[...document.querySelectorAll('#ss-atelier .part select[data-k=\"key\"]')].map(s=>[...s.options].map(o=>o.text).join('/'))");
+    await js(`(function(){[...document.querySelectorAll('#ss-atelier .part select[data-k=\"key\"]')].forEach(function(s){s.value='region';s.dispatchEvent(new Event('change',{bubbles:true}));});})();1`);
+    await sleep(400);
+    await shot("38-mix-filled", false);
+    await click("[data-runmix]");
+    await until("document.querySelector('#ss-atelier #conf table.l tbody tr')", "the derived columns");
+    await sleep(700);
+    await say("note", "(document.querySelector('#ss-atelier .note')||{}).innerText");
+    await say("derived columns", "[...document.querySelectorAll('#ss-atelier #conf table.l tbody tr')].map(r=>r.children[1].innerText.trim())");
+    await shot("39-mix-columns", false);
+
+    const RUN = "m" + Date.now().toString(36).slice(-4);
+    await set("#m-label", "Qualité croisée " + RUN);
+    await sleep(400);
+    const IDENT = await js("document.querySelector('#ss-atelier #m-rel').value");
+    await say("suggested identifier", "document.querySelector('#ss-atelier #m-rel').value");
+    await click("[data-publish]"); await sleep(2000);
+    await say("published", "(document.querySelector('#ss-atelier #dlg h2')||{}).innerText||(document.querySelector('#ss-atelier .note')||{}).innerText||'(nothing)'");
+    await js("var b=[...document.querySelectorAll('#ss-atelier #dlg button')].find(x=>/Créer un rapport/.test(x.innerText));if(b)b.click();1");
+    await until("document.querySelector('#ss-atelier .f')", "the builder");
+    await sleep(1800);
+    await click('[data-do="all"]'); await settled();
+    await say("the composed report reads", "document.querySelectorAll('#ss-atelier table.r tbody tr').length + ' lignes, colonnes: ' + [...document.querySelectorAll('#ss-atelier table.r thead th')].map(h=>h.innerText.trim()).join(' | ')");
+    await shot("40-mix-report", false);
+
+    // A WALKTHROUGH THAT PUBLISHES HAS TO TIDY UP AFTER ITSELF. Every run would otherwise leave another
+    // combination in the catalogue, and « offered views » would drift from one run to the next. There is
+    // no delete for a published view, so the run withdraws its own row the way the other harnesses do.
+    // The call goes through the page, so it carries the same session and CSRF token as every other one.
+    await say("withdrawn again", `fetch('/sharpsight/atelier/api/published/atelier.${IDENT}/enabled',
+      {method:'POST', headers:{'Content-Type':'application/json',
+        'X-CSRFToken':(document.getElementById('csrf_token')||{}).value||''},
+       body:JSON.stringify({enabled:false})}).then(r=>r.status + ' ' + ${JSON.stringify(IDENT)})`);
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
   // « yaml » drives the contract buttons on the list: export the file, then import it back and read the
   // plan the server answered with.
   if (STEPS === "yaml") {
