@@ -49,6 +49,10 @@ UNREACHABLE = "La base de données ne répond pas : elle est arrêtée ou injoig
 #: it once per table: a single outage slowed every page for everybody (2026-12-26, the reports list went
 #: from 2 s to 8 s). So a failure to connect is remembered for a moment and the next tables are told at once.
 DOWN_FOR = 20
+
+#: A whole report is exported within the web server's own limit (300 s here), three tables at a time.
+#: What is not back by then is named in the file as missing.
+EXPORT_WITHIN, EXPORT_AT_ONCE = 240, 3
 NO_DRIVER = "Le pilote de cette base n’est pas installé sur ce serveur."
 #: Reasons that say something about this machine, not about the query: a definition edited away from its
 #: database is still worth keeping, and is checked for real where the database answers.
@@ -97,8 +101,16 @@ def _jsonable(value):
     return value
 
 
+def _native(value):
+    """A value as a workbook takes it: dates stay dates, numbers numbers, the rest text."""
+    if isinstance(value, (dt.date, dt.datetime, str, bool, int)) or value is None:
+        return value
+    value = _jsonable(value)
+    return value if isinstance(value, (int, float, str)) or value is None else str(value)
+
+
 def install(app) -> None:  # noqa: ANN001
-    from flask import Blueprint, jsonify, redirect, render_template, request, send_file
+    from flask import Blueprint, current_app, jsonify, redirect, render_template, request, send_file
     from flask_login import current_user
     from superset.extensions import appbuilder
 
@@ -529,6 +541,8 @@ def install(app) -> None:  # noqa: ANN001
             payload = json.loads(request.form.get("state") or "{}")
         except ValueError:
             return deny("Requête illisible.", 400)
+        if payload.get("report"):
+            return _export_report(str(payload["report"]))
 
         view = store.get_view(payload.get("view") or "")
         if not may_see_view(view):
@@ -587,6 +601,92 @@ def install(app) -> None:  # noqa: ANN001
                       if shape == "xlsx" else "text/csv"),  # Flask appends the charset itself
         )
 
+    def _export_report(slug: str):
+        """Every table of a report in one workbook, a sheet each. Each goes through `compile_query` and the
+        same access rules as on screen; tables that ask the same question share one answer."""
+        from concurrent.futures import ThreadPoolExecutor, wait
+
+        report = store.get_report_any(slug)
+        if not report or not _readable(report):
+            return deny("Rapport introuvable.", 404)
+        blocks = report["state"].get("blocks")
+        if blocks is None:
+            blocks = [dict(report["state"], title=report["name"])]
+        names, tables, asked = {d["id"]: d["name"] for d in sources.list_databases()}, [], {}
+        app_object = current_app._get_current_object()
+
+        def fetch(view, b):
+            with app_object.app_context():
+                if _down.get(view["database_id"], 0) > time.time():
+                    raise Refused(UNREACHABLE)
+                try:
+                    with _open(view) as engine:
+                        compiled = compile_query(view, engine, b["columns"], b.get("filters") or [], b.get("sort"),
+                                                 int(b.get("limit") or view["max_rows"]))
+                        _names, rows, _ms, cut = _execute(engine, compiled)
+                except Refused:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("atelier: export of %s failed on %s: %s", slug, view["view_id"], exc)
+                    if explain(exc) is UNREACHABLE:
+                        _down[view["database_id"]] = time.time() + DOWN_FOR
+                    raise Refused(explain(exc)) from exc
+            return [[_native(c) for c in r] for r in rows], cut
+
+        pool, started = ThreadPoolExecutor(EXPORT_AT_ONCE), time.time()
+        try:
+            for b in blocks:
+                view = store.get_view(b["view"]) if b.get("view") else None
+                labels = {c["name"]: c.get("label") for c in (view or {}).get("columns") or []}
+                t = {"title": b.get("title") or "Tableau", "pivot": b.get("pivot"), "rows": [], "truncated": False,
+                     "columns": [dict(c, label=c.get("label") or labels.get(c["name"])) for c in b.get("columns") or []],
+                     "source": names.get((view or {}).get("database_id")) if may_define() else None,
+                     "notes": (b.get("notes") or []) if may_define() else [], "error": b.get("problem")}
+                tables.append(t)
+                if t["error"]:
+                    continue
+                if not may_see_view(view):
+                    t["error"] = "Ces données ne sont plus publiées."
+                elif view.get("exportable") is False:
+                    t["error"] = "L’export n’est pas autorisé pour ces données."
+                elif compose.is_composed(view):
+                    try:
+                        got = compose.run(view, _members_for(view), b["columns"], b.get("filters") or [], b.get("sort"),
+                                          int(b.get("limit") or view["max_rows"]), _fetch_part())
+                        t.update(rows=[[_native(c) for c in r] for r in got["rows"]], truncated=got["truncated"])
+                    except Refused as exc:
+                        t["error"] = exc.message
+                    except Exception as exc:  # noqa: BLE001
+                        t["error"] = explain(exc)
+                else:
+                    key = json.dumps([b["view"], [(c["name"], c.get("agg")) for c in b["columns"]], b.get("filters"),
+                                      b.get("sort"), b.get("limit")], default=str)
+                    t["job"] = asked[key] = asked.get(key) or pool.submit(fetch, view, b)
+            wait(asked.values(), timeout=max(1, EXPORT_WITHIN - (time.time() - started)))
+            for t in tables:
+                job = t.pop("job", None)
+                if job is None:
+                    continue
+                if not job.done():
+                    t["error"] = f"pas de réponse en {EXPORT_WITHIN // 60} minutes."
+                    continue
+                try:
+                    t["rows"], t["truncated"] = job.result()
+                except Refused as exc:
+                    t["error"] = exc.message
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        good = [t for t in tables if not t["error"]]
+        if not good:
+            return deny("Aucun tableau n’a pu être exporté. " + (tables[0]["error"] if tables else "Ce rapport est vide."), 503)
+        who = getattr(current_user, "username", "?")
+        buf = exporters.report_to_xlsx(report, who, tables)
+        log.info("atelier: %s exported report %s — %d of %d tables, %d s", who, slug, len(good), len(tables),
+                 time.time() - started)
+        stem = re.sub(r"[^\w\-]+", "-", report["name"], flags=re.UNICODE).strip("-") or "rapport"
+        return send_file(buf, as_attachment=True, download_name=f"{stem}-{dt.datetime.now():%Y%m%d-%H%M}.xlsx",
+                         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
     # ── saved reports ─────────────────────────────────────────────────────────────────────────────────
     @bp.route("/api/reports", methods=["GET", "POST"])
     def api_reports():
@@ -610,7 +710,8 @@ def install(app) -> None:  # noqa: ANN001
                 r["exportable"] = v.get("exportable", True)
                 r.pop("views")
                 out.append(r)
-            return jsonify({"reports": out, "may_share": may_define()})
+            return jsonify({"reports": out, "may_share": may_define(),
+                            "folders": [x["name"] for x in store.labels()["dossier"]] if may_define() else []})
         if request.method == "GET":
             everyone = request.args.get("scope") == "all" and may_publish()
             if everyone:
@@ -1376,6 +1477,12 @@ def install(app) -> None:  # noqa: ANN001
             names = {d["id"]: d["name"] for d in sources.list_databases()}
             kinds = sources.kinds()
             used = store.report_counts()
+            if request.args.get("light"):
+                views, known = store.catalogue(), store.labels()
+                for v in views:
+                    v["database_name"], v["database_kind"] = names.get(v["database_id"]), kinds.get(v["database_id"])
+                    v["reports"], v["may_edit"] = used.get(v["view_id"], 0), _mine(v)
+                return jsonify({"views": views, "may_release": may_release(), "labels": known})
             views = store.all_views(include_disabled=True)
             for v in views:
                 v["database_name"] = names.get(v["database_id"])
@@ -1403,8 +1510,10 @@ def install(app) -> None:  # noqa: ANN001
         definition = (body.get("definition_sql") or "").strip()
         if definition:
             try:
-                database = sources.get_database(int(body["database_id"]))
-                definition = check_definition(definition, getattr(database, "backend", None) or "postgresql")
+                if is_imported({"view_id": f'{body["schema_name"]}.{body["object_name"]}'}):
+                    definition = _check_imported(definition, body["database_id"])
+                else:
+                    definition = check_definition(definition, _backend_of(body["database_id"]))
             except Refused as exc:
                 return deny(exc.message, exc.status)
         # A COMPOSED VIEW DOES NOT GET ITS COLUMNS FROM THE FORM. They are derived from the parts it
@@ -1447,6 +1556,8 @@ def install(app) -> None:  # noqa: ANN001
         if known and body.get("creating"):
             return deny(f'« {known.get("label") or known["view_id"]} » existe déjà sur cet identifiant. '
                         "Choisissez-en un autre, ou ouvrez la vue existante pour la modifier.", 409)
+        if not known and str(body["schema_name"]) == "rdl":
+            return deny("Le schéma « rdl » est réservé aux requêtes importées.", 400)
         if known and not _mine(known):
             return deny("Cette vue appartient à quelqu’un d’autre, ou elle est déjà ouverte aux "
                         "clients. Demandez à un administrateur.", 403)
@@ -1481,10 +1592,13 @@ def install(app) -> None:  # noqa: ANN001
         # failure landed on the client, hours after the mistake was made, as an error about a log file.
         # A composition reads nothing of its own: its parts were probed when THEY were published, and
         # each run re-checks they are still published and still open to the reader.
+        untested = None
         if not recipe:
             probe = _probe(record)
-            if probe:
+            # A view that already exists can be configured away from its database; a new one cannot be made.
+            if probe and not (known and probe in OFFLINE):
                 return deny(probe, 400)
+            untested = probe
 
         record["exportable"] = bool(body.get("exportable", True))
         # Pressing « Publier » on a view that was withdrawn means publishing it. The form is the one
@@ -1492,9 +1606,121 @@ def install(app) -> None:  # noqa: ANN001
         # to; `enabled` is never read from the request body, so nobody can withdraw a view this way.
         record["enabled"] = True
         try:
-            return jsonify(store.upsert(record, getattr(current_user, "username", "?")))
+            saved = store.upsert(record, getattr(current_user, "username", "?"))
+            if "listed" in body:
+                store.change_views([record["view_id"]], listed=bool(body["listed"]))
+            return jsonify(dict(saved, untested=untested))
         except PermissionError as exc:
             return deny(str(exc), 409)
+
+    @bp.route("/api/view")
+    def api_view():
+        """One view whole, for the editor: the list carries neither its columns nor its SQL."""
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        view = store.get_view(request.args.get("id") or "", include_disabled=True)
+        if not may_see_view(view):
+            return deny("Vue introuvable.", 404)
+        view["may_edit"] = _mine(view)
+        view["database_name"] = _connection_names().get(view["database_id"])
+        view["used_by"] = [{"slug": r["slug"], "name": r["name"], "multi": r["multi"]}
+                           for r in _code_reports() if view["view_id"] in r["views"]]
+        return jsonify(view)
+
+    @bp.route("/api/published/bulk", methods=["POST"])
+    def api_published_bulk():
+        """File, open, offer or withdraw several views at once. What is left out is left alone."""
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        body = request.get_json(silent=True) or {}
+        ids = [str(v) for v in body.get("views") or []][:3000]
+        change = {k: store.clean_label(k, body[k]) for k in ("domaine", "thematique") if k in body}
+        change.update({k: bool(body[k]) for k in ("listed", "enabled") if k in body})
+        if "audience" in body:
+            if not may_release():
+                return deny("Seul un administrateur ouvre une vue aux clients.")
+            if body["audience"] not in ("team", "clients"):
+                return deny("Audience inconnue.", 400)
+            change["audience"] = body["audience"]
+        heads = {v["view_id"]: v for v in store.catalogue()}
+        mine = [i for i in ids if i in heads and _mine(heads[i])]
+        done = store.change_views(mine, **change)
+        log.info("atelier: %s changed %d view(s): %s", getattr(current_user, "username", "?"), done, sorted(change))
+        return jsonify({"changed": done, "skipped": len(ids) - done})
+
+    @bp.route("/api/published/<path:view_id>/delete", methods=["POST"])
+    def api_view_delete(view_id: str):
+        """Remove a withdrawn view nothing reads. The source database is never touched."""
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        view = store.get_view(view_id, include_disabled=True)
+        if not view or not _mine(view):
+            return deny("Vue introuvable.", 404)
+        if view["enabled"]:
+            return deny("Retirez d’abord cette vue.", 409)
+        n = store.report_counts().get(view_id, 0)
+        if n:
+            return deny(f"{n} rapport(s) lisent cette vue.", 409)
+        for other in store.all_views(include_disabled=True):
+            if any(p.get("view") == view_id for p in (other.get("compose") or {}).get("parts") or []):
+                return deny(f"« {other['label']} » combine cette vue.", 409)
+        log.info("atelier: %s deleted view %s", getattr(current_user, "username", "?"), view_id)
+        return jsonify({"ok": store.delete_view(view_id)})
+
+    @bp.route("/api/labels", methods=["GET", "POST"])
+    def api_labels():
+        """The domains, themes and folders work is filed under. Changing one changes it everywhere, for
+        everybody, so it is an administrator's."""
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        if request.method == "GET":
+            return jsonify({"labels": store.labels(), "may_manage": may_release()})
+        if not may_release():
+            return deny("Réservé aux administrateurs.")
+        body = request.get_json(silent=True) or {}
+        kind, action = body.get("kind"), body.get("action")
+        if kind not in store.LABEL_KINDS or action not in ("add", "rename", "delete"):
+            return deny("Demande illisible.", 400)
+        name, to = store.clean_label(kind, body.get("name")), store.clean_label(kind, body.get("to"))
+        if not name or (action == "rename" and not to):
+            return deny("Donnez un nom.", 400)
+        have = {x["name"] for x in store.labels()[kind]}
+        done = 0
+        if action == "add":
+            if name.lower() in {h.lower() for h in have}:
+                return deny(f"« {name} » existe déjà.", 409)
+            store.add_label(kind, name)
+        else:
+            if name not in have:
+                return deny(f"« {name} » n’existe plus.", 404)
+            if action == "rename" and kind == "dossier" and (to + "/").startswith(name + "/") and to != name:
+                return deny("Un dossier ne peut pas entrer dans lui-même.", 400)
+            if to != name:
+                done = store.rename_label(kind, name, to if action == "rename" else None)
+        log.info("atelier: %s %s %s %r → %r (%d)", getattr(current_user, "username", "?"), action, kind, name, to, done)
+        return jsonify({"changed": done, "labels": store.labels()})
+
+    @bp.route("/api/reports/move", methods=["POST"])
+    def api_reports_move():
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        body = request.get_json(silent=True) or {}
+        slugs = [str(s) for s in body.get("reports") or []][:2000]
+        done = store.move_reports(slugs, store.clean_folder(body.get("folder")),
+                                  None if may_publish() else getattr(current_user, "username", "?"))
+        return jsonify({"moved": done, "skipped": len(slugs) - done})
+
+    @bp.route("/api/reports/duplicates")
+    def api_reports_duplicates():
+        """Reports asking the same questions. Compares definitions; no database is read."""
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        out = store.duplicates()
+        if not may_release():
+            mine = {r["slug"] for r in _code_reports()}
+            for k in ("same", "source", "inside"):
+                out[k] = [g for g in out[k] if all(r["slug"] in mine for r in g)]
+        return jsonify(out)
 
     @bp.route("/api/published/<path:view_id>/enabled", methods=["POST"])
     def api_enabled(view_id: str):

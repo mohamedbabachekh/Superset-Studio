@@ -59,6 +59,20 @@ create table if not exists {REPORTS} (
 )
 """
 
+#: The words a team files its work under, kept even while nothing uses them yet: a folder is made before
+#: the first report goes in it. `kind` is one of LABEL_KINDS.
+LABELS = "atelier_label"
+
+LABELS_DDL = f"""
+create table if not exists {LABELS} (
+    kind text not null,
+    name text not null,
+    primary key (kind, name)
+)
+"""
+
+LABEL_KINDS = ("domaine", "thematique", "dossier")
+
 #: Columns added after the table was first created somewhere. `create table if not exists` does NOT add a
 #: column to a table that already exists, so a new field would simply be missing on every machine that ran
 #: the earlier version — including this one. Each entry is applied on its own and may already be there.
@@ -96,6 +110,8 @@ MIGRATIONS = (
     # WHERE A REPORT IS FILED, and for one that came from SSRS, which file and what was lost on the way.
     f"alter table {REPORTS} add column if not exists folder text",
     f"alter table {REPORTS} add column if not exists origin_json text",
+    # A query carried over from SSRS stays with its report unless somebody offers it to every report.
+    f"alter table {TABLE} add column if not exists listed boolean not null default false",
 )
 
 #: How many entries of a report's history are kept. A report edited every day for a year would
@@ -121,7 +137,7 @@ def ensure_schema() -> None:
     """
     session = _session()
 
-    for ddl, table in ((DDL, TABLE), (REPORTS_DDL, REPORTS)):
+    for ddl, table in ((DDL, TABLE), (REPORTS_DDL, REPORTS), (LABELS_DDL, LABELS)):
         try:
             session.execute(text(ddl))
             session.commit()
@@ -153,8 +169,8 @@ def _row_to_dict(row: Any) -> dict:
 
 def all_views(include_disabled: bool = False) -> list[dict]:
     # The queries carried over from SSRS are one per report: fifteen hundred of them would bury the
-    # catalogue. They are reached through their report, never through a list of views.
-    sql = f"select * from {TABLE} where left(view_id, 6) <> 'rdl.q_'"
+    # catalogue. They are reached through their report, or once somebody has chosen to offer one (`listed`).
+    sql = f"select * from {TABLE} where (left(view_id, 6) <> 'rdl.q_' or listed)"
     if not include_disabled:
         sql += " and enabled"
     sql += " order by view_id"
@@ -175,6 +191,185 @@ def view_heads() -> dict[str, dict]:
     rows = _session().execute(text(
         f"select view_id, label, audience, enabled, exportable, domaine, thematique, database_id from {TABLE}"))
     return {r.view_id: dict(r._mapping) for r in rows}
+
+
+def catalogue() -> list[dict]:
+    """Every view, imported queries included, as a line in the console: no column detail, no SQL."""
+    out = []
+    for r in _session().execute(text(
+            f"""select view_id, database_id, schema_name, object_name, label, description, certified, row_estimate,
+                       enabled, exportable, domaine, thematique, audience, created_by, listed, columns_json,
+                       updated_at from {TABLE} order by lower(coalesce(label, view_id))""")):
+        d = dict(r._mapping)
+        cols = json.loads(d.pop("columns_json") or "[]")
+        d["columns"] = sum(1 for c in cols if not c.get("hidden"))
+        d["imported"] = d["view_id"].startswith("rdl.q_")
+        d["updated_at"] = str(d["updated_at"])[:19]
+        out.append(d)
+    return out
+
+
+def change_views(view_ids: list, **fields) -> int:
+    """File, open, offer or withdraw several views at once. Only these columns, whatever is asked."""
+    allowed = {k: v for k, v in fields.items() if k in ("domaine", "thematique", "audience", "listed", "enabled")}
+    if not allowed or not view_ids:
+        return 0
+    session = _session()
+    done = session.execute(
+        text(f"update {TABLE} set {', '.join(f'{k} = :{k}' for k in allowed)}, updated_at = now() "
+             "where view_id = any(:ids)"), {**allowed, "ids": list(view_ids)}).rowcount
+    session.commit()
+    return done
+
+
+def delete_view(view_id: str) -> bool:
+    session = _session()
+    done = session.execute(text(f"delete from {TABLE} where view_id = :v and not enabled"), {"v": view_id}).rowcount
+    session.commit()
+    return bool(done)
+
+
+# ── domains, themes, folders ─────────────────────────────────────────────────────────────────────────
+def labels() -> dict[str, list[dict]]:
+    """Every word of each kind, prepared or merely in use, with how many things carry it. A folder counts
+    what is in it and below, and exists as soon as one of its sub-folders does."""
+    session, out = _session(), {k: {} for k in LABEL_KINDS}
+    for kind, name in session.execute(text(f"select kind, name from {LABELS}")):
+        out.setdefault(kind, {})[name] = 0
+    for kind in ("domaine", "thematique"):
+        for name, n in session.execute(text(
+                f"select {kind}, count(*) from {TABLE} where coalesce({kind}, '') <> '' group by 1")):
+            out[kind][name] = int(n)
+    for name in list(out["dossier"]):
+        parts = name.split("/")
+        for i in range(1, len(parts)):
+            out["dossier"].setdefault("/".join(parts[:i]), 0)
+    for folder, n in session.execute(text(
+            f"select folder, count(*) from {REPORTS} where coalesce(folder, '') <> '' group by 1")):
+        parts = folder.split("/")
+        for i in range(1, len(parts) + 1):
+            at = "/".join(parts[:i])
+            out["dossier"][at] = out["dossier"].get(at, 0) + int(n)
+    return {k: [{"name": n, "used": u} for n, u in sorted(v.items(), key=lambda x: x[0].lower())]
+            for k, v in out.items() if k in LABEL_KINDS}
+
+
+def clean_label(kind: str, value) -> str | None:
+    return clean_folder(value) if kind == "dossier" else (" ".join(str(value or "").split())[:60] or None)
+
+
+def add_label(kind: str, name: str) -> None:
+    session = _session()
+    session.execute(text(f"insert into {LABELS} values (:k, :n) on conflict do nothing"), {"k": kind, "n": name})
+    session.commit()
+
+
+def rename_label(kind: str, name: str, to: str | None) -> int:
+    """Give a word another name everywhere it is used, or none. Renaming to a word that exists merges the
+    two. A folder takes its sub-folders along; removed, its reports go up one level."""
+    session = _session()
+    if kind == "dossier":
+        base = to if to is not None else "/".join(name.split("/")[:-1])
+        args = {"o": name, "n": base, "len": len(name)}
+        moved = "nullif(ltrim(cast(:n as text) || substr({c}, :len + 1), '/'), '')"
+        here = "({c} = :o or left({c}, :len + 1) = cast(:o as text) || '/')"
+        done = session.execute(text(f"update {REPORTS} set folder = {moved.format(c='folder')} "
+                                    f"where {here.format(c='folder')}"), args).rowcount
+        old = [r[0] for r in session.execute(text(f"select name from {LABELS} where kind = 'dossier' and "
+                                                  + here.format(c="name")), args)]
+        fresh = [(base + o[len(name):]).lstrip("/") for o in old]
+    else:
+        done = session.execute(text(f"update {TABLE} set {kind} = :n where {kind} = :o"),
+                               {"o": name, "n": to}).rowcount
+        old, fresh = [name], [to or ""]
+    session.execute(text(f"delete from {LABELS} where kind = :k and name = any(:o)"), {"k": kind, "o": old + [name]})
+    for n in {f for f in fresh + [to or ""] if f}:
+        session.execute(text(f"insert into {LABELS} values (:k, :n) on conflict do nothing"), {"k": kind, "n": n})
+    session.commit()
+    return done
+
+
+def move_reports(slugs: list, folder: str | None, owner: str | None) -> int:
+    session = _session()
+    done = session.execute(text(f"update {REPORTS} set folder = :f where slug = any(:s)"
+                                + ("" if owner is None else " and owner = :o")),
+                           {"f": folder, "s": list(slugs), **({} if owner is None else {"o": owner})}).rowcount
+    session.commit()
+    return done
+
+
+# ── the same report twice ────────────────────────────────────────────────────────────────────────────
+_QUOTED = re.compile(r"('[^']*(?:''[^']*)*')|/\*.*?\*/|--[^\n]*", re.S)
+
+
+def _bare(sql: str) -> str:
+    """The query without what does not change its answer: comments, spacing, keyword case. Text between
+    quotes is left alone, because 'Casa' and 'CASA' are not the same filter."""
+    out, code = [], []
+
+    def flush():
+        part = " ".join(" ".join(code).split()).lower()
+        for c in "(),=<>+*/-":
+            part = part.replace(" " + c, c).replace(c + " ", c)
+        out.append(part)
+        code.clear()
+    # one pass, so that « -- » inside a quoted text is not taken for a comment
+    for i, part in enumerate(_QUOTED.split(sql or "")):
+        if i % 2 == 0:
+            code.append(part)
+        elif part:              # None is a comment: what surrounds it stays apart
+            flush()
+            out.append(part)
+    flush()
+    return "".join(out).strip().rstrip(";").strip()
+
+
+def duplicates() -> dict:
+    """Reports that ask the same questions. `same`: every table reads the same query, and nothing that was
+    noted about it (filters, computed columns) differs. `source`: the same, but the originals named
+    different databases, so the figures may differ. `inside`: all of a report is already in a bigger one.
+    A table whose query could not be read matches nothing."""
+    session = _session()
+    sql = {r[0]: f"{r[1]}|{_bare(r[2])}" for r in session.execute(text(
+        f"select view_id, database_id, coalesce(definition_sql, view_id) from {TABLE}"))}
+    rows = []
+    for r in session.execute(text(f"select slug, name, folder, owner, state_json, origin_json, view_id, updated_at from {REPORTS}")):
+        state, origin = json.loads(r.state_json or "{}"), json.loads(r.origin_json or "null") or {}
+        blocks = state["blocks"] if "blocks" in state else [state]
+        asks, notes, blind = [], [], not blocks
+        for b in blocks:
+            q = sql.get(b.get("view")) or (_bare(b.get("sql") or "") if b.get("sql") else "")
+            if not re.search(r"\b(select|with)\b|\|", q):
+                blind = True
+            asks.append(json.dumps([q, _plain(b.get("filters") or [])], ensure_ascii=False, sort_keys=True))
+            # a column computed in SSRS, or a filter left behind, is a difference the query does not show
+            notes += [str(n) for n in (b.get("notes") or [])]
+            if "blocks" not in state:
+                notes.append(json.dumps(sorted((c.get("name"), c.get("agg")) for c in state.get("columns") or [] if c.get("name"))))
+        if blind:
+            continue
+        rows.append({"slug": r.slug, "name": r.name, "folder": r.folder, "owner": r.owner, "tables": len(blocks),
+                     "multi": "blocks" in state, "updated_at": str(r.updated_at)[:19], "asks": frozenset(asks),
+                     "notes": tuple(sorted(set(notes + [str(n) for n in origin.get("notes") or []]))),
+                     "from": tuple(sorted(origin.get("sources") or {}))})
+    by: dict = {}
+    for r in rows:
+        by.setdefault((r["asks"], r["notes"]), []).append(r)
+    show = ("slug", "name", "folder", "owner", "tables", "multi", "updated_at", "from")
+    out: dict = {"same": [], "source": [], "inside": [], "checked": len(rows)}
+    for g in by.values():
+        if len(g) > 1:
+            kind = "same" if len({r["from"] for r in g}) == 1 else "source"
+            out[kind].append([{k: r[k] for k in show} for r in g])
+    first = [g[0] for g in by.values()]
+    for a in first:
+        big = [b for b in first if a["asks"] < b["asks"] and set(a["notes"]) <= set(b["notes"]) and a["from"] == b["from"]]
+        if big:
+            b = min(big, key=lambda x: len(x["asks"]))
+            out["inside"].append([{k: x[k] for k in show} for x in (a, b)])
+    for k in ("same", "source", "inside"):
+        out[k].sort(key=lambda g: (-len(g), g[0]["name"].lower()))
+    return out
 
 
 def put_imported_view(record: dict, username: str) -> None:
@@ -202,14 +397,14 @@ def put_imported_view(record: dict, username: str) -> None:
 
 def put_imported_report(slug: str, name: str, who: str, state: dict, folder: str, origin: dict) -> None:
     """File one imported report. Importing it again refreshes its content and keeps its author, title,
-    description, tags and sharing: those were decided here, not in the RDL."""
+    folder, description, tags and sharing: those were decided here, not in the RDL."""
     session = _session()
     views = views_of_state(state)
     session.execute(text(f"""
         insert into {REPORTS} (slug, name, owner, view_id, state_json, updated_by, multi, views_json, folder, origin_json)
         values (:slug, :name, :who, :view, :state, :who, true, :views, :folder, :origin)
         on conflict (slug) do update set view_id = excluded.view_id, state_json = excluded.state_json,
-            views_json = excluded.views_json, folder = excluded.folder, origin_json = excluded.origin_json,
+            views_json = excluded.views_json, origin_json = excluded.origin_json,
             updated_by = excluded.updated_by, updated_at = now()"""), {
         "slug": slug, "name": name[:200], "who": who, "view": (views or [""])[0],
         "state": json.dumps(state, ensure_ascii=False), "views": json.dumps(views),
@@ -971,5 +1166,8 @@ def delete_report_any(slug: str) -> bool:
 
 def report_counts() -> dict[str, int]:
     """How many saved reports read each view — what an administrator needs to know before withdrawing one."""
-    rows = _session().execute(text(f"select view_id, count(*) from {REPORTS} group by view_id")).fetchall()
-    return {r[0]: int(r[1]) for r in rows}
+    out: dict[str, int] = {}
+    for vid, many in _session().execute(text(f"select view_id, views_json from {REPORTS}")):
+        for v in set(json.loads(many or "null") or [vid]):
+            out[v] = out.get(v, 0) + 1
+    return out

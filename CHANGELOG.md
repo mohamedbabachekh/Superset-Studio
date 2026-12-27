@@ -3,6 +3,20 @@
 Versions are the date a bundle was built (`sharpsight-superset-devkit-<version>.tar.gz`). Everything below was
 built and verified on a running kit before it was written down.
 
+## Not in a bundle yet — configuration, whole-report Excel, duplicates (2026-12-27)
+
+- **SharpSight ▸ Configuration** replaces « Vues publiées ». « Vues » lists every view, the 1,566 imported SSRS
+  queries included, with filters, bulk changes, and an editor that opens on what is stored (no database needed)
+  with a preview. « Dossiers et domaines » adds, renames and removes report folders, domains and themes; a rename
+  follows through to the reports and views that use the word. An imported query can be offered in the builder.
+- **« Exporter tout en Excel »** on a report of several tables: one workbook, a summary sheet, then one sheet per
+  table. A table that could not be read is named with its reason. With an unreachable Oracle the export took 20 s.
+- **« Doublons »** on the Rapports page compares definitions, not figures, reads no database and deletes nothing.
+  On the imported reports: 732 compared, 82 groups read the same data (87 reports could go), 8 groups ask the same
+  query of differently named sources, 19 reports are already contained in another.
+- **« Classer »** moves the selected reports to a folder. Importing an RDL again no longer resets that folder.
+- `tools/atelier/config.mjs` checks all of it through the API.
+
 ## Not in a bundle yet — reports as files, edited in VS Code (2026-12-27)
 
 - **One YAML per report and one per view**, in folders. `tools/atelier/code.mjs` takes them out (`pull`), tries them

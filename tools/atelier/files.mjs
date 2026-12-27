@@ -91,5 +91,6 @@ ok("an analyst cannot replace it either", (await N("POST", "reports/import", { f
 const tags = (await A("GET", "tags")).j.tags; ok("Superset's tags are offered", tags.includes("domain:cem") && !tags.some(t => /^(owner|type|favorited_by):/.test(t)), tags.length + " tags"); console.log("     " + tags.length + " tags");
 ok("the test report is removed", (await A("DELETE", "reports/" + slug)).status === 200);
 await A("POST", `published/${V}/enabled`, { enabled: false });
+ok("and its view", (await A("POST", `published/${V}/delete`, {})).status === 200);
 rmSync(DIR, { recursive: true, force: true });
 console.log(failed ? failed + " FAILED" : "ALL PASS"); process.exit(failed ? 1 : 0);

@@ -30,7 +30,7 @@ CATEGORY = "SharpSight"
 MENU = (
     ("Atelier de rapports", "Atelier de rapports", "/sharpsight/atelier/", ("client", "analyst")),
     ("Rapports", "Rapports", "/sharpsight/atelier/rapports/", ("client", "analyst")),
-    ("Vues publiées", "Vues publiées", "/sharpsight/atelier/config/", ("analyst",)),
+    ("Vues publiées", "Configuration", "/sharpsight/atelier/config/", ("analyst",)),
 )
 
 def _roles(var: str, default: str) -> tuple[str, ...]:

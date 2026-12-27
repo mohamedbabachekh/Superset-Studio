@@ -41,6 +41,7 @@
   <header class="head"><a class="b ghost icon" href="/sharpsight/atelier/rapports/" aria-label="Retour aux rapports" title="Retour aux rapports"><svg class="ic"><use href="#i-left"/></svg></a>
     <h1 id="name"></h1><span class="muted" id="where"></span><span class="grow"></span>
     {% if may_define %}<a class="b ghost" id="yaml" href="/sharpsight/atelier/api/reports/{{ slug | urlencode }}/bundle" download><svg class="ic"><use href="#i-code"/></svg>Exporter en YAML</a>{% endif %}
+    <button class="b tint" id="whole" title="Un classeur : un sommaire, puis une feuille par tableau"><svg class="ic"><use href="#i-sheet"/></svg>Exporter tout en Excel</button>
     <button class="b" id="again"><svg class="ic"><use href="#i-redo"/></svg>Actualiser</button></header>
   <div id="errbox"></div>
   <div class="read"><nav class="toc" id="toc" aria-label="Tableaux du rapport"></nav><div class="sheets" id="sheets"></div></div>
@@ -131,6 +132,7 @@
   $('ss-atelier').addEventListener('click',function(e){
     function hit(a){var x=e.target.closest('['+a+']');return x?+x.getAttribute(a):null;}
     var i;
+    if(e.target.closest('#whole')){S.download('xlsx',{report:SLUG});return;}
     if(e.target.closest('#again')){round++;got=[];queue=[];answers={};layout();return;}
     if((i=hit('data-go'))!==null){$('b'+i).scrollIntoView({block:'start'});return;}
     if((i=hit('data-retry'))!==null){got[i]=null;want(i);return;}

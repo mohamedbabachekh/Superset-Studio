@@ -344,6 +344,24 @@ try {
     ws.close(); chrome.kill(); process.exit(0);
   }
 
+  // « config » : the views console, its editor on an imported query, the folders tab, the duplicates.
+  if (STEPS === "config") {
+    await go(BASE + "/sharpsight/atelier/config/");
+    await until("document.querySelector('#rows table.l tbody tr')", "the views"); await sleep(700);
+    await say("shown", "document.getElementById('f-n').textContent"); await shot("70-views", false);
+    await js("const f=document.getElementById('f-origin');f.value='rdl';f.dispatchEvent(new Event('change',{bubbles:true}));document.querySelectorAll('#rows [data-pick]')[0].click();document.querySelectorAll('#rows [data-pick]')[1].click();document.querySelector('[data-bulk]').click()");
+    await sleep(300); await shot("71-bulk", false); await js("document.querySelector('#dlg .acts button').click()");
+    await js("document.querySelector('#rows [data-edit]').click()"); await until("document.querySelector('#conf table.l')", "the editor"); await sleep(900);
+    await say("publish is ready", "!document.querySelector('[data-publish]').disabled"); await shot("72-edit", true);
+    await go(BASE + "/sharpsight/atelier/config/"); await until("document.querySelector('[data-tab=mots]')", "the tabs"); await sleep(500);
+    await js("document.querySelector('[data-tab=mots]').click()"); await until("document.querySelector('.wl li')", "the words");
+    await js("document.querySelectorAll('[data-open]')[1].click()"); await sleep(300); await shot("73-words", false);
+    await go(BASE + "/sharpsight/atelier/rapports/"); await until("document.querySelector('#list tbody tr')", "the reports");
+    await js("document.getElementById('b-dup').click()"); await until("document.querySelector('#dlg .rich details')", "the duplicates"); await sleep(300);
+    await say("duplicates", "[...document.querySelectorAll('#dlg summary')].map(x=>x.innerText)"); await shot("74-duplicates", false);
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
   // « files » : one report as somebody editing it in VS Code meets it: read, its properties, its import plan.
   if (STEPS === "files") {
     const slug = process.env.SHOT_SLUG;

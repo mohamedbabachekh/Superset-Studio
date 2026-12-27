@@ -44,6 +44,8 @@
 <main id="ss-atelier">
   <header class="head"><h1>Rapports</h1><span class="grow"></span>
     {% if may_define %}
+    <button class="b ghost" id="b-dup"><svg class="ic"><use href="#i-copy"/></svg>Doublons</button>
+    <button class="b ghost" id="b-mv" hidden><svg class="ic"><use href="#i-folder"/></svg>Classer</button>
     <button class="b ghost" id="b-exp" disabled></button>
     <button class="b ghost" id="b-imp"><svg class="ic"><use href="#i-up"/></svg>Importer</button>
     <input type="file" id="pick" accept=".yaml,.yml,.zip" multiple hidden>
@@ -79,7 +81,7 @@
   "use strict";
   var S=window.SSA,$=S.$,esc=S.esc,ic=S.ic,ALL=!!$('f-who');
   var MAY_DEFINE={{ 'true' if may_define else 'false' }};
-  var rows=[],by='updated_at',dir=-1,PAGE=50,page=0,at='',MAY_SHARE=false,picked={};
+  var folders=[],rows=[],by='updated_at',dir=-1,PAGE=50,page=0,at='',MAY_SHARE=false,picked={};
   function fail(e){S.note('err',e.message);}
   function full(slug){return S.api('reports/'+encodeURIComponent(slug));}
   function data(r){return S.nice(r.view_label,r.view_id);}
@@ -91,7 +93,7 @@
       .sort(function(a,b){return a[1].localeCompare(b[1],'fr');}).map(function(p){return '<option value="'+esc(p[0])+'">'+esc(p[1])+'</option>';}).join('');
     e.value=seen[was]?was:'';}
 
-  function load(){return S.api('reports?scope=all&light=1').then(function(j){rows=j.reports;MAY_SHARE=!!j.may_share;
+  function load(){return S.api('reports?scope=all&light=1').then(function(j){rows=j.reports;folders=j.folders||[];MAY_SHARE=!!j.may_share;
     var tags=[];rows.forEach(function(r){(r.tags||[]).forEach(function(t){tags.push([t,t]);});});
     options('f-view','Toutes les données',rows.filter(function(r){return !r.multi;}).map(function(r){return [r.view_id,data(r)];}));
     options('f-tag','Toutes les étiquettes',tags);
@@ -102,7 +104,7 @@
     // A filter that offers one choice is no filter; it only takes up the row.
     ['f-tag','f-dom','f-the','f-kind'].forEach(function(id){$(id).hidden=$(id).options.length<3;});
     $('f-st').hidden=!rows.some(function(r){return r.status;});
-    if(!rows.some(function(r){return under(r,at);}))at='';
+    if(!rows.some(function(r){return under(r,at);})&&folders.indexOf(at)<0)at='';
     // a selection cannot outlive the rows it pointed at
     var live={};rows.forEach(function(r){if(picked[r.slug])live[r.slug]=1;});picked=live;
     draw();}).catch(fail);}
@@ -110,11 +112,13 @@
   function under(r,f){return !f||r.folder===f||(r.folder||'').indexOf(f+'/')===0;}
   // The folders a report was filed in. One level at a time, with what each holds.
   function tree(all){
-    var any=rows.some(function(r){return r.folder;});
+    var any=folders.length||rows.some(function(r){return r.folder;});
     $('tree').hidden=!any;$('split').classList.toggle('flat',!any);if(!any)return;
     var kids={},deep=at?at.split('/').length:0,up=at.split('/').slice(0,-1).join('/');
     all.forEach(function(r){if(!r.folder||!under(r,at)||r.folder===at)return;
       var k=r.folder.split('/').slice(0,deep+1).join('/');kids[k]=(kids[k]||0)+1;});
+    // a folder somebody prepared is shown while it is still empty, unless a search is narrowing the list
+    if(all.length===rows.length)folders.forEach(function(f){if(f!==at&&(!at||f.indexOf(at+'/')===0)){var k=f.split('/').slice(0,deep+1).join('/');kids[k]=kids[k]||0;}});
     function it(f,l,n,c,i){return '<button class="it'+(c||'')+'" data-at="'+esc(f)+'">'+ic(i||'folder')+'<span>'+esc(l)+'</span><small>'+(n===''?'':S.fmt(n))+'</small></button>';}
     $('tree').innerHTML=(at?it(up,up?up.split('/').pop():'Tous les rapports','','','left'):'')
       +it(at,at?at.split('/').pop():'Tous les rapports',all.filter(function(r){return under(r,at);}).length,' on')
@@ -137,7 +141,7 @@
 
   function count(){
     var n=Object.keys(picked).length,b=$('b-exp');if(!b)return;
-    b.disabled=!n;b.innerHTML=ic('down')+(n?'Exporter '+n+(n>1?' rapports':' rapport'):'Exporter la sélection');
+    b.disabled=!n;if($('b-mv'))$('b-mv').hidden=!n;b.innerHTML=ic('down')+(n?'Exporter '+n+(n>1?' rapports':' rapport'):'Exporter la sélection');
   }
 
   function draw(){
@@ -170,8 +174,8 @@
           +(MAY_SHARE&&r.may_change?'<button class="b ghost small icon'+(r.shared?' on':'')+'" data-share="'+s+'" aria-label="'+(r.shared?'Ne plus partager ':'Partager ')+n+'" title="'+(r.shared?'Ne plus partager':'Partager avec les lecteurs de ces données')+'">'+ic(r.shared?'eye':'share')+'</button>':'')
           +(r.may_change?act('prop','cog','Propriétés'):'')
           +(MAY_DEFINE?act('yaml','code','Exporter en YAML'):'')
-          +(r.multi?'':act('xlsx','down','Exporter en Excel',!r.published||!r.exportable)
-          +act('copy','copy','Dupliquer',!r.published))
+          +act('xlsx','down',r.multi?'Exporter tout en Excel':'Exporter en Excel',!r.published||!r.exportable)
+          +(r.multi?'':act('copy','copy','Dupliquer',!r.published))
           +(r.may_change?act('kill','bin','Supprimer'):'')+'</td></tr>';}).join('')+'</tbody></table>'
       +(last?'<div class="pager"><span class="muted">'+S.fmt(page*PAGE+1)+' à '+S.fmt(Math.min(total,(page+1)*PAGE))+' sur '+S.fmt(total)+'</span>'
         +'<button class="b small icon" data-page="-1" aria-label="Page précédente"'+(page?'':' disabled')+'>'+ic('left')+'</button>'
@@ -182,8 +186,8 @@
   // ── properties: what Superset asks about a dashboard, asked about a report ──────────────────────────
   // The tags offered are Superset's own plus the ones already on reports, so both are filed alike.
   function properties(r,known){
-    var tags=(r.tags||[]).slice(),all={},folders={};
-    (known||[]).forEach(function(t){all[t]=1;});rows.forEach(function(x){(x.tags||[]).forEach(function(t){all[t]=1;});if(x.folder)folders[x.folder]=1;});
+    var tags=(r.tags||[]).slice(),all={},dirs={};folders.forEach(function(f){dirs[f]=1;});
+    (known||[]).forEach(function(t){all[t]=1;});rows.forEach(function(x){(x.tags||[]).forEach(function(t){all[t]=1;});if(x.folder)dirs[x.folder]=1;});
     all=Object.keys(all).sort(function(a,b){return a.localeCompare(b,'fr',{numeric:true});});
     function part(title,body,open){return '<details'+(open?' open':'')+'><summary>'+title+'</summary><div class="form"><div style="grid-column:span 12">'+body+'</div></div></details>';}
     var team=r.reads.filter(function(v){return v.audience!=='clients';}).length,off=r.reads.filter(function(v){return !v.enabled;}).length;
@@ -191,7 +195,7 @@
       +part('Général','<label class="lab" for="p-name">Nom</label><input class="in" id="p-name" maxlength="200" value="'+esc(r.name)+'">'
         +'<label class="lab" for="p-desc" style="margin-top:12px">Description</label><textarea class="in" id="p-desc" maxlength="400" placeholder="À quoi sert ce rapport, et pour qui.">'+esc(r.description||'')+'</textarea>'
         +'<label class="lab" for="p-fold" style="margin-top:12px">Dossier</label><input class="in" id="p-fold" maxlength="400" list="p-folds" value="'+esc(r.folder||'')+'" placeholder="Équipe / Sujet">'
-        +'<datalist id="p-folds">'+Object.keys(folders).sort().map(function(f){return '<option value="'+esc(f)+'">';}).join('')+'</datalist>',true)
+        +'<datalist id="p-folds">'+Object.keys(dirs).sort().map(function(f){return '<option value="'+esc(f)+'">';}).join('')+'</datalist>',true)
       +part('Étiquettes','<label class="lab" for="p-tag">Étiquettes du rapport</label><div class="chips" id="p-chips"></div><div class="sugg" id="p-sugg" aria-label="Étiquettes existantes"></div>'
         +'<p class="help">Les mêmes étiquettes que vos tableaux de bord. Tapez-en une nouvelle puis Entrée. Aucune ne donne un droit d’accès.</p>',true)
       +part('Accès','<p class="help">Propriétaire : <b>'+esc(r.owner)+'</b></p>'
@@ -317,6 +321,38 @@
     }).then(load);
   }
 
+  function move(sel){
+    S.askRich('<h2>Classer '+sel.length+(sel.length>1?' rapports':' rapport')+'</h2><label class="lab" for="mv">Dossier</label>'
+      +'<input class="in" id="mv" maxlength="400" list="mvs" style="width:100%;box-sizing:border-box" value="'+esc(at)+'" placeholder="Équipe / Sujet">'
+      +'<datalist id="mvs">'+folders.map(function(f){return '<option value="'+esc(f)+'">';}).join('')+'</datalist>'
+      +'<p class="help">Un nom nouveau crée le dossier. « / » crée un sous-dossier. Vide, les rapports sortent de leur dossier.</p>','Classer').then(function(y){
+        if(!y)return;return S.api('reports/move',{body:{reports:sel,folder:$('mv').value}}).then(function(j){picked={};
+          S.toast(j.moved+(j.moved>1?' rapports classés':' rapport classé')+(j.skipped?', '+j.skipped+' laissés à leur propriétaire':''));return load();});}).catch(fail);
+  }
+
+  // ── the same report twice ─────────────────────────────────────────────────────────────────────────
+  // Definitions are compared, not figures: no database is read, and nothing is removed from here on its own.
+  var KINDS=[['same','Mêmes données','Chaque tableau lit la même requête, sur la même source. La mise en page peut différer.'],
+    ['source','Même requête, source différente','Les rapports d’origine nommaient des connexions différentes. À vérifier : si elles visent la même base, ce sont des doublons.'],
+    ['inside','Déjà dans un autre rapport','Tous les tableaux du premier rapport sont aussi dans le second.']];
+  function twins(){S.toast('Comparaison des rapports');
+    S.api('reports/duplicates').then(function(j){
+      function line(r){return '<li><a class="link" target="_blank" rel="noopener" href="'+S.ROOT+(r.multi?'/lire/':'/?rapport=')+encodeURIComponent(r.slug)+'">'+esc(r.name)+'</a> <small class="muted">'
+        +esc((r.folder||'Sans dossier').split('/').join(' › '))+' · '+r.tables+(r.tables>1?' tableaux':' tableau')+(r.from.length?' · '+esc(r.from.join(', ')):'')+'</small></li>';}
+      var extra=j.same.reduce(function(n,g){return n+g.length-1;},0);
+      var html='<h2>Rapports en double</h2><p>'+S.fmt(j.checked)+' rapports comparés. '+(extra?'<b>'+extra+'</b> pourraient être retirés sans perdre de données.':'Aucun doublon.')+'</p>'
+        +KINDS.map(function(k,n){var l=j[k[0]];return !l.length?'':'<details'+(n?'':' open')+'><summary>'+k[1]+' ('+l.length+(l.length>1?' groupes':' groupe')+')</summary><p class="help">'+k[2]+'</p>'
+          +l.map(function(g){return '<ul class="plan">'+g.map(line).join('')+'</ul>';}).join('')+'</details>';}).join('')
+        +'<p class="help">La comparaison porte sur les requêtes, pas sur les chiffres. Rien n’est supprimé ici.</p>';
+      return S.askRich(html,j.same.length+j.source.length+j.inside.length?'Télécharger la liste':null).then(function(y){if(!y)return;
+        function c(v){v=String(v==null?'':v);return '"'+(/^[=+\-@]/.test(v)?"'":'')+v.replace(/"/g,'""')+'"';}
+        var out=[['Type','Groupe','Rapport','Dossier','Tableaux','Source','Propriétaire','Modifié le','Lien']];
+        KINDS.forEach(function(k){j[k[0]].forEach(function(g,n){g.forEach(function(r){out.push([k[1],n+1,r.name,r.folder,r.tables,r.from.join(', '),r.owner,r.updated_at,location.origin+S.ROOT+(r.multi?'/lire/':'/?rapport=')+r.slug]);});});});
+        var a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+out.map(function(l){return l.map(c).join(';');}).join('\r\n')],{type:'text/csv'}));a.download='rapports-en-double.csv';
+        document.body.appendChild(a);a.click();a.remove();});
+    }).catch(fail);
+  }
+
   // Several reports leave as a folder, zipped: one YAML per report and one per view, ready for an editor.
   function zip(sel){S.toast('Préparation de '+sel.length+' rapports');
     fetch(S.ROOT+'/api/code/files',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRFToken':S.CSRF},
@@ -339,6 +375,8 @@
     if((a=hit('data-tag'))){$('f-tag').hidden=false;$('f-tag').value=a;draw();return;}
     if(e.target.closest('#b-exp')){var sel=Object.keys(picked);
       if(sel.length===1)grab(S.ROOT+'/api/reports/'+encodeURIComponent(sel[0])+'/bundle');else if(sel.length)zip(sel);return;}
+    if(e.target.closest('#b-dup')){twins();return;}
+    if(e.target.closest('#b-mv')){move(Object.keys(picked));return;}
     if(e.target.closest('#b-imp')){$('pick').click();return;}
     if((a=hit('data-sort'))){dir=by===a?-dir:(a==='updated_at'?-1:1);by=a;draw();return;}
     if((a=hit('data-yaml'))){grab(S.ROOT+'/api/reports/'+encodeURIComponent(a)+'/bundle');return;}
@@ -350,7 +388,7 @@
     if((a=hit('data-share'))){r=row(a);
       S.api('reports/'+encodeURIComponent(a)+'/shared',{body:{shared:!r.shared}})
         .then(function(){S.toast(r.shared?'Rapport retiré du partage':'Rapport partagé avec les lecteurs de ces données');return load();}).catch(fail);return;}
-    if((a=hit('data-xlsx'))){full(a).then(function(r){S.download('xlsx',Object.assign({},r.state,{name:r.name}));}).catch(fail);return;}
+    if((a=hit('data-xlsx'))){if(row(a).multi){S.download('xlsx',{report:a});return;}full(a).then(function(r){S.download('xlsx',Object.assign({},r.state,{name:r.name}));}).catch(fail);return;}
     if((a=hit('data-copy'))){full(a).then(function(r){return S.api('reports',{body:{name:r.name+' (copie)',state:r.state,description:r.description,tags:r.tags}});}).then(function(){S.note('');S.toast('Copie créée');return load();}).catch(fail);return;}
     if((a=hit('data-kill'))){r=row(a);S.ask('Supprimer ce rapport ?','« '+r.name+' » sera supprimé définitivement.','Supprimer',true).then(function(y){
       if(y)S.api('reports/'+encodeURIComponent(a),{method:'DELETE'}).then(function(){S.toast('Rapport supprimé');return load();}).catch(function(e){fail(e);return load();});});}

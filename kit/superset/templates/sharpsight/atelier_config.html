@@ -5,9 +5,20 @@
 #}
 {% extends "superset/spa.html" %}
 {% import "superset/macros.html" as macros %}
-{% block title %}Vues publiées{% endblock %}
+{% block title %}Configuration{% endblock %}
 {% block body %}
 {% include "sharpsight/_atelier_css.html" %}
+<style nonce="{{ macros.get_nonce() }}">
+  #ss-atelier .words { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; }
+  #ss-atelier .words .box { margin: 0; }
+  #ss-atelier .wl { list-style: none; margin: 0; padding: 0 0 6px; max-height: 62vh; overflow: auto; }
+  #ss-atelier .wl li { display: flex; align-items: center; gap: 4px; min-height: 38px; padding-right: 12px; border-top: 1px solid var(--line); }
+  #ss-atelier .wl li .grow { overflow-wrap: anywhere; min-width: 0; }
+  #ss-atelier .wl small { white-space: nowrap; margin: 0 6px; }
+  #ss-atelier .filters { flex-wrap: wrap; }
+  #ss-atelier .filters select.in { width: auto; max-width: 190px; }
+  @media (max-width: 1000px) { #ss-atelier .words { grid-template-columns: minmax(0, 1fr); } }
+</style>
 <div id="app" data-bootstrap="{{ bootstrap_data }}"></div>
 
 <main id="ss-atelier">
@@ -33,95 +44,164 @@
   var AGGS=[['sum','Somme'],['avg','Moyenne'],['min','Minimum'],['max','Maximum'],['count','Nombre'],['count_distinct','Distinctes']];
   var RATIO=/(_pct|_rate|_ratio|score|avg|taux|moyenne)/i;
   var views=[],dbs=[],ed=null;          // ed: the view being configured, or null for the list
-  var MAY_RELEASE=false, SEEN={domaines:[],thematiques:[]};
-  // What the list is filtered down to. Empty means « everything ».
-  var F={domaine:'',thematique:'',kind:'',audience:'',q:''};
-  function keep(v){
-    return (!F.domaine||v.domaine===F.domaine)&&(!F.thematique||v.thematique===F.thematique)
-      &&(!F.kind||v.database_kind===F.kind)&&(!F.audience||(v.audience||'clients')===F.audience)
-      &&(!F.q||(S.nice(v.label,v.view_id)+' '+v.view_id).toLowerCase().indexOf(F.q.toLowerCase())>=0);
-  }
-  function values(key){var o={},out=[];views.forEach(function(v){var x=v[key];if(x&&!o[x]){o[x]=1;out.push(x);}});return out.sort();}
-  // A filter with one value filters nothing and only costs a reader a decision, so it is not drawn.
-  var SAY={team:'Équipe analytique',clients:'Clients'};          // the stored word, in French
-  function picker(key,label,list){
-    if(list.length<2)return '';
-    return '<label class="lab" for="f-'+key+'" style="position:absolute;left:-9999px">'+esc(label)+'</label>'
-      +'<select class="in sm" id="f-'+key+'" data-filter="'+key+'"><option value="">'+esc(label)+' : tout</option>'
-      +list.map(function(x){return opt(x,SAY[x]||x,F[key]===x);}).join('')+'</select>';
-  }
-  function bar(shown,total){
-    return '<div class="filters">'+ic('filter')
-      +picker('domaine','Domaine',values('domaine'))
-      +picker('thematique','Thématique',values('thematique'))
-      +picker('kind','Type de base',values('database_kind'))
-      +picker('audience','Audience',['team','clients'].filter(function(a){return views.some(function(v){return (v.audience||'clients')===a;});}))
-      +'<input class="in sm grow" id="f-q" type="search" placeholder="Rechercher une vue" value="'+esc(F.q)+'" data-filter="q">'
-      +'<span class="muted">'+(shown===total?total+(total>1?' vues':' vue'):shown+' sur '+total)+'</span></div>';
+  var MAY_RELEASE=false,SEEN={domaines:[],thematiques:[]},LABELS={},tab='vues',PAGE=50,page=0,picked={},shown=[];
+  // What the list is filtered down to. Empty means « everything »; it opens on what is in service.
+  var NONE={domaine:'',thematique:'',database_name:'',audience:'',origin:'',state:'on',q:''},F=Object.assign({},NONE);
+  var TESTS={domaine:function(v){return F.domaine==='—'?!v.domaine:v.domaine===F.domaine;},thematique:function(v){return F.thematique==='—'?!v.thematique:v.thematique===F.thematique;},
+    database_name:function(v){return v.database_name===F.database_name;},audience:function(v){return v.audience===F.audience;},
+    origin:function(v){return F.origin==='listed'?!v.imported||v.listed:v.imported;},state:function(v){return F.state==='on'?v.enabled:!v.enabled;},
+    q:function(v){return (S.nice(v.label,v.view_id)+' '+v.view_id+' '+(v.description||'')).toLowerCase().indexOf(F.q.toLowerCase())>=0;}};
+  function keep(v){return Object.keys(TESTS).every(function(k){return !F[k]||TESTS[k](v);});}
+  function values(key){var o={},out=[];views.forEach(function(v){var x=v[key];if(x&&!o[x]){o[x]=1;out.push(x);}});return out.sort(function(a,b){return a.localeCompare(b,'fr');});}
+  function picker(key,all,list){
+    return '<select class="in sm" id="f-'+key+'" data-filter="'+key+'" aria-label="'+esc(all)+'"><option value="">'+esc(all)+'</option>'
+      +list.map(function(x){return opt(x[0]||x,x[1]||x,F[key]===(x[0]||x));}).join('')+'</select>';}
+  function pair(x){return [x,x];}
+  function bar(){
+    return '<div class="filters">'
+      +'<input class="in sm" style="width:230px" id="f-q" type="search" placeholder="Rechercher une vue" aria-label="Rechercher une vue" value="'+esc(F.q)+'" data-filter="q">'
+      +picker('state','Tous les états',[['on','Publiées'],['off','Retirées']])
+      +picker('origin','Toutes les origines',[['listed','Proposées dans l’atelier'],['rdl','Reprises de SSRS']])
+      +picker('database_name','Toutes les connexions',values('database_name').map(pair))
+      +picker('domaine','Tous les domaines',[['—','Sans domaine']].concat(values('domaine').map(pair)))
+      +picker('thematique','Toutes les thématiques',[['—','Sans thématique']].concat(values('thematique').map(pair)))
+      +picker('audience','Toutes les audiences',[['team','Équipe'],['clients','Clients']])
+      +'<span class="grow"></span><span class="muted" id="f-n" role="status"></span></div>';
   }
   function fail(e){S.note('err',e.message);}
   function opt(v,l,on){return '<option value="'+esc(v)+'"'+(on?' selected':'')+'>'+esc(l)+'</option>';}
 
+  function tabs(){return '<div class="pair" role="tablist"><button class="b'+(tab==='vues'?' on':'')+'" role="tab" aria-selected="'+(tab==='vues')+'" data-tab="vues">Vues</button>'
+    +'<button class="b'+(tab==='mots'?' on':'')+'" role="tab" aria-selected="'+(tab==='mots')+'" data-tab="mots">Dossiers et domaines</button></div>';}
   function list(){
     ed=null;S.note('');
-    $('head').innerHTML='<h1>Vues publiées</h1><span class="grow"></span>'
-      +'<a class="b ghost" href="'+S.ROOT+'/api/published/contracts" download>'+ic('down')+'Exporter les contrats</a>'
+    $('head').innerHTML='<h1>Configuration</h1>'+tabs()+'<span class="grow"></span>'
+      +(tab==='vues'?'<a class="b ghost" href="'+S.ROOT+'/api/published/contracts" download>'+ic('down')+'Exporter les contrats</a>'
       +'<button class="b ghost" data-import>'+ic('up')+'Importer</button>'
-      +'<a class="b tint" href="/sharpsight/atelier/">Ouvrir l’atelier</a>'
       +'<button class="b main" data-new>'+ic('plus')+'Publier une vue</button>'
-      +'<input type="file" id="pick" accept=".yaml,.yml,text/yaml,text/plain" hidden>';
-    S.api('published').then(function(j){
-      if(ed)return;views=j.views;
-      if(ed)return;MAY_RELEASE=!!j.may_release;SEEN={domaines:j.domaines||[],thematiques:j.thematiques||[]};
-      rows();
+      +'<input type="file" id="pick" accept=".yaml,.yml,text/yaml,text/plain" hidden>':'');
+    S.api('published?light=1').then(function(j){
+      if(ed)return;views=j.views;MAY_RELEASE=!!j.may_release;learn(j.labels);
+      var live={};views.forEach(function(v){if(picked[v.view_id])live[v.view_id]=1;});picked=live;
+      if(tab==='mots')words();else frame();
     }).catch(fail);
   }
+  function learn(l){LABELS=l;SEEN={domaines:l.domaine.map(function(x){return x.name;}),thematiques:l.thematique.map(function(x){return x.name;})};}
 
+  function frame(){$('page').innerHTML=bar()+'<div id="acts"></div><div class="box fill" id="rows"></div>';rows();}
   function rows(){
-    var keptIdx=[];views.forEach(function(v,i){if(keep(v))keptIdx.push(i);});
-    if(!views.length){
-      $('page').innerHTML='<div class="box fill"><div class="blank"><span class="ill">'+ic('sheet')+'</span><h2>Aucune vue publiée</h2>'
-        +'<p>Publiez une vue pour que votre équipe puisse en faire des rapports.</p>'
-        +'<button class="b main" data-new>'+ic('plus')+'Publier une vue</button></div></div>';return;}
-    $('page').innerHTML=bar(keptIdx.length,views.length)
-      +(keptIdx.length?'<div class="box fill"><div class="wrap"><table class="l"><thead><tr><th>Nom</th><th>Domaine</th><th>Thématique</th><th>Vue source</th><th>Connexion</th><th class="num">Colonnes</th><th class="num">Lignes</th><th class="num">Rapports</th><th>Audience</th><th>État</th><th></th></tr></thead><tbody>'
-      +keptIdx.map(function(i){var v=views[i];var team=(v.audience||'clients')==='team';
-        return '<tr'+(v.enabled?'':' class="off"')+'><td>'+(v.may_edit?'<button class="link" data-edit="'+i+'">'+esc(S.nice(v.label,v.view_id))+'</button>':'<span>'+esc(S.nice(v.label,v.view_id))+'</span>')
-          +'</td><td>'+(v.domaine?esc(v.domaine):'<span class="muted">–</span>')+'</td><td>'+(v.thematique?esc(v.thematique):'<span class="muted">–</span>')
-          +'</td><td><code>'+esc(v.view_id)+'</code></td><td>'+esc(v.database_name||'Connexion supprimée')+(v.database_kind?' <span class="muted">'+esc(v.database_kind)+'</span>':'')
-          +'</td><td class="num">'+v.columns.filter(function(c){return !c.hidden;}).length+'</td><td class="num">'+(v.row_estimate==null?'–':fmt(v.row_estimate))+'</td><td class="num">'+v.reports
-          +'</td><td><span class="tag'+(team?'">Équipe':' ok">Clients')+'</span></td>'
-          +'<td><span class="tag '+(v.enabled?'ok">Publiée':'">Retirée')+'</span></td>'
-          +'<td style="text-align:right">'+(v.may_edit?'<button class="b small ghost" data-toggle="'+i+'">'+(v.enabled?'Retirer':'Republier')+'</button>':'')+'</td></tr>';}).join('')
-      +'</tbody></table></div></div>'
-      :'<div class="box fill"><div class="blank"><span class="ill">'+ic('find')+'</span><h2>Aucune vue ne correspond</h2>'
-      +'<p>Modifiez la recherche ou les filtres.</p><button class="b" data-clear>Tout afficher</button></div></div>');
+    shown=views.filter(keep);
+    var last=Math.max(0,Math.ceil(shown.length/PAGE)-1);page=Math.min(page,last);
+    $('f-n').textContent=shown.length===views.length?fmt(views.length)+' vues':fmt(shown.length)+' sur '+fmt(views.length);
+    actions();
+    if(!shown.length){$('rows').innerHTML='<div class="blank"><h2>'+(views.length?'Aucune vue ne correspond':'Aucune vue publiée')+'</h2><p>'
+      +(views.length?'Modifiez la recherche ou les filtres.</p><button class="b" data-clear>Tout afficher</button>':'Publiez une vue pour que votre équipe puisse en faire des rapports.</p>')+'</div>';return;}
+    var every=shown.every(function(v){return picked[v.view_id];});
+    $('rows').innerHTML='<div class="wrap"><table class="l"><thead><tr><th class="pick"><input type="checkbox" data-all aria-label="Sélectionner les '+shown.length+' vues"'+(every?' checked':'')+'></th>'
+      +'<th>Nom</th><th>Domaine</th><th>Thématique</th><th>Connexion</th><th class="num">Colonnes</th><th class="num">Rapports</th><th>Audience</th><th></th></tr></thead><tbody>'
+      +shown.slice(page*PAGE,(page+1)*PAGE).map(function(v){var n=esc(S.nice(v.label,v.view_id)),id=esc(v.view_id),dash='<span class="muted">–</span>';
+        return '<tr class="'+(v.enabled?'':'off ')+(picked[v.view_id]?'on':'')+'"><td class="pick"><input type="checkbox" data-pick="'+id+'" aria-label="Sélectionner '+n+'"'+(picked[v.view_id]?' checked':'')+(v.may_edit?'':' disabled')+'></td>'
+          +'<td>'+(v.may_edit?'<button class="link" data-edit="'+id+'" style="text-align:left">'+n+'</button>':n)+(v.enabled?'':' <span class="tag">Retirée</span>')
+          +(v.certified?' <span class="tag ok">Certifiée</span>':'')+'<br><small class="muted">'+(v.imported?(v.listed?'Reprise de SSRS, proposée dans l’atelier':'Reprise de SSRS'):'<code>'+id+'</code>')+'</small></td>'
+          +'<td>'+(esc(v.domaine)||dash)+'</td><td>'+(esc(v.thematique)||dash)+'</td>'
+          +'<td>'+esc(v.database_name||'Connexion supprimée')+'</td><td class="num">'+v.columns+'</td><td class="num">'+v.reports+'</td>'
+          +'<td><span class="tag'+(v.audience==='team'?'">Équipe':' ok">Clients')+'</span></td>'
+          +'<td style="text-align:right;white-space:nowrap">'+(!v.may_edit?'':'<button class="b small ghost" data-toggle="'+id+'">'+(v.enabled?'Retirer':'Republier')+'</button>'
+            +(!v.enabled&&!v.reports?'<button class="b small ghost icon" data-kill="'+id+'" aria-label="Supprimer '+n+'" title="Supprimer">'+ic('bin')+'</button>':''))+'</td></tr>';}).join('')+'</tbody></table></div>'
+      +(last?'<div style="display:flex;align-items:center;gap:8px;justify-content:flex-end;padding:10px 16px;border-top:1px solid var(--line)"><span class="muted">'+fmt(page*PAGE+1)+' à '+fmt(Math.min(shown.length,(page+1)*PAGE))+' sur '+fmt(shown.length)+'</span>'
+        +'<button class="b small icon" data-page="-1" aria-label="Page précédente"'+(page?'':' disabled')+'>'+ic('left')+'</button><button class="b small icon" data-page="1" aria-label="Page suivante"'+(page<last?'':' disabled')+'>'+ic('right')+'</button></div>':'');
+  }
+  function actions(){var n=Object.keys(picked).length;
+    $('acts').innerHTML=!n?'':'<div class="filters"><b>'+fmt(n)+(n>1?' vues sélectionnées':' vue sélectionnée')+'</b><button class="b tint small" data-bulk>'+ic('cog')+'Modifier la sélection</button><button class="b ghost small" data-none>Désélectionner</button></div>';}
+
+  // The same few decisions for many views. Each field starts on « ne pas changer ».
+  function bulk(){
+    var ids=Object.keys(picked),leave='Ne pas changer';
+    function row(id,label,body){return '<div style="grid-column:span 6"><label class="lab" for="'+id+'">'+label+'</label>'+body+'</div>';}
+    function pick(id,l){return '<select class="in" id="'+id+'">'+opt('',leave,true)+l.map(function(x){return opt(x[0],x[1]);}).join('')+'</select>';}
+    function word(id,l){return pick(id,[['=','(vider)']].concat(l.map(function(x){return ['='+x,x];})));}
+    S.askRich('<h2>Modifier '+fmt(ids.length)+(ids.length>1?' vues':' vue')+'</h2><div class="form">'
+      +row('k-dom','Domaine',word('k-dom',SEEN.domaines))+row('k-the','Thématique',word('k-the',SEEN.thematiques))
+      +(MAY_RELEASE?row('k-aud','Audience',pick('k-aud',[['team','Équipe analytique'],['clients','Clients']])):'')
+      +row('k-lis','Requêtes reprises de SSRS',pick('k-lis',[['1','Proposer dans l’atelier'],['0','Garder dans leur rapport']]))
+      +row('k-on','État',pick('k-on',[['1','Publiée'],['0','Retirée']]))+'</div>'
+      +'<p class="help">Les domaines et thématiques se créent dans l’onglet « Dossiers et domaines ».</p>','Appliquer').then(function(y){
+        if(!y)return;var b={views:ids},g=function(k){return ($(k)||{}).value||'';};
+        if(g('k-dom'))b.domaine=g('k-dom').slice(1);if(g('k-the'))b.thematique=g('k-the').slice(1);if(g('k-aud'))b.audience=g('k-aud');
+        if(g('k-lis'))b.listed=g('k-lis')==='1';if(g('k-on'))b.enabled=g('k-on')==='1';
+        if(Object.keys(b).length<2)return;
+        function go(){return S.api('published/bulk',{body:b}).then(function(j){picked={};S.toast(fmt(j.changed)+(j.changed>1?' vues modifiées':' vue modifiée')+(j.skipped?', '+j.skipped+' non autorisées':''));list();});}
+        var hit=views.filter(function(v){return ids.indexOf(v.view_id)>=0&&v.enabled&&v.reports;}).length;
+        if(b.audience==='clients')return S.ask('Ouvrir ces vues aux clients ?',fmt(ids.length)+' vues seront lisibles par tous les lecteurs.','Ouvrir aux clients',true).then(function(o){if(o)return go();});
+        if(b.enabled===false&&hit)return S.ask('Retirer ces vues ?',hit+' d’entre elles servent dans des rapports, qui ne pourront plus les lire.','Retirer',true).then(function(o){if(o)return go();});
+        return go();
+      }).catch(fail);
   }
 
+  // ── folders, domains, themes ──────────────────────────────────────────────────────────────────────
+  var WORDS=[['dossier','Dossiers de rapports','rapport','Équipe / Sujet','Un « / » crée un sous-dossier.'],
+    ['domaine','Domaines','vue','Réseau, Commercial…','Le premier niveau de classement des vues.'],['thematique','Thématiques','vue','Qualité de service, Trafic…','Le second niveau.']];
+  var open={};
+  function words(){
+    $('page').innerHTML='<div class="words">'+WORDS.map(function(w){var l=LABELS[w[0]]||[];
+      return '<section class="box"><h2>'+w[1]+' <span class="muted">'+l.length+'</span></h2><p class="help" style="padding:0 16px">'+w[4]+'</p>'
+        +(MAY_RELEASE?'<form data-add="'+w[0]+'" style="display:flex;gap:8px;padding:10px 16px"><input class="in" name="n" maxlength="'+(w[0]==='dossier'?400:60)+'" placeholder="'+esc(w[3])+'" aria-label="Ajouter : '+w[1]+'" style="flex:1 1 auto;min-width:0"><button class="b tint">'+ic('plus')+'Ajouter</button></form>':'')
+        +'<ul class="wl">'+l.filter(function(x){if(w[0]!=='dossier')return true;var p=x.name.split('/');for(var i=1;i<p.length;i++)if(!open[p.slice(0,i).join('/')])return false;return true;}).map(function(x){
+          var p=x.name.split('/'),dir=w[0]==='dossier',kids=dir&&l.some(function(y){return y.name.indexOf(x.name+'/')===0;}),nm=dir?p[p.length-1]:x.name;
+          return '<li style="padding-left:'+(12+(dir?(p.length-1)*18:0))+'px">'+(kids?'<button class="b ghost small icon" data-open="'+esc(x.name)+'" aria-expanded="'+!!open[x.name]+'" aria-label="Sous-dossiers de '+esc(nm)+'">'+ic(open[x.name]?'chev':'right')+'</button>':dir?'<span style="width:28px;flex:none"></span>':'')
+            +'<span class="grow">'+esc(nm)+'</span><small class="muted">'+(x.used?fmt(x.used)+' '+w[2]+(x.used>1?'s':''):'Vide')+'</small>'
+            +(MAY_RELEASE?'<button class="b ghost small icon" data-ren="'+w[0]+'" data-n="'+esc(x.name)+'" aria-label="Renommer '+esc(nm)+'" title="Renommer">'+ic('cog')+'</button>'
+              +'<button class="b ghost small icon" data-del="'+w[0]+'" data-n="'+esc(x.name)+'" aria-label="Supprimer '+esc(nm)+'" title="Supprimer">'+ic('bin')+'</button>':'')+'</li>';}).join('')
+        +'</ul></section>';}).join('')+'</div>';
+  }
+  function word(body,say){return S.api('labels',{body:body}).then(function(j){learn(j.labels);S.note('');words();S.toast(say+(j.changed?', '+fmt(j.changed)+(j.changed>1?' éléments mis à jour':' élément mis à jour'):''));}).catch(fail);}
+  function rename(kind,name){var w=WORDS.filter(function(x){return x[0]===kind;})[0];
+    S.askRich('<h2>Renommer</h2><label class="lab" for="rn">Nouveau nom</label><input class="in" id="rn" style="width:100%;box-sizing:border-box" maxlength="400" value="'+esc(name)+'">'
+      +'<p class="help">Le changement s’applique à tout ce qui porte ce nom. Un nom qui existe déjà réunit les deux.'+(kind==='dossier'?' Les sous-dossiers suivent. Changer le début déplace le dossier.':'')+'</p>','Renommer').then(function(y){
+        var to=$('rn').value.trim();if(y&&to&&to!==name)return word({kind:kind,action:'rename',name:name,to:to},'« '+name+' » renommé');}).catch(fail);}
+  function remove(kind,name){var x=LABELS[kind].filter(function(y){return y.name===name;})[0]||{},up=name.split('/').slice(0,-1).join(' › ');
+    S.ask('Supprimer « '+name.split('/').join(' › ')+' » ?',!x.used?'Rien ne l’utilise.':kind==='dossier'?fmt(x.used)+(x.used>1?' rapports iront':' rapport ira')+(up?' dans « '+up+' ».':' hors dossier.')+' Aucun rapport n’est supprimé.'
+      :fmt(x.used)+(x.used>1?' vues n’auront plus ce classement.':' vue n’aura plus ce classement.')+' Aucune vue n’est supprimée.','Supprimer',true).then(function(y){if(y)return word({kind:kind,action:'delete',name:name},'« '+name+' » supprimé');});}
+
+  function open_(id){S.api('view?id='+encodeURIComponent(id)).then(edit).catch(fail);}
   function edit(v){
-    ed={db:v?v.database_id:'',schema:v?v.schema_name:'',rel:v?v.object_name:'',known:!!v,cols:null,view_id:v?v.view_id:null,
-        meta:v?Object.assign({},v):null, savedCols:v?(v.columns||[]).slice():null, est:v?v.row_estimate:null,
+    ed={db:v?v.database_id:'',schema:v?v.schema_name:'',rel:v?v.object_name:'',known:!!v,cols:v?(v.columns||[]).slice():null,view_id:v?v.view_id:null,
+        meta:v?Object.assign({},v):null, savedCols:v?(v.columns||[]).slice():null, est:v?v.row_estimate:null,imported:!!v&&v.view_id.indexOf('rdl.q_')===0,
         mode:(v&&v.compose)?'mix':(v&&v.definition_sql)?'sql':'rel',sql:(v&&v.definition_sql)||'',
         mix:(v&&v.compose)?JSON.parse(JSON.stringify(v.compose)):{kind:'enrich',parts:[]}};
     if((ed.mode==='sql'||ed.mode==='mix')&&!ed.schema)ed.schema='atelier';
     S.note('');head();
-    $('page').innerHTML='<div class="box"><h2>Source</h2><div class="form">'
-      +'<div style="grid-column:span 4" id="dbcell"><label class="lab" for="s-db">Connexion</label><select class="in" id="s-db"></select></div>'
-      +'<div style="grid-column:span 8"><span class="lab">Définition</span><div class="pair" style="max-width:480px">'
+    $('page').innerHTML=(v?'<div class="box"><h2>Aperçu</h2><div id="prev" style="padding:0 16px 14px"><p class="help" style="margin:0 0 8px">'
+        +(v.used_by.length?'Lue par '+v.used_by.slice(0,4).map(function(r){return '<a class="link" target="_blank" rel="noopener" href="'+S.ROOT+(r.multi?'/lire/':'/?rapport=')+encodeURIComponent(r.slug)+'">'+esc(r.name)+'</a>';}).join(', ')+(v.used_by.length>4?' et '+(v.used_by.length-4)+' autres':'')+'.':'Aucun rapport ne lit cette vue.')
+        +'</p><button class="b tint" data-preview'+(v.enabled?'':' disabled')+'>'+ic('eye')+'Afficher les 20 premières lignes</button></div></div>':'')
+      +'<div class="box"><h2>Source</h2><div class="form">'
+      +'<div style="grid-column:span 4" id="dbcell"><label class="lab" for="s-db">Connexion</label><select class="in" id="s-db"'+(v?' disabled':'')+'></select></div>'
+      +(v?'':'<div style="grid-column:span 8"><span class="lab">Définition</span><div class="pair" style="max-width:480px">'
       +'<button class="b'+(ed.mode==='rel'?' on':'')+'" data-mode="rel">'+ic('sheet')+'Vue existante</button>'
       +'<button class="b'+(ed.mode==='sql'?' on':'')+'" data-mode="sql">'+ic('code')+'Requête SQL</button>'
-      +'<button class="b'+(ed.mode==='mix'?' on':'')+'" data-mode="mix">'+ic('share')+'Vues combinées</button></div></div>'
+      +'<button class="b'+(ed.mode==='mix'?' on':'')+'" data-mode="mix">'+ic('share')+'Vues combinées</button></div></div>')
       +'<div id="src" style="grid-column:span 12;display:contents"></div>'
       +'</div></div><div id="conf"></div>';
-    src();
+    if(v&&ed.mode==='rel')$('src').innerHTML='<div style="grid-column:span 8"><span class="lab">Vue ou table</span><code>'+esc(v.view_id)+'</code><div style="margin-top:8px"><button class="b tint" data-reread>'+ic('redo')+'Relire les colonnes dans la source</button></div></div>';
+    else src();
     // The connection list is grouped by family: eighteen connections in one flat list is a list nobody
     // reads, and the family is the first thing somebody knows about the source they want.
     S.api('sources').then(function(j){dbs=j.databases;
       var fam={},order=[];dbs.forEach(function(d){var k=d.kind||'Autre';if(!fam[k]){fam[k]=[];order.push(k);}fam[k].push(d);});
       $('s-db').innerHTML=opt('','Choisir',!ed.db)+order.sort().map(function(k){
         return '<optgroup label="'+esc(k)+'">'+fam[k].map(function(d){return opt(d.id,d.name,d.id===ed.db);}).join('')+'</optgroup>';}).join('');
-      if(ed.db&&ed.mode==='rel')schemas();}).catch(fail);
-    if(v){if(ed.mode==='mix')mixPane();else if(ed.mode==='sql')sqlPane();else describe();}
+      if(ed.db&&ed.mode==='rel'&&!v)schemas();}).catch(fail);
+    // What is stored is shown at once: configuring a view does not wait for its database, or need it.
+    if(v)conf();
+  }
+  function preview(){
+    var me=ed,box=$('prev'),was=box.innerHTML,cols=ed.savedCols.filter(function(c){return !c.hidden;});
+    box.innerHTML='<p class="muted" role="status">Lecture…</p>';
+    S.api('run',{body:{view:ed.view_id,limit:20,columns:cols.map(function(c){return {name:c.name,agg:'none'};})}}).then(function(j){
+      if(ed!==me)return;var num=cols.map(function(c,n){return j.rows.some(function(r){return typeof r[n]==='number';});});
+      box.innerHTML=!j.rows.length?'<p class="muted">Aucune ligne.</p>':'<div style="overflow:auto;max-height:340px"><table class="l"><thead><tr>'+cols.map(function(c,n){return '<th'+(num[n]?' class="num"':'')+'>'+esc(S.nice(c.label,c.name))+'</th>';}).join('')+'</tr></thead><tbody>'
+        +j.rows.slice(0,20).map(function(r){return '<tr>'+r.map(function(x,n){return '<td'+(num[n]?' class="num"':'')+' style="white-space:nowrap">'+esc(typeof x==='number'?fmt(x,Number.isInteger(x)?0:cols[n].decimals||2):x)+'</td>';}).join('')+'</tr>';}).join('')+'</tbody></table></div>';
+    }).catch(function(e){if(ed!==me)return;box.innerHTML=was;box.insertAdjacentHTML('beforeend','<p style="color:var(--err);margin:8px 0 0" role="alert">'+esc(e.message)+'</p>');});
   }
 
   // WHERE THE DATA COMES FROM. Either a relation already in the catalogue, or a SELECT written here —
@@ -215,7 +295,7 @@
     var cell=$('dbcell');if(cell)cell.style.display='';
     if(ed.mode==='sql'){
       $('src').innerHTML='<div style="grid-column:span 12"><label class="lab" for="s-sql">Requête SELECT</label>'
-        +'<textarea class="in code" id="s-sql" rows="9" spellcheck="false" placeholder="select ...\nfrom ...">'+esc(ed.sql||'')+'</textarea>'
+        +'<textarea class="in code" id="s-sql" rows="16" spellcheck="false" placeholder="select ...\nfrom ...">'+esc(ed.sql||'')+'</textarea>'
         +'<p class="help">Une seule instruction de lecture. Rien n’est créé dans la source : la requête est enregistrée ici et lue comme une sous-requête.</p>'
         +'<div style="margin-top:8px;display:flex;gap:10px;align-items:center"><button class="b tint" data-runsql'+(ed.db?'':' disabled')+'>'+ic('redo')+'Vérifier et lire les colonnes</button>'
         +(ed.db?'':'<span class="muted" style="font-size:12px">Choisissez d’abord une connexion.</span>')+'</div></div>';
@@ -251,7 +331,7 @@
       if(!ed.rel)ed.rel='';
       ed.meta=ed.meta||{label:'',description:'',certified:false,max_rows:10000,deny_raw_over:null,exportable:true,domaine:'',thematique:'',audience:'team'};
       conf();head();
-    }).catch(function(e){if(ed!==me)return;$('conf').innerHTML='';fail(e);});
+    }).catch(function(e){if(ed!==me)return;$('conf').innerHTML='';if(ed.view_id){ed.cols=(saved||ed.savedCols).slice();conf();head();}fail(e);});
   }
   function head(){
     $('head').innerHTML='<button class="b ghost icon" data-back aria-label="Retour à la liste" title="Retour à la liste">'+ic('left')+'</button><h1>'+(ed.known?esc(S.nice(ed.meta&&ed.meta.label,ed.rel)):'Publier une vue')+'</h1><span class="grow"></span>'
@@ -291,13 +371,13 @@
       ed.cols=j.columns;ed.est=j.row_estimate;ed.known=!!j.existing;
       ed.meta=j.existing||{label:'',description:'',certified:false,max_rows:10000,deny_raw_over:50000,exportable:true,domaine:'',thematique:'',audience:'team'};
       conf();head();
-    }).catch(function(e){$('conf').innerHTML='';fail(e);});
+    }).catch(function(e){if(ed!==me)return;$('conf').innerHTML='';if(ed.view_id){ed.cols=ed.savedCols.slice();conf();head();}fail(e);});
   }
   function conf(){
     var m=ed.meta;
     $('conf').innerHTML='<div class="box"><h2>Présentation</h2><div class="form">'
       +(ed.mode==='sql'||ed.mode==='mix'?'<div style="grid-column:span 4"><label class="lab" for="m-rel">Identifiant technique</label>'
-        +'<input class="in" id="m-rel" maxlength="60" value="'+esc(ed.rel||'')+'" placeholder="v_ma_synthese">'
+        +'<input class="in" id="m-rel" maxlength="60" value="'+esc(ed.rel||'')+'" placeholder="v_ma_synthese"'+(ed.known?' disabled':'')+'>'
         +'<p class="help">Sert d’identifiant : '+esc(ed.schema||'(schéma)')+'.&lt;identifiant&gt;. '+(ed.mode==='mix'?'<b>Rien n’est créé dans la base source</b> : la combinaison est enregistrée ici et rejouée à chaque lecture.':'<b>Rien n’est créé dans la base source</b> : la requête est enregistrée ici et rejouée à chaque lecture.')+'<br>Convention de la plateforme : <code>v_sujet_maille_période</code>, comme <code>v_qualite_region_jour</code>.</p></div>':'')
       +'<div style="grid-column:span '+(ed.mode==='rel'?'5':'4')+'"><label class="lab" for="m-label">Nom affiché</label><input class="in" id="m-label" maxlength="120" value="'+esc(S.nice(m.label,ed.rel))+'"'+((ed.mode==='sql'||ed.mode==='mix')&&!ed.known?' data-suggest':'')+'></div>'
       +'<div style="grid-column:span 7"><label class="lab" for="m-desc">Description</label><textarea class="in" id="m-desc" maxlength="400">'+esc(m.description||'')+'</textarea></div>'
@@ -305,7 +385,8 @@
       +(ed.est==null?'<div style="grid-column:span 7"><label class="lab">Exiger un calcul au-delà de</label><input class="in" type="number" id="m-deny" value="'+(m.deny_raw_over==null?'':m.deny_raw_over)+'" disabled><p class="help">Cette source ne donne pas d\u2019estimation du nombre de lignes, donc ce seuil ne pourrait jamais se déclencher.</p></div>'
         :'<div style="grid-column:span 7"><label class="lab" for="m-deny">Exiger un calcul au-delà de</label><input class="in" type="number" id="m-deny" min="0" value="'+(m.deny_raw_over==null?'':m.deny_raw_over)+'"><p class="help">Si la vue dépasse ce nombre de lignes, les valeurs détaillées sont refusées. Estimation actuelle : '+fmt(ed.est)+' lignes.</p></div>')
       +'<div style="grid-column:span 12;display:flex;gap:24px"><label class="chk"><input type="checkbox" id="m-exp"'+(m.exportable===false?'':' checked')+'>Autoriser l’export Excel et CSV</label>'
-      +'<label class="chk"><input type="checkbox" id="m-cert"'+(m.certified?' checked':'')+'>Vue certifiée</label></div></div></div>'
+      +'<label class="chk"><input type="checkbox" id="m-cert"'+(m.certified?' checked':'')+'>Vue certifiée</label>'
+      +(ed.imported?'<label class="chk"><input type="checkbox" id="m-lis"'+(m.listed?' checked':'')+'>Proposer dans l’atelier, pour d’autres rapports</label>':'')+'</div></div></div>'
       // HOW IT IS FILED, AND WHO IT IS FOR. The two labels are free text; the suggestions are the values
       // already in use here, so a catalogue settles on its own words instead of ours.
       +'<div class="box"><h2>Classement</h2><div class="form">'
@@ -322,12 +403,23 @@
       +'</div></div></div>'
       +'<div class="box"><h2>Colonnes</h2><table class="l" style="margin-top:6px"><thead><tr><th>Visible</th><th>Colonne</th><th style="width:20%">Nom affiché</th><th style="width:90px">Unité</th><th style="width:92px">Décimales</th><th>Calculs autorisés</th></tr></thead><tbody>'
       +ed.cols.map(function(c,i){var num=c.type==='number';
-        return '<tr class="'+(c.hidden?'off':'')+'"><td><input type="checkbox" data-c="'+i+'" data-k="vis"'+(c.hidden?'':' checked')+' aria-label="Rendre '+esc(c.name)+' visible"></td><td><code>'+esc(c.name)+'</code></td>'
+        return '<tr class="'+(c.hidden?'off':'')+'"><td><input type="checkbox" data-c="'+i+'" data-k="vis"'+(c.hidden?'':' checked')+' aria-label="Rendre '+esc(c.name)+' visible"></td><td><code>'+esc(c.name)+'</code>'
+          +(ed.mode==='sql'?'<br><select class="in sm" data-c="'+i+'" data-k="type" aria-label="Type de '+esc(c.name)+'" style="margin-top:4px;width:auto">'+[['string','Texte'],['number','Nombre'],['date','Date'],['timestamptz','Date et heure'],['boolean','Oui / non']].map(function(t){return opt(t[0],t[1],c.type===t[0]||t[0]==='timestamptz'&&c.type==='datetime');}).join('')+'</select>':'')+'</td>'
           +'<td><input class="in" data-c="'+i+'" data-k="label" value="'+esc(S.nice(c.label,c.name))+'" aria-label="Nom affiché de '+esc(c.name)+'"></td>'
           +(num?'<td><input class="in" data-c="'+i+'" data-k="unit" maxlength="12" value="'+esc(c.unit||'')+'" aria-label="Unité de '+esc(c.name)+'"></td><td><input class="in" type="number" min="0" max="4" data-c="'+i+'" data-k="decimals" value="'+(c.decimals||0)+'" aria-label="Décimales de '+esc(c.name)+'"></td>'
             +'<td><div class="calc">'+AGGS.map(function(a){return '<label class="chk"'+(a[0]==='sum'&&RATIO.test(c.name)?' title="Additionner un taux ou un score donne un résultat faux"':'')+'><input type="checkbox" data-c="'+i+'" data-k="agg" value="'+a[0]+'"'+((c.aggs||[]).indexOf(a[0])>=0?' checked':'')+'>'+a[1]+'</label>';}).join('')+'</div></td>'
-            :'<td></td><td></td><td></td>')+'</tr>';}).join('')+'</tbody></table></div>';
+            :'<td></td><td></td><td></td>')+'</tr>';}).join('')+'</tbody></table>'+(ed.mode==='sql'?'<form data-addcol style="display:flex;gap:8px;padding:12px 16px"><input class="in" name="n" maxlength="128" placeholder="Nom exact dans la requête" aria-label="Nouvelle colonne" style="width:260px"><button class="b ghost">'+ic('plus')+'Ajouter une colonne</button></form>':'')+'</div>';
   }
+  // What is typed in the column table, read back before the table is drawn again.
+  function readCols(){return ed.cols.map(function(c,i){
+    function g(k){return document.querySelector('#conf [data-c="'+i+'"][data-k="'+k+'"]');}
+    var o=Object.assign({},c);o.hidden=!g('vis').checked;o.label=g('label').value.trim()||c.name;
+    if(c.type==='number'){o.unit=g('unit').value.trim()||null;o.decimals=Math.max(0,Math.min(4,+g('decimals').value||0));
+      o.aggs=Array.prototype.map.call(document.querySelectorAll('#conf [data-c="'+i+'"][data-k="agg"]:checked'),function(x){return x.value;});}
+    return o;});}
+  function readMeta(){var deny=$('m-deny').value.trim();Object.assign(ed.meta,{label:$('m-label').value.trim(),description:$('m-desc').value.trim(),certified:$('m-cert').checked,exportable:$('m-exp').checked,
+    max_rows:+$('m-max').value||10000,deny_raw_over:deny===''?null:+deny,domaine:$('m-dom').value.trim(),thematique:$('m-the').value.trim()});
+    if(MAY_RELEASE)ed.meta.audience=$('m-aud').value;if($('m-lis'))ed.meta.listed=$('m-lis').checked;}
   // « Synthèse par région » → « v_synthese_par_region ». Accents dropped, the kit's own prefix kept, and
   // only while nobody has typed an identifier: a suggestion that overwrites a decision is a bug.
   function suggest(label){
@@ -395,12 +487,7 @@
   }
 
   function publish(btn){
-    var cols=ed.cols.map(function(c,i){
-      function g(k){return document.querySelector('#conf [data-c="'+i+'"][data-k="'+k+'"]');}
-      var o=Object.assign({},c);o.hidden=!g('vis').checked;o.label=g('label').value.trim()||c.name;
-      if(c.type==='number'){o.unit=g('unit').value.trim()||null;o.decimals=Math.max(0,Math.min(4,+g('decimals').value||0));
-        o.aggs=Array.prototype.map.call(document.querySelectorAll('#conf [data-c="'+i+'"][data-k="agg"]:checked'),function(x){return x.value;});}
-      return o;});
+    var cols=readCols();
     var was=ed.known,deny=$('m-deny').value.trim();btn.disabled=true;
     if(ed.mode==='mix'){
       ed.schema=ed.schema||'atelier';
@@ -422,9 +509,9 @@
         definition_sql:ed.mode==='sql'?ed.sql:'',compose:ed.mode==='mix'?ed.mix:null,label:label,description:$('m-desc').value.trim()||null,
         certified:$('m-cert').checked,exportable:$('m-exp').checked,max_rows:+$('m-max').value||10000,deny_raw_over:deny===''?null:+deny,row_estimate:ed.est,columns:cols,
         domaine:$('m-dom').value.trim(),thematique:$('m-the').value.trim(),creating:!was,
-        audience:MAY_RELEASE?$('m-aud').value:undefined}})
+        listed:$('m-lis')?$('m-lis').checked:undefined,audience:MAY_RELEASE?$('m-aud').value:undefined}})
         .then(function(j){
-          S.toast(was?'Modifications enregistrées':'Vue publiée');
+          S.toast(was?(j.untested?'Enregistré sans essayer la requête : la base ne répond pas':'Modifications enregistrées'):'Vue publiée');
           if(was)return list();
           // A view exists to be reported on. Offer the next step instead of dropping the analyst
           // back on a list where they have to find their own work again.
@@ -437,6 +524,12 @@
   var root=$('ss-atelier');
   root.addEventListener('change',function(e){
     if(e.target&&e.target.id==='pick'&&e.target.files&&e.target.files[0])importFile(e.target.files[0]);
+  });
+  root.addEventListener('submit',function(e){
+    var f=e.target,n=(f.elements.n||{}).value;e.preventDefault();n=(n||'').trim();if(!n)return;
+    if(f.hasAttribute('data-add')){word({kind:f.getAttribute('data-add'),action:'add',name:n},'« '+n+' » ajouté');return;}
+    if(f.hasAttribute('data-addcol')){if(ed.cols.some(function(c){return c.name===n;}))return S.note('err','Cette colonne existe déjà.');
+      ed.cols=readCols();readMeta();ed.cols.push({name:n,label:n,type:'string',aggs:[],decimals:0,hidden:false});conf();}
   });
   // The display name fills the technical identifier until somebody types one of their own.
   root.addEventListener('input',function(e){
@@ -451,7 +544,7 @@
     var t=e.target,a;
     if(t.closest('[data-new]')){edit(null);return;}
     if(t.closest('[data-import]')){var f=$('pick');f.value='';f.click();return;}
-    if(t.closest('[data-clear]')){F={domaine:'',thematique:'',kind:'',audience:'',q:''};rows();return;}
+    if(t.closest('[data-clear]')){F=Object.assign({},NONE,{state:''});page=0;frame();return;}
     if((a=t.closest('[data-kind]'))){readMix();ed.mix.kind=a.getAttribute('data-kind');mixPane();return;}
     if(t.closest('[data-addpart]')){readMix();ed.mix.parts.push({view:'',prefix:'',key:[]});mixPane();return;}
     if((a=t.closest('[data-drop]'))){readMix();ed.mix.parts.splice(+a.getAttribute('data-drop'),1);mixPane();return;}
@@ -468,9 +561,23 @@
     if(t.closest('[data-runsql]')){ed.sql=$('s-sql').value;sqlPane();return;}
     if(t.closest('[data-back]')){list();return;}
     if((a=t.closest('[data-publish]'))){publish(a);return;}
-    if((a=t.closest('[data-edit]'))){edit(views[+a.getAttribute('data-edit')]);return;}
+    if((a=t.closest('[data-edit]'))){open_(a.getAttribute('data-edit'));return;}
+    if((a=t.closest('[data-tab]'))){tab=a.getAttribute('data-tab');list();return;}
+    if((a=t.closest('[data-page]'))){page+=+a.getAttribute('data-page');rows();$('page').scrollIntoView({block:'start'});return;}
+    if(t.hasAttribute('data-all')){shown.forEach(function(v){if(!v.may_edit)return;if(t.checked)picked[v.view_id]=1;else delete picked[v.view_id];});rows();return;}
+    if((a=t.closest('[data-pick]'))){var pid=a.getAttribute('data-pick');if(a.checked)picked[pid]=1;else delete picked[pid];rows();return;}
+    if(t.closest('[data-none]')){picked={};rows();return;}
+    if(t.closest('[data-bulk]')){bulk();return;}
+    if(t.closest('[data-preview]')){preview();return;}
+    if(t.closest('[data-reread]')){describe();return;}
+    if((a=t.closest('[data-open]'))){var on=a.getAttribute('data-open');open[on]=!open[on];words();return;}
+    if((a=t.closest('[data-ren]'))){rename(a.getAttribute('data-ren'),a.getAttribute('data-n'));return;}
+    if((a=t.closest('[data-del]'))){remove(a.getAttribute('data-del'),a.getAttribute('data-n'));return;}
+    if((a=t.closest('[data-kill]'))){var kid=a.getAttribute('data-kill');
+      S.ask('Supprimer cette vue ?','Sa définition et sa configuration seront perdues. La base source n’est pas touchée.','Supprimer',true).then(function(y){
+        if(y)S.api('published/'+encodeURIComponent(kid)+'/delete',{body:{}}).then(function(){S.toast('Vue supprimée');list();}).catch(fail);});return;}
     if((a=t.closest('[data-toggle]'))){
-      var v=views[+a.getAttribute('data-toggle')];
+      var tid=a.getAttribute('data-toggle'),v=views.filter(function(x){return x.view_id===tid;})[0];
       var go=function(){S.api('published/'+encodeURIComponent(v.view_id)+'/enabled',{body:{enabled:!v.enabled}}).then(function(){S.toast(v.enabled?'Vue retirée':'Vue republiée');list();}).catch(fail);};
       if(!v.enabled){go();return;}
       S.ask('Retirer cette vue ?','« '+S.nice(v.label,v.view_id)+' » ne sera plus accessible aux clients. '+(v.reports?(v.reports>1?v.reports+' rapports enregistrés l\u2019utilisent et ne s\u2019ouvriront plus.':'1 rapport enregistré l\u2019utilise et ne s\u2019ouvrira plus.'):'Aucun rapport enregistré ne l\u2019utilise.'),'Retirer',true).then(function(y){if(y)go();});
@@ -479,11 +586,12 @@
   // The filters redraw the list without asking the server again: the console already holds every view.
   root.addEventListener('input',function(e){
     var k=e.target.getAttribute&&e.target.getAttribute('data-filter');
-    if(k==='q'){F.q=e.target.value;var at=document.activeElement===$('f-q');rows();if(at&&$('f-q')){$('f-q').focus();$('f-q').setSelectionRange(F.q.length,F.q.length);}}
+    if(k==='q'){F.q=e.target.value.trim();page=0;rows();}
   });
   root.addEventListener('change',function(e){
     var t=e.target,k=t.getAttribute&&t.getAttribute('data-filter');
-    if(k&&k!=='q'){F[k]=t.value;rows();return;}
+    if(k&&k!=='q'){F[k]=t.value;page=0;rows();return;}
+    if(t.getAttribute&&t.getAttribute('data-k')==='type'){ed.cols=readCols();readMeta();var tc=ed.cols[+t.getAttribute('data-c')];tc.type=t.value;if(t.value==='number'&&!(tc.aggs||[]).length)tc.aggs=['sum','avg','min','max'];if(t.value!=='number')tc.aggs=[];conf();return;}
     if(t.getAttribute&&t.getAttribute('data-p')!==null&&ed&&ed.mode==='mix'){
       readMix();
       if(t.getAttribute('data-k')==='view'){ed.mix.parts[+t.getAttribute('data-p')].key=[];mixPane();}
