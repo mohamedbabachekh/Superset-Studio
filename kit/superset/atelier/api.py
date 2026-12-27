@@ -12,6 +12,7 @@ Nothing here trusts a client string. See compiler.py for why that is structural 
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import decimal
 import json
@@ -22,7 +23,7 @@ import time
 
 from sqlalchemy import text
 
-from . import compose, exporters, sources, store
+from . import compose, exporters, files, sources, store
 from .compiler import (
     HARD_MAX_ROWS,
     HARD_TIMEOUT_MS,
@@ -48,6 +49,10 @@ UNREACHABLE = "La base de données ne répond pas : elle est arrêtée ou injoig
 #: it once per table: a single outage slowed every page for everybody (2026-12-26, the reports list went
 #: from 2 s to 8 s). So a failure to connect is remembered for a moment and the next tables are told at once.
 DOWN_FOR = 20
+NO_DRIVER = "Le pilote de cette base n’est pas installé sur ce serveur."
+#: Reasons that say something about this machine, not about the query: a definition edited away from its
+#: database is still worth keeping, and is checked for real where the database answers.
+OFFLINE = (UNREACHABLE, NO_DRIVER)
 _down: dict[int, float] = {}
 
 _DB_REASONS = (
@@ -56,6 +61,8 @@ _DB_REASONS = (
     ("unable to connect: adaptive server", UNREACHABLE),
     ("could not translate host name", UNREACHABLE),
     ("name or service not known", UNREACHABLE),
+    ("can't load plugin", NO_DRIVER),
+    ("no module named", NO_DRIVER),
     ("permission denied", "Ces données ne sont pas accessibles : la connexion n’a pas le droit de les lire. "
                           "Contactez votre administrateur."),
     ("does not exist", "Ces données n’existent plus dans la source. Contactez votre administrateur."),
@@ -712,6 +719,10 @@ def install(app) -> None:  # noqa: ANN001
         report["mine"] = report["owner"] == who
         report["may_change"] = report["owner"] == who or may_publish()
 
+        heads, named = store.view_heads(), _connection_names() if may_define() else {}
+        report["reads"] = [{"view_id": x, "label": heads[x]["label"], "audience": heads[x]["audience"],
+                            "enabled": heads[x]["enabled"], "connection": named.get(heads[x]["database_id"])}
+                           for x in report["views"] if x in heads and may_see_view(heads[x])]
         if report["multi"]:
             kinds = sources.kinds()
             for b in report["state"].get("blocks") or []:
@@ -788,13 +799,31 @@ def install(app) -> None:  # noqa: ANN001
             return deny("Ce rapport appartient à quelqu’un d’autre.", 403)
         body = request.get_json(silent=True) or {}
         name = " ".join(str(body.get("name") or report["name"]).split())[:200] or report["name"]
-        try:
+        try:                                       # a field left out is a field left as it is
             saved = store.save_report(slug, name, report["owner"], report["view_id"], report["state"],
-                                      description=body.get("description"),
-                                      tags=body.get("tags"), by=who)
+                                      description=body.get("description", report.get("description")),
+                                      tags=body.get("tags", report["tags"]), by=who)
+            if "folder" in body:
+                store.file_report(slug, {}, folder=body["folder"])
         except PermissionError as exc:
             return deny(str(exc), 403)
         return jsonify(saved)
+
+    @bp.route("/api/tags")
+    def api_tags():
+        """The tags people made in Superset, so a report is filed with the same words as the dashboards.
+        Only the words are shared: Superset attaches its tags to dashboards, charts, datasets and queries,
+        and knows no other object, so a report keeps its own list."""
+        stop = refuse_read()
+        if stop:
+            return stop
+        if not appbuilder.sm.can_access("can_read", "Tag"):
+            return jsonify({"tags": []})
+        from superset.extensions import db
+        from superset.tags.models import Tag, TagType
+
+        rows = db.session.query(Tag.name).filter(Tag.type == TagType.custom).order_by(Tag.name).all()
+        return jsonify({"tags": [r[0] for r in rows if r[0]]})
 
     # ── a report as a file ────────────────────────────────────────────────────────────────────────────
     #
@@ -874,6 +903,58 @@ def install(app) -> None:  # noqa: ANN001
             return deny("Aucun rapport à exporter.", 404)
         return _as_file(_bundle_for(every), f"rapports-{len(every)}.yaml")
 
+    def _code_reports() -> list[dict]:
+        """The reports this person may take out as files, as list lines."""
+        who, heads = getattr(current_user, "username", "?"), store.view_heads()
+        return [r for r in store.report_heads() if r["owner"] == who or may_release()
+                or (r["shared"] and may_see_all(r["views"], heads))]
+
+    def _code_files(slugs: set, view_ids: set) -> list[dict]:
+        """The chosen reports, and every view they read, as files."""
+        paths = files.report_paths(_code_reports())
+        names, out, views = _connection_names(), [], {}
+        for slug in slugs:
+            report = store.get_report_any(slug) if slug in paths else None
+            if not report:
+                continue
+            behind = {v["view_id"]: v for v in _views_behind(report)}
+            views.update(behind)
+            out.append({"kind": "report", "id": slug, "path": paths[slug],
+                        "text": files.report_file(report, {k: files.view_path(v) for k, v in behind.items()})})
+        for vid in view_ids - set(views):
+            v = store.get_view(vid, include_disabled=True)
+            if v and may_see_view(v):
+                views[vid] = v
+        return out + [{"kind": "view", "id": vid, "path": files.view_path(v),
+                       "text": files.view_file(v, names.get(v["database_id"]))} for vid, v in views.items()]
+
+    @bp.route("/api/code")
+    def api_code_index():
+        """Every report this person may edit as a file, and where it goes. Read by tools/atelier/code.mjs."""
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        heads = _code_reports()
+        paths = files.report_paths(heads)
+        return jsonify({"reports": [{"id": r["slug"], "name": r["name"], "path": paths[r["slug"]]} for r in heads]})
+
+    @bp.route("/api/code/files", methods=["POST"])
+    def api_code_files():
+        """Some of them, as files: JSON for the command line, a zip for the page."""
+        if not may_define():
+            return deny("Réservé à l’équipe analytique et aux administrateurs.")
+        body = request.get_json(silent=True) or {}
+        slugs, vids = set(map(str, body.get("reports") or [])), set(map(str, body.get("views") or []))
+        if len(slugs) > 1000 or len(vids) > 1000:
+            return deny("1 000 rapports au maximum par envoi.", 400)
+        got = _code_files(slugs, vids)
+        if not body.get("zip"):
+            return jsonify({"files": got})
+        if not got:
+            return deny("Aucun rapport à exporter.", 404)
+        return (files.to_zip({f["path"]: f["text"] for f in got}), 200,
+                {"Content-Type": "application/zip",
+                 "Content-Disposition": f'attachment; filename="rapports-{len(slugs)}.zip"'})
+
     @bp.route("/api/reports/import", methods=["POST"])
     def api_reports_import():
         """Read a bundle: publish the views it carries, then save the reports that read them.
@@ -891,24 +972,55 @@ def install(app) -> None:  # noqa: ANN001
         replace_views = bool(body.get("replace_views"))
         who = getattr(current_user, "username", "?")
         try:
-            read = store.from_bundle(body.get("yaml") or "")
+            if body.get("zip"):
+                sent = files.from_zip(base64.b64decode(str(body["zip"])))
+            else:
+                sent = body.get("files") or {"": body.get("yaml") or ""}
+            read = files.read({str(k): str(v) for k, v in dict(sent).items()})
         except store.ContractError as exc:
             return deny(str(exc), 400)
-        if len(read["reports"]) > 200 or len(read["views"]) > 200:
-            return deny("Ce fichier est trop gros (200 rapports et 200 vues au maximum).", 400)
+        except (ValueError, TypeError):
+            return deny("Ce fichier n’est pas lisible.", 400)
+
+        # WHAT THE FILE SAYS THAT IS ALREADY SO. A folder comes back whole after one line changed in it:
+        # the rest is neither checked again nor rewritten nor logged as a change.
+        names, unchanged, differs, fresh, twice = _connection_names(), [], [], [], set()
+        for rec in read["views"]:
+            vid = f'{rec["schema_name"]}.{rec["object_name"]}'
+            if vid in twice:
+                return deny(f"La vue « {vid} » est écrite deux fois dans ces fichiers.", 400)
+            twice.add(vid)
+            known = store.get_view(vid, include_disabled=True)
+            if known and may_see_view(known) and files.same_view(rec, known, names.get(known["database_id"])):
+                unchanged.append(vid)
+            else:
+                (differs if known else fresh).append(rec)
+        kept_reports = []
+        for rec in list(read["reports"]):
+            if rec.get("slug") and rec["slug"] in twice:
+                return deny(f"Le rapport « {rec['name']} » est écrit deux fois dans ces fichiers.", 400)
+            twice.add(rec.get("slug"))
+            known = store.get_report_any(rec["slug"]) if rec.get("slug") else None
+            if replace and known and _readable(known) and files.same_report(rec, known):
+                kept_reports.append(rec["name"])
+                read["reports"].remove(rec)
+        if len(read["reports"]) > 200 or len(differs) + len(fresh) > 200:
+            return deny("Trop de changements en une fois (200 rapports et 200 vues au maximum).", 400)
 
         # THE VIEWS FIRST, THROUGH THE SAME DOOR AS THE VIEW BUTTON. `replace_views` is deliberately
         # its own tick: importing a report is a routine act, and silently rewriting the shared view it
         # reads is not — other people's reports read that view too.
-        vplan, vrefused, planned = _plan_views(read["views"], replace_views)
-        untouched = []
-        if not replace_views:
-            for item in list(vrefused):
-                if "existe déjà" in item["why"]:
-                    vrefused.remove(item)
-                    untouched.append(item["view_id"])
-                    planned.setdefault(item["view_id"], store.get_view(item["view_id"],
-                                                                      include_disabled=True) or {})
+        vplan, vrefused, planned = _plan_views(fresh + (differs if replace_views else []), replace_views, True)
+        ignored = [] if replace_views else [f'{rec["schema_name"]}.{rec["object_name"]}' for rec in differs]
+        untouched = unchanged + ignored
+        here = {vid: store.get_view(vid, include_disabled=True) for vid in untouched}
+        # who else reads a view this import rewrites: the question to ask before rewriting it
+        inside, readers = {rec.get("slug") for rec in read["reports"]}, {}
+        if differs:
+            for head in store.report_heads():
+                if head["slug"] not in inside:
+                    for vid in head["views"]:
+                        readers[vid] = readers.get(vid, 0) + 1
 
         rplan, rrefused = [], []
 
@@ -917,7 +1029,7 @@ def install(app) -> None:  # noqa: ANN001
             for b in rec["state"]["blocks"]:
                 if not b.get("view"):
                     continue
-                v = store.get_view(b["view"]) or planned.get(b["view"])
+                v = planned.get(b["view"]) or store.get_view(b["view"]) or here.get(b["view"])
                 if not v:
                     return f"« {b['title']} » : la vue « {b['view']} » n’est ni ici ni dans le fichier."
                 if not may_see_view(v):
@@ -939,7 +1051,7 @@ def install(app) -> None:  # noqa: ANN001
 
         for rec in read["reports"]:
             vid = rec["view_id"]
-            if rec["state"].get("blocks"):
+            if "blocks" in rec["state"]:
                 why = check_blocks(rec)
                 mine = store.get_report_any(rec["slug"]) if rec.get("slug") else None
                 if not why and mine and not replace:
@@ -953,7 +1065,7 @@ def install(app) -> None:  # noqa: ANN001
                               "shared": bool(mine["shared"]) if mine else False, "name": rec["name"],
                               "data": f"{len(rec['state']['blocks'])} tableaux"})
                 continue
-            view = store.get_view(vid) or (planned.get(vid) if planned.get(vid) else None)
+            view = planned.get(vid) or store.get_view(vid) or here.get(vid)
             if not view:
                 known = store.get_view(vid, include_disabled=True)
                 rrefused.append({"view_id": rec["name"], "why": (
@@ -1000,7 +1112,7 @@ def install(app) -> None:  # noqa: ANN001
                           "shared": bool(mine["shared"]) if mine else False,
                           "name": rec["name"], "data": vid})
 
-        done_views, done_reports = [], []
+        done_views, done_reports, written = [], [], []
         if not dry:
             for item in vplan:
                 try:
@@ -1017,6 +1129,9 @@ def install(app) -> None:  # noqa: ANN001
                                               tags=rec.get("tags"), by=who)
                     store.note_history(saved["slug"], who,
                                        "importé" if not item["replacing"] else "remplacé par import")
+                    store.file_report(saved["slug"], rec["state"],
+                                      **({"folder": rec["folder"]} if "folder" in rec else {}))
+                    written.append({"file": rec.get("file"), "slug": saved["slug"], "name": rec["name"]})
                     done_reports.append(saved["slug"])
                 except PermissionError as exc:
                     rrefused.append({"view_id": item["name"], "why": str(exc)})
@@ -1026,9 +1141,13 @@ def install(app) -> None:  # noqa: ANN001
             "dry_run": dry,
             "views": [{"view_id": p["view_id"], "label": p["record"]["label"],
                        "replacing": p["replacing"], "enabled": p["enabled"],
-                       "audience": p["audience"], "downgraded": p["asked"] != p["audience"]}
+                       "audience": p["audience"], "downgraded": p["asked"] != p["audience"],
+                       "file": p["file"], "readers": readers.get(p["view_id"], 0), "untested": p["untested"]}
                       for p in vplan],
             "views_untouched": untouched,
+            "views_ignored": ignored,
+            "unchanged": {"reports": len(kept_reports), "views": len(unchanged)},
+            "written": written,
             "reports": [{"name": p["name"], "data": p["data"], "replacing": p["replacing"],
                          "owner": p["owner"], "shared": p["shared"]} for p in rplan],
             "refused": vrefused + rrefused,
@@ -1060,14 +1179,14 @@ def install(app) -> None:  # noqa: ANN001
         from . import rdl
 
         body = request.get_json(silent=True) or {}
-        files, mapping = body.get("files") or [], {}
-        if not isinstance(files, list) or len(files) > 25:
+        batch, mapping = body.get("files") or [], {}
+        if not isinstance(batch, list) or len(batch) > 25:
             return deny("25 fichiers au maximum par envoi.", 400)
         for key, value in (body.get("sources") or {}).items():
             if value and sources.get_database(int(value)) is not None:
                 mapping[str(key)] = int(value)
         who, out = getattr(current_user, "username", "?"), []
-        for f in files:
+        for f in batch:
             path = str(f.get("path") or "")
             try:
                 r = rdl.parse(str(f.get("xml") or "").lstrip("\ufeff").encode("utf-8"), path)
@@ -1208,8 +1327,14 @@ def install(app) -> None:  # noqa: ANN001
         database = sources.get_database(record["database_id"])
         if database is None:
             return "Cette source n’existe plus dans Superset."
+        if _down.get(record["database_id"], 0) > time.time():
+            return UNREACHABLE
         try:
             with sources.engine_for(database) as engine:
+                if is_imported(record):             # wrapped the way a run wraps it, WITH and ORDER BY included
+                    shown = [{"name": c["name"], "agg": "none"} for c in record["columns"] if not c.get("hidden")]
+                    _execute(engine, compile_query(record, engine, shown, [], None, 1))
+                    return None
                 relation = relation_of(record, engine)
                 names = [c["name"] for c in record["columns"] if not c.get("hidden")][:25]
                 picked = ", ".join(sources.quote(engine, n) for n in names) or "*"
@@ -1223,6 +1348,10 @@ def install(app) -> None:  # noqa: ANN001
         except Exception as exc:  # noqa: BLE001
             log.warning("atelier: publish probe failed on %s.%s: %s",
                         record["schema_name"], record["object_name"], exc)
+            why = explain(exc)
+            if why in OFFLINE:
+                _down[record["database_id"]] = time.time() + DOWN_FOR
+                return why
             if "permission denied" in str(exc).lower():
                 return (f'La connexion « {database.database_name} » n’a pas le droit de lire '
                         f'{record["schema_name"]}.{record["object_name"]}. Choisissez une autre connexion.')
@@ -1525,7 +1654,7 @@ def install(app) -> None:  # noqa: ANN001
                                           sorted(views, key=lambda v: v["view_id"]))
         return _as_file(body, f"atelier-contrats-{time.strftime('%Y%m%d')}.yaml")
 
-    def _plan_views(records: list, replace: bool):
+    def _plan_views(records: list, replace: bool, offline_ok: bool = False):
         """Decide what each view contract WOULD do, writing nothing.
 
         Both importers run this and only this: the view button, and the report bundle that carries its
@@ -1595,7 +1724,7 @@ def install(app) -> None:  # noqa: ANN001
             definition = None
             if rec.get("definition_sql"):
                 try:
-                    definition = (_check_imported(rec["definition_sql"], db_id) if is_imported(rec)
+                    definition = (_check_imported(rec["definition_sql"], db_id) if is_imported({"view_id": vid})
                                   else check_definition(rec["definition_sql"], _backend_of(db_id)))
                 except Refused as exc:
                     refused.append({"view_id": vid, "why": str(exc)})
@@ -1638,13 +1767,14 @@ def install(app) -> None:  # noqa: ANN001
                 continue
             if not recipe:
                 probe = _probe(record)
-                if probe:
+                if probe and not (offline_ok and probe in OFFLINE):
                     refused.append({"view_id": vid, "why": probe})
                     continue
             planned[vid] = dict(record, view_id=vid, enabled=True)
             plan.append({"record": record, "view_id": vid, "replacing": bool(known),
                          "audience": audience, "asked": rec["audience"],
-                         "enabled": record["enabled"]})
+                         "enabled": record["enabled"], "file": rec.get("file"),
+                         "untested": probe if not recipe else None})
         return plan, refused, planned
 
     @bp.route("/api/published/import", methods=["POST"])

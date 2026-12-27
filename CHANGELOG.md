@@ -3,6 +3,24 @@
 Versions are the date a bundle was built (`sharpsight-superset-devkit-<version>.tar.gz`). Everything below was
 built and verified on a running kit before it was written down.
 
+## Not in a bundle yet — reports as files, edited in VS Code (2026-12-27)
+
+- **One YAML per report and one per view**, in folders. `tools/atelier/code.mjs` takes them out (`pull`), tries them
+  (`check`), sends them (`push`) or sends each on save (`watch`); VS Code has the four as tasks. It refuses to
+  overwrite a change made in Superset meanwhile. Guide: `docs/atelier-vscode.md`.
+- **The Rapports page** exports several reports as a zip and imports YAML files or that zip.
+- **An edited SQL is no longer skipped in silence** on import: the plan names the view, how many other reports read
+  it, and asks. What a file does not change is neither checked nor rewritten.
+- **A definition can be saved while its database is unreachable**, marked as not tried. Views that came from an RDL
+  are now checked by the RDL limits on import, not the shorter ones.
+- **Properties** has sections like a dashboard's (general, tags, access, data, history), offers Superset's own tags,
+  and edits the folder. A field left out of a save is kept.
+- **Fixed: `UNION … ORDER BY` on SQL Server.** The order stayed inside the wrapped query, which SQL Server refuses.
+  7 of the 113 imported SQL Server queries were affected.
+- **First run on the client's databases** (from .119, read only, 8 queries): Oracle 3 of 3, PERF_OCS 2 of 2, CEM 1 of
+  2 (the other had not answered when the ten-minute run ended), CNU2020 0 of 1 (the bug above, fixed after the
+  run and not yet run again). That queries run is shown; that figures equal the SSRS originals is not.
+
 ## Not in a bundle yet — SSRS reports carried into the Atelier (2026-12-26)
 
 - **« Importer des RDL » on the Rapports page** (administrators). Pick the exported folder, tie each RDL source to

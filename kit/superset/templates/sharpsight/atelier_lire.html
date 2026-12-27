@@ -40,6 +40,7 @@
 <main id="ss-atelier">
   <header class="head"><a class="b ghost icon" href="/sharpsight/atelier/rapports/" aria-label="Retour aux rapports" title="Retour aux rapports"><svg class="ic"><use href="#i-left"/></svg></a>
     <h1 id="name"></h1><span class="muted" id="where"></span><span class="grow"></span>
+    {% if may_define %}<a class="b ghost" id="yaml" href="/sharpsight/atelier/api/reports/{{ slug | urlencode }}/bundle" download><svg class="ic"><use href="#i-code"/></svg>Exporter en YAML</a>{% endif %}
     <button class="b" id="again"><svg class="ic"><use href="#i-redo"/></svg>Actualiser</button></header>
   <div id="errbox"></div>
   <div class="read"><nav class="toc" id="toc" aria-label="Tableaux du rapport"></nav><div class="sheets" id="sheets"></div></div>

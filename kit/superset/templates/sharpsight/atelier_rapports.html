@@ -24,6 +24,16 @@
   #ss-atelier .pager { display: flex; align-items: center; gap: 8px; justify-content: flex-end; padding: 10px 16px; border-top: 1px solid var(--line); }
   #ss-atelier .maps { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 8px 12px; align-items: center; max-height: 46vh; overflow: auto; }
   #ss-atelier .maps code { overflow-wrap: anywhere; font: 400 12px/1.4 var(--mono); }
+  #ss-atelier .rich details { border-top: 1px solid var(--line); }
+  #ss-atelier .rich details:first-of-type { border-top: 0; }
+  #ss-atelier .rich summary { cursor: pointer; padding: 12px 0; font: 600 14px/1.3 var(--font); }
+  #ss-atelier .rich details > .form { padding-bottom: 14px; }
+  #ss-atelier .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+  #ss-atelier .chips:focus-within { border-color: var(--primary); }
+  #ss-atelier .chips .tag { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; overflow-wrap: anywhere; }
+  #ss-atelier .chips .tag button { border: 0; background: none; padding: 0 2px; font: inherit; color: inherit; cursor: pointer; }
+  #ss-atelier .chips input { flex: 1 1 140px; min-width: 120px; border: 0; outline: 0; background: none; color: inherit; font: inherit; height: 24px; }
+  #ss-atelier .sugg { display: flex; flex-wrap: wrap; gap: 6px; max-height: 118px; overflow: auto; margin-top: 8px; }
   #ss-atelier progress { width: 100%; height: 8px; accent-color: var(--primary); }
   @media (max-width: 900px) {
     #ss-atelier .split { grid-template-columns: minmax(0, 1fr); }
@@ -36,7 +46,7 @@
     {% if may_define %}
     <button class="b ghost" id="b-exp" disabled></button>
     <button class="b ghost" id="b-imp"><svg class="ic"><use href="#i-up"/></svg>Importer</button>
-    <input type="file" id="pick" accept=".yaml,.yml,.txt" hidden>
+    <input type="file" id="pick" accept=".yaml,.yml,.zip" multiple hidden>
     {% if may_publish %}<button class="b ghost" id="b-rdl"><svg class="ic"><use href="#i-folder"/></svg>Importer des RDL</button>
     <input type="file" id="pick-rdl" webkitdirectory multiple hidden>{% endif %}
     {% endif %}
@@ -169,70 +179,84 @@
     count();
   }
 
-  // ── properties: the wording and the filing, without touching the query ────────────────────────────
-  function properties(r){
-    var html='<h2>Propriétés</h2><div class="form">'
-      +'<div style="grid-column:span 12"><label class="lab" for="p-name">Nom</label>'
-      +'<input class="in" id="p-name" maxlength="200" value="'+esc(r.name)+'"></div>'
-      +'<div style="grid-column:span 12"><label class="lab" for="p-desc">Description</label>'
-      +'<textarea class="in" id="p-desc" maxlength="400" placeholder="À quoi sert ce rapport, et pour qui.">'+esc(r.description||'')+'</textarea></div>'
-      +'<div style="grid-column:span 12"><label class="lab" for="p-tags">Étiquettes</label>'
-      +'<input class="in" id="p-tags" maxlength="400" value="'+esc((r.tags||[]).join(', '))+'" placeholder="séparées par des virgules">'
-      +'<p class="help">Les étiquettes trient et filtrent cette liste. Aucune n’est un droit d’accès : '
-      +'qui peut lire ce rapport dépend de ses données.</p></div></div>'
-      +'<h2>Suivi</h2><div class="form"><div style="grid-column:span 12">'
-      +'<p class="help">Créé par <b>'+esc(r.owner)+'</b> le '+when(r.created_at)+'.</p>'
-      +((r.history||[]).length?'<ul class="plan">'+r.history.slice().reverse().slice(0,12).map(function(h){
-          return '<li><b>'+esc(h.who)+'</b> — '+esc(h.action)+(h.detail?' · '+esc(h.detail):'')
-            +' <small class="muted">'+when(h.at)+'</small></li>';}).join('')+'</ul>'
-        :'<p class="help">Aucun changement enregistré.</p>')+'</div></div>';
-    S.askRich(html,'Enregistrer').then(function(y){
+  // ── properties: what Superset asks about a dashboard, asked about a report ──────────────────────────
+  // The tags offered are Superset's own plus the ones already on reports, so both are filed alike.
+  function properties(r,known){
+    var tags=(r.tags||[]).slice(),all={},folders={};
+    (known||[]).forEach(function(t){all[t]=1;});rows.forEach(function(x){(x.tags||[]).forEach(function(t){all[t]=1;});if(x.folder)folders[x.folder]=1;});
+    all=Object.keys(all).sort(function(a,b){return a.localeCompare(b,'fr',{numeric:true});});
+    function part(title,body,open){return '<details'+(open?' open':'')+'><summary>'+title+'</summary><div class="form"><div style="grid-column:span 12">'+body+'</div></div></details>';}
+    var team=r.reads.filter(function(v){return v.audience!=='clients';}).length,off=r.reads.filter(function(v){return !v.enabled;}).length;
+    var html='<h2>Propriétés du rapport</h2>'
+      +part('Général','<label class="lab" for="p-name">Nom</label><input class="in" id="p-name" maxlength="200" value="'+esc(r.name)+'">'
+        +'<label class="lab" for="p-desc" style="margin-top:12px">Description</label><textarea class="in" id="p-desc" maxlength="400" placeholder="À quoi sert ce rapport, et pour qui.">'+esc(r.description||'')+'</textarea>'
+        +'<label class="lab" for="p-fold" style="margin-top:12px">Dossier</label><input class="in" id="p-fold" maxlength="400" list="p-folds" value="'+esc(r.folder||'')+'" placeholder="Équipe / Sujet">'
+        +'<datalist id="p-folds">'+Object.keys(folders).sort().map(function(f){return '<option value="'+esc(f)+'">';}).join('')+'</datalist>',true)
+      +part('Étiquettes','<label class="lab" for="p-tag">Étiquettes du rapport</label><div class="chips" id="p-chips"></div><div class="sugg" id="p-sugg" aria-label="Étiquettes existantes"></div>'
+        +'<p class="help">Les mêmes étiquettes que vos tableaux de bord. Tapez-en une nouvelle puis Entrée. Aucune ne donne un droit d’accès.</p>',true)
+      +part('Accès','<p class="help">Propriétaire : <b>'+esc(r.owner)+'</b></p>'
+        +(MAY_SHARE?'<label class="chk"><input type="checkbox" id="p-share"'+(r.shared?' checked':'')+'>Partager avec ceux qui peuvent lire ces données</label>':'')
+        +'<p class="help">'+(!r.reads.length?'Ce rapport ne lit aucune donnée publiée.':off?off+(off>1?' vues sont retirées':' vue est retirée')+' : seule l’équipe peut encore l’ouvrir.'
+          :team?'Une fois partagé, il s’ouvre pour l’équipe seulement : '+team+(team>1?' de ses vues lui sont réservées.':' de ses vues lui est réservée.')
+          :'Une fois partagé, il s’ouvre pour l’équipe et pour les clients.')+'</p>')
+      +part('Données ('+r.reads.length+')',r.reads.length?'<ul class="plan">'+r.reads.map(function(v){return '<li><b>'+esc(v.label||v.view_id)+'</b>'+(v.connection?' <span class="tag">'+esc(v.connection)+'</span>':'')
+        +(v.enabled?'':' <span class="tag warn">Retirée</span>')+'<br><small class="muted"><code>'+esc(v.view_id)+'</code> · '+(v.audience==='clients'?'ouverte aux clients':'réservée à l’équipe')+'</small></li>';}).join('')+'</ul>':'<p class="help">Aucune vue.</p>')
+      +part('Suivi','<p class="help">Créé par <b>'+esc(r.owner)+'</b> le '+when(r.created_at)+'.</p>'
+        +((r.history||[]).length?'<ul class="plan">'+r.history.slice().reverse().slice(0,20).map(function(h){
+            return '<li><b>'+esc(h.who)+'</b> : '+esc(h.action)+(h.detail?' · '+esc(h.detail):'')+' <small class="muted">'+when(h.at)+'</small></li>';}).join('')+'</ul>'
+          :'<p class="help">Aucun changement enregistré.</p>'));
+    var answer=S.askRich(html,'Enregistrer');
+    function add(t){t=t.replace(/\s+/g,' ').trim();if(t&&tags.indexOf(t)<0&&tags.length<20)tags.push(t);chips('');}
+    function offer(q){var l=all.filter(function(t){return tags.indexOf(t)<0&&t.toLowerCase().indexOf(q.toLowerCase())>=0;});
+      $('p-sugg').innerHTML=l.slice(0,80).map(function(t){return '<button type="button" class="tag pick" data-add="'+esc(t)+'">'+esc(t)+'</button>';}).join('')
+        ||'<small class="muted">'+(q?'Entrée pour créer « '+esc(q)+' »':'Aucune étiquette pour l’instant.')+'</small>';}
+    function chips(q){$('p-chips').innerHTML=tags.map(function(t){return '<span class="tag">'+esc(t)+'<button type="button" data-del="'+esc(t)+'" aria-label="Retirer '+esc(t)+'">×</button></span>';}).join('')
+        +'<input id="p-tag" maxlength="250" placeholder="'+(tags.length?'':'Chercher ou créer')+'">';offer(q);
+      $('p-tag').addEventListener('input',function(){offer(this.value.trim());});
+      $('p-tag').addEventListener('keydown',function(e){
+        if((e.key==='Enter'||e.key===',')&&this.value.trim()){e.preventDefault();add(this.value);$('p-tag').focus();}
+        else if(e.key==='Backspace'&&!this.value&&tags.length){tags.pop();chips('');$('p-tag').focus();}});}
+    chips('');
+    document.querySelector('#dlg .rich').addEventListener('click',function(e){var b=e.target.closest('[data-add],[data-del]');if(!b)return;
+      if(b.dataset.add)add(b.dataset.add);else{tags=tags.filter(function(t){return t!==b.dataset.del;});chips('');}$('p-tag').focus();});
+    answer.then(function(y){
       if(!y)return;
-      var tags=$('p-tags').value.split(',').map(function(t){return t.trim();}).filter(Boolean);
-      return S.api('reports/'+encodeURIComponent(r.slug)+'/properties',
-        {body:{name:$('p-name').value.trim()||r.name,description:$('p-desc').value.trim(),tags:tags}})
-        .then(function(){S.toast('Propriétés enregistrées');return load();});
+      if($('p-tag').value.trim())add($('p-tag').value);            // typed and not confirmed: still meant
+      var share=$('p-share')?$('p-share').checked:!!r.shared,at='reports/'+encodeURIComponent(r.slug);
+      return S.api(at+'/properties',{body:{name:$('p-name').value.trim()||r.name,description:$('p-desc').value.trim(),folder:$('p-fold').value,tags:tags}})
+        .then(function(){return share===!!r.shared?null:S.api(at+'/shared',{body:{shared:share}});})
+        .then(function(){S.note('');S.toast('Propriétés enregistrées');return load();});
     }).catch(fail);
   }
 
-  // ── import: the same plan the view console shows, with the reports added ───────────────────────────
-  function importFile(file){
-    if(file.size>4*1024*1024)return S.note('err','Ce fichier dépasse 4 Mo.');
-    file.text().then(function(text){
-      return S.api('reports/import',{body:{yaml:text,dry_run:true,replace:true}}).then(function(j){
-        var rp=j.reports||[],vw=j.views||[],bad=j.refused||[],kept=j.views_untouched||[];
-        if(!rp.length&&!vw.length&&!bad.length)return S.note('err','Ce fichier ne contient ni rapport ni vue.');
-        var html='<h2>Importer '+esc(file.name)+'</h2>';
-        if(rp.length){
-          html+='<p>'+rp.length+(rp.length>1?' rapports':' rapport')+' :</p><ul class="plan">'+rp.map(function(p){
-            return '<li>'+(p.replacing?'<span class="tag warn">Remplace</span> ':'<span class="tag ok">Nouveau</span> ')
-              +'<b>'+esc(p.name)+'</b> <small class="muted">sur '+esc(p.data)+'</small>'
-              +(p.replacing?'':' <span class="tag">privé, à vous</span>')+'</li>';}).join('')+'</ul>';
-        }
-        if(vw.length){
-          html+='<p>'+vw.length+(vw.length>1?' vues seront publiées ou remplacées':' vue sera publiée ou remplacée')+' :</p>'
-            +'<ul class="plan">'+vw.map(function(p){
-              return '<li>'+(p.replacing?'<span class="tag warn">Remplace</span> ':'<span class="tag ok">Nouvelle</span> ')
-                +'<b>'+esc(p.label||p.view_id)+'</b> <code>'+esc(p.view_id)+'</code>'
-                +(p.downgraded?' <span class="tag">audience ramenée à « Équipe »</span>':'')
-                +(p.enabled===false?' <span class="tag">reste retirée</span>':'')+'</li>';}).join('')+'</ul>';
-        }
-        if(kept.length){
-          html+='<p class="muted">'+kept.length+(kept.length>1?' vues déjà présentes ne seront pas touchées':' vue déjà présente ne sera pas touchée')
-            +' : <code>'+kept.map(esc).join('</code> <code>')+'</code>.<br>'
-            +'Les rapports du fichier liront celles d’ici.</p>'
-            +'<label class="chk"><input type="checkbox" id="rv">Remplacer aussi ces vues par celles du fichier</label>';
-        }
-        if(bad.length){
-          html+='<p class="muted">'+bad.length+(bad.length>1?' éléments ne seront pas importés':' élément ne sera pas importé')+' :</p>'
-            +'<ul class="plan bad">'+bad.map(function(b){return '<li><code>'+esc(b.view_id||'?')+'</code> — '+esc(b.why)+'</li>';}).join('')+'</ul>';
-        }
-        return S.askRich(html,(rp.length||vw.length)?'Importer':null).then(function(y){
+  // ── import: YAML files, or the zip of a folder. What would change is shown before anything does ──────
+  function importFiles(list){
+    var z=list.filter(function(f){return /\.zip$/i.test(f.name);}),n=function(c,one,many){return c+' '+(c>1?many:one);};
+    if(z.length&&list.length>1)return S.note('err','Choisissez une seule archive, ou plusieurs fichiers YAML.');
+    if(list.reduce(function(a,f){return a+f.size;},0)>20*1024*1024)return S.note('err','Ces fichiers dépassent 20 Mo.');
+    (z.length?new Promise(function(ok,no){var r=new FileReader();r.onload=function(){ok({zip:r.result.split(',')[1]||''});};r.onerror=function(){no(new Error('Ce fichier n’est pas lisible.'));};r.readAsDataURL(z[0]);})
+      :Promise.all(list.map(function(f){return f.text();})).then(function(t){var o={};t.forEach(function(x,i){o[list[i].name]=x;});return {files:o};})
+    ).then(function(what){
+      return S.api('reports/import',{body:Object.assign({dry_run:true,replace:true,replace_views:true},what)}).then(function(j){
+        var rp=j.reports,bad=j.refused,made=j.views.filter(function(v){return !v.replacing;}),mod=j.views.filter(function(v){return v.replacing;}),same=j.unchanged.reports+j.unchanged.views;
+        function lst(title,items,cls){return items.length?'<p>'+title+' :</p><ul class="plan'+(cls||'')+'">'+items.join('')+'</ul>':'';}
+        function vw(v){return '<li><b>'+esc(v.label||v.view_id)+'</b> <code>'+esc(v.view_id)+'</code>'+(v.readers?' <span class="tag warn">lue par '+n(v.readers,'autre rapport','autres rapports')+'</span>':'')
+          +(v.downgraded?' <span class="tag">audience ramenée à « Équipe »</span>':'')+(v.enabled===false?' <span class="tag">reste retirée</span>':'')
+          +(v.untested?'<br><small class="muted">Requête non essayée. '+esc(v.untested)+'</small>':'')+'</li>';}
+        var html='<h2>Importer '+(list.length>1?list.length+' fichiers':esc(list[0].name))+'</h2>'
+          +lst(n(rp.length,'rapport','rapports'),rp.map(function(p){return '<li>'+(p.replacing?'<span class="tag warn">Remplace</span> ':'<span class="tag ok">Nouveau</span> ')
+            +'<b>'+esc(p.name)+'</b> <small class="muted">sur '+esc(p.data)+'</small>'+(p.replacing?'':' <span class="tag">privé, à vous</span>')+'</li>';}))
+          +lst(n(made.length,'nouvelle vue','nouvelles vues'),made.map(vw))
+          +lst(n(mod.length,'vue modifiée dans vos fichiers','vues modifiées dans vos fichiers'),mod.map(vw))
+          +(mod.length?'<label class="chk"><input type="checkbox" id="rv"'+(mod.some(function(v){return v.readers;})?'':' checked')+'>Enregistrer aussi '+(mod.length>1?'ces vues':'cette vue')+' (SQL et colonnes)</label>':'')
+          +lst(n(bad.length,'élément ne sera pas importé','éléments ne seront pas importés'),bad.map(function(b){return '<li><code>'+esc(b.view_id||'?')+'</code> : '+esc(b.why)+'</li>';}),' bad')
+          +(same?'<p class="muted">'+n(same,'élément est déjà à jour.','éléments sont déjà à jour.')+'</p>':'');
+        return S.askRich(html,(rp.length||made.length||mod.length)?'Importer':null).then(function(y){
           if(!y)return;
-          var rv=$('rv')&&$('rv').checked;
-          return S.api('reports/import',{body:{yaml:text,replace:true,replace_views:!!rv}}).then(function(done){
-            var n=(done.imported||[]).length,m=(done.imported_views||[]).length;
-            S.note('');S.toast(n+(n>1?' rapports importés':' rapport importé')+(m?', '+m+(m>1?' vues publiées':' vue publiée'):''));
+          var rv=!!($('rv')&&$('rv').checked);
+          return S.api('reports/import',{body:Object.assign({replace:true,replace_views:rv},what)}).then(function(done){
+            S.note('');S.toast(n(done.imported.length,'rapport importé','rapports importés')+(done.imported_views.length?', '+n(done.imported_views.length,'vue enregistrée','vues enregistrées'):''));
+            if(done.refused.length)S.note('err','Non importé : '+done.refused.map(function(b){return b.view_id+' ('+b.why+')';}).join(' ; '));
             return load();});
         });
       });
@@ -293,6 +317,14 @@
     }).then(load);
   }
 
+  // Several reports leave as a folder, zipped: one YAML per report and one per view, ready for an editor.
+  function zip(sel){S.toast('Préparation de '+sel.length+' rapports');
+    fetch(S.ROOT+'/api/code/files',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRFToken':S.CSRF},
+      body:JSON.stringify({reports:sel,zip:true})}).then(function(r){
+        if(!r.ok)return r.json().then(function(j){throw new Error(j.error||'L’export a échoué.');},function(){throw new Error('L’export a échoué.');});
+        return r.blob().then(function(b){var a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='rapports-'+sel.length+'.zip';
+          document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);});}).catch(fail);}
+
   // A DOWNLOAD IS A NAVIGATION, not a fetch: the browser has to be the one to save the file, and the
   // route answers with « content-disposition: attachment ». A hidden anchor keeps the page where it is.
   function grab(href){var a=document.createElement('a');a.href=href;a.download='';
@@ -306,11 +338,12 @@
     if((a=hit('data-pick'))){if(picked[a])delete picked[a];else picked[a]=1;draw();return;}
     if((a=hit('data-tag'))){$('f-tag').hidden=false;$('f-tag').value=a;draw();return;}
     if(e.target.closest('#b-exp')){var sel=Object.keys(picked);
-      if(sel.length)grab(S.ROOT+'/api/reports/bundle?slugs='+sel.map(encodeURIComponent).join(','));return;}
+      if(sel.length===1)grab(S.ROOT+'/api/reports/'+encodeURIComponent(sel[0])+'/bundle');else if(sel.length)zip(sel);return;}
     if(e.target.closest('#b-imp')){$('pick').click();return;}
     if((a=hit('data-sort'))){dir=by===a?-dir:(a==='updated_at'?-1:1);by=a;draw();return;}
     if((a=hit('data-yaml'))){grab(S.ROOT+'/api/reports/'+encodeURIComponent(a)+'/bundle');return;}
-    if((a=hit('data-prop'))){full(a).then(function(x){properties(Object.assign({},row(a),{history:x.history}));}).catch(fail);return;}
+    if((a=hit('data-prop'))){Promise.all([full(a),S.api('tags').catch(function(){return {tags:[]};})]).then(function(x){
+      properties(Object.assign({},row(a),{history:x[0].history,reads:x[0].reads||[]}),x[1].tags);}).catch(fail);return;}
     if((a=hit('data-at'))!==null){at=a;page=0;draw();return;}
     if((a=hit('data-page'))){page+=+a;draw();$('list').scrollIntoView({block:'nearest'});return;}
     if(e.target.closest('#b-rdl')){$('pick-rdl').click();return;}
@@ -322,7 +355,7 @@
     if((a=hit('data-kill'))){r=row(a);S.ask('Supprimer ce rapport ?','« '+r.name+' » sera supprimé définitivement.','Supprimer',true).then(function(y){
       if(y)S.api('reports/'+encodeURIComponent(a),{method:'DELETE'}).then(function(){S.toast('Rapport supprimé');return load();}).catch(function(e){fail(e);return load();});});}
   });
-  if($('pick'))$('pick').addEventListener('change',function(e){var f=e.target.files[0];e.target.value='';if(f)importFile(f);});
+  if($('pick'))$('pick').addEventListener('change',function(e){var l=Array.from(e.target.files);e.target.value='';if(l.length)importFiles(l);});
   function refine(){page=0;draw();}
   if($('pick-rdl'))$('pick-rdl').addEventListener('change',function(e){var l=Array.from(e.target.files);e.target.value='';if(l.length)importRdl(l);});
   $('q').addEventListener('input',refine);

@@ -11,6 +11,7 @@ so every row here can also be written out as a registry YAML (see `to_contract`)
 
 from __future__ import annotations
 
+import re
 import json
 import logging
 import time
@@ -330,6 +331,13 @@ def set_enabled(view_id: str, enabled: bool, username: str) -> None:
 CONTRACT_VERSION = 1
 
 
+def tidy_text(sql: str) -> str:
+    """SQL as a file can show it. YAML writes a block of text readably only without tabs and without spaces
+    at the ends of lines; with either, it falls back to one long quoted string nobody can edit."""
+    lines = str(sql or "").replace("\r\n", "\n").replace("\r", "\n").expandtabs(4).split("\n")
+    return "\n".join(re.sub(r"[ \u00a0\u200b\ufeff]+$", "", x).replace("\u00a0", " ").replace("\ufeff", "") for x in lines)
+
+
 class LiteralText(str):
     """A multi-line SQL body belongs in a block scalar, not in one escaped line."""
 
@@ -351,21 +359,26 @@ def _yaml():
     import yaml
 
     if _DUMPER is None:
-        class Dumper(yaml.SafeDumper):
-            def ignore_aliases(self, data):
-                return True
+        def made(base):
+            class Dumper(base):
+                def ignore_aliases(self, data):
+                    return True
 
-        Dumper.add_representer(
-            LiteralText,
-            lambda d, v: d.represent_scalar("tag:yaml.org,2002:str", str(v), style="|"),
-        )
-        _DUMPER = Dumper
+            Dumper.add_representer(
+                LiteralText,
+                lambda d, v: d.represent_scalar("tag:yaml.org,2002:str", str(v), style="|"),
+            )
+            return Dumper
+
+        # The C one is ten times faster, and gives up on a readable block as soon as it holds an emoji.
+        _DUMPER = made(getattr(yaml, "CSafeDumper", yaml.SafeDumper)), made(yaml.SafeDumper)
     return yaml, _DUMPER, LiteralText
 
 
 def _dump(doc: dict) -> str:
-    yaml, Dumper, _ = _yaml()
-    return yaml.dump(doc, Dumper=Dumper, allow_unicode=True, sort_keys=False, default_flow_style=False)
+    yaml, (fast, plain), _ = _yaml()
+    emoji = re.search("[\U00010000-\U0010ffff]", json.dumps(doc, ensure_ascii=False, default=str))
+    return yaml.dump(doc, Dumper=plain if emoji else fast, allow_unicode=True, sort_keys=False, default_flow_style=False)
 
 
 def _plain(value):
@@ -436,7 +449,7 @@ def contract_doc(view: dict, connection: str | None = None) -> dict:
         },
     }
     if sql:
-        doc["definition_sql"] = LiteralText(sql + "\n")
+        doc["definition_sql"] = LiteralText(tidy_text(sql) + "\n")
     if view.get("compose"):
         # A composition has no relation and no SQL of its own: what it IS, is the recipe. Exporting it
         # without this would produce a file that imports as a view reading nothing.
@@ -474,20 +487,21 @@ def report_doc(report: dict) -> dict:
     """One saved report as named fields. Not the stored state blob: that is an internal shape, and a
     file somebody is expected to open and edit has to say what each line means."""
     st = report.get("state") or {}
-    if st.get("blocks"):
-        return {"id": report.get("slug"), "name": report.get("name"),
+    if "blocks" in st:
+        return {"id": report.get("slug"), "name": report.get("name"), "folder": report.get("folder") or None,
                 "description": report.get("description") or None, "tags": report.get("tags") or [],
                 "blocks": [{k: v for k, v in {
                     "title": b.get("title"), "data": b.get("view"), "columns": b.get("columns"),
                     "filters": b.get("filters"), "sort": b.get("sort"), "limit": b.get("limit"),
                     "pivot": b.get("pivot"), "notes": b.get("notes"), "problem": b.get("problem"),
-                    "sql": LiteralText(b["sql"]) if b.get("sql") else None}.items() if v}
+                    "sql": LiteralText(tidy_text(b["sql"])) if b.get("sql") else None}.items() if v}
                     for b in st["blocks"]]}
     sort = st.get("sort")
     sort = sort if isinstance(sort, list) else ([sort] if sort else [])
     return {
         "id": report.get("slug"),
         "name": report.get("name"),
+        "folder": report.get("folder") or None,
         "description": report.get("description") or None,
         "tags": report.get("tags") or [],
         "data": report.get("view_id"),
@@ -513,7 +527,7 @@ def read_report_doc(doc, where: str = "") -> dict:
         raise ContractError(f"{where}attendu une section par rapport, pas {type(doc).__name__}.")
     name = " ".join(str(doc.get("name") or "").split())[:200]
     if doc.get("blocks") is not None:
-        return _read_blocks_doc(doc, name or "Rapport", where)
+        return {**_read_blocks_doc(doc, name or "Rapport", where), **_folder_of(doc)}
     view_id = str(doc.get("data") or doc.get("view") or "").strip()
     if not view_id:
         raise ContractError(f"{where}il manque « data » : le rapport ne dit pas quelles données il lit.")
@@ -546,15 +560,27 @@ def read_report_doc(doc, where: str = "") -> dict:
         "tags": clean_tags(doc.get("tags")),
         "view_id": view_id,
         "state": state,
+        **_folder_of(doc),
     }
+
+
+def clean_folder(value) -> str | None:
+    """« A / B » as the list files it. Empty means no folder."""
+    parts = [" ".join(p.split())[:80] for p in str(value or "").replace("\\", "/").split("/")]
+    return "/".join(p for p in parts if p and p not in (".", ".."))[:400] or None
+
+
+def _folder_of(doc: dict) -> dict:
+    """A file that does not mention a folder does not move the report."""
+    return {"folder": clean_folder(doc["folder"])} if "folder" in doc else {}
 
 
 def _read_blocks_doc(doc: dict, name: str, where: str) -> dict:
     """A report of several tables. Each table is read by the rules of a one-table report, so a mistake in
     the third is refused in the same words, with the table named."""
     raw = doc["blocks"]
-    if not isinstance(raw, list) or not raw or len(raw) > 200:
-        raise ContractError(f"{where}« blocks » doit être une liste de 1 à 200 tableaux.")
+    if not isinstance(raw, list) or len(raw) > 200:
+        raise ContractError(f"{where}« blocks » doit être une liste de 200 tableaux au maximum.")
     blocks = []
     for n, b in enumerate(raw, 1):
         at = f"{where}tableau {n} : "
@@ -623,6 +649,11 @@ def from_bundle(text_in: str) -> dict:
         docs = [d for d in yaml.safe_load_all(text_in or "") if d is not None]
     except yaml.YAMLError as exc:
         raise ContractError(f"Ce fichier n\u2019est pas un YAML lisible. {exc}".strip()[:300]) from exc
+    return from_docs(docs)
+
+
+def from_docs(docs: list) -> dict:
+    """The same, once the YAML is read."""
     if not docs:
         raise ContractError("Ce fichier est vide.")
 
@@ -756,7 +787,7 @@ def clean_tags(value) -> list[str]:
     permission, so nothing here decides who may read anything."""
     out = []
     for t in (value or [])[:20]:
-        label = " ".join(str(t).split())[:40]
+        label = " ".join(str(t).split())[:250]           # as long as Superset allows its own
         if label and label not in out:
             out.append(label)
     return out
@@ -845,7 +876,7 @@ def save_report(slug: str | None, name: str, owner: str, view_id: str, state: di
         "description": (description or None),
         "tags_json": json.dumps(clean_tags(tags), ensure_ascii=False),
         "by": by or owner,
-        "multi": bool((state or {}).get("blocks")), "views": json.dumps(views_of_state(state or {})),
+        "multi": "blocks" in (state or {}), "views": json.dumps(views_of_state(state or {})),
     }
     session.execute(text(f"""
         insert into {REPORTS} (slug, name, owner, view_id, state_json, description, tags_json,
@@ -866,6 +897,28 @@ def save_report(slug: str | None, name: str, owner: str, view_id: str, state: di
     note_history(slug, params["by"], "créé" if new_row else "modifié", name or None)
     log.info("atelier: %s saved report %s (%s)", params["by"], slug, view_id)
     return get_report(slug, owner) or saved
+
+
+def file_report(slug: str, state: dict, **where) -> None:
+    """What the list shows about a report besides its content: its folder when the caller names one, and
+    for several tables how many there are and how many still cannot run. A table repaired by hand stops
+    being counted as broken; one imported from SSRS keeps the trace of where it came from."""
+    session = _session()
+    if "folder" in where:
+        session.execute(text(f"update {REPORTS} set folder = :f where slug = :s"),
+                        {"f": clean_folder(where["folder"]), "s": slug})
+    blocks = (state or {}).get("blocks")
+    if blocks is not None:
+        from .rdl import status_of
+
+        raw = session.execute(text(f"select origin_json from {REPORTS} where slug = :s"), {"s": slug}).scalar()
+        origin = json.loads(raw or "null") or {"from": "fichier"}
+        origin.update(tables=len(blocks), problems=sum(1 for b in blocks if b.get("problem")))
+        if origin["from"] == "rdl":
+            origin["status"] = status_of(blocks, origin.get("notes") or [])
+        session.execute(text(f"update {REPORTS} set origin_json = :o where slug = :s"),
+                        {"o": json.dumps(origin, ensure_ascii=False), "s": slug})
+    session.commit()
 
 
 def shared_reports() -> list[dict]:

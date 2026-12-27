@@ -1,0 +1,12 @@
+{
+  "version": "2.0.0",
+  "inputs": [
+    { "id": "quoi", "type": "promptString", "description": "Nom du rapport ou du dossier à prendre (exemple : COS)" }
+  ],
+  "tasks": [
+    { "label": "Atelier : prendre des rapports", "type": "process", "command": "node", "args": ["tools/atelier/code.mjs", "pull", "${input:quoi}"], "problemMatcher": [] },
+    { "label": "Atelier : vérifier mes changements", "type": "process", "command": "node", "args": ["tools/atelier/code.mjs", "check"], "problemMatcher": [] },
+    { "label": "Atelier : envoyer mes changements", "type": "process", "command": "node", "args": ["tools/atelier/code.mjs", "push"], "problemMatcher": [], "group": { "kind": "build", "isDefault": true } },
+    { "label": "Atelier : envoyer à chaque enregistrement", "type": "process", "command": "node", "args": ["tools/atelier/code.mjs", "watch"], "isBackground": true, "problemMatcher": [] }
+  ]
+}

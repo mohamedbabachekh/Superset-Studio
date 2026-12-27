@@ -214,9 +214,14 @@ def hoist_tsql(sql: str) -> tuple[str, str, tuple]:
     if not isinstance(tree, exp.Query):
         raise Refused("Cette requête commence par une affectation (SET, DECLARE). Elle est à réécrire en un seul SELECT.")
     names = {str(s.alias_or_name).lower(): s.alias_or_name for s in tree.selects}
-    order = tree.args.get("order")
+    # In `a UNION ALL b ORDER BY x` the order belongs to the whole, and the parser files it under `b`.
+    # (An ORDER BY inside parentheses is that branch's own, and is not reached here.)
+    holder = tree
+    while holder.args.get("order") is None and isinstance(holder, exp.SetOperation):
+        holder = holder.expression
+    order = holder.args.get("order")
     lifted = []
-    if order is not None and not tree.args.get("limit") and not tree.args.get("offset"):
+    if order is not None and not holder.args.get("limit") and not holder.args.get("offset"):
         by_place = [s.alias_or_name for s in tree.selects]
         for item in order.expressions:
             key = item.this
@@ -226,7 +231,7 @@ def hoist_tsql(sql: str) -> tuple[str, str, tuple]:
                 name = names.get(str(key.name).lower()) if isinstance(key, exp.Column) else None
             if name:
                 lifted.append((name, "desc" if item.args.get("desc") else "asc"))
-        tree.set("order", None)
+        holder.set("order", None)
     with_key = "with_" if tree.args.get("with_") else "with"
     ctes = tree.args.get(with_key)
     prefix = ""
@@ -413,7 +418,8 @@ def compile_query(view: dict, engine, columns: list, filters: list, sort=None, l
         direction = "desc" if str(s.get("dir", "asc")).lower() == "desc" else "asc"
         orders.append(f"{sources.quote(engine, s['name'])} {direction}")
     if not orders and not measures:
-        orders = [f"{sources.quote(engine, n)} {d}" for n, d in own_order if n in seen]
+        # The author may sort on a column the table does not show; ungrouped, it is still there to sort on.
+        orders = [f"{sources.quote(engine, n)} {d}" for n, d in own_order if n in seen or not grouped]
     if orders:
         sql += "\norder by " + ", ".join(orders)
     elif imported and not measures:

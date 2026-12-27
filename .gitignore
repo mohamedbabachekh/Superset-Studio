@@ -51,3 +51,6 @@ __pycache__/
 
 # the filled-in copy of tools/migrate/health-119/backup-70.conf.example holds a password: never committed
 backup-70.conf
+
+# Reports taken out as files (tools/atelier/code.mjs): they hold the customer SQL.
+atelier-code/

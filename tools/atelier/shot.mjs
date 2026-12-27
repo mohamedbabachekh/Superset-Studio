@@ -344,6 +344,32 @@ try {
     ws.close(); chrome.kill(); process.exit(0);
   }
 
+  // « files » : one report as somebody editing it in VS Code meets it: read, its properties, its import plan.
+  if (STEPS === "files") {
+    const slug = process.env.SHOT_SLUG;
+    await go(BASE + "/sharpsight/atelier/lire/" + slug);
+    await until("!document.querySelector('#toc .dot.run')&&document.querySelector('#toc .dot.ok,#toc .dot.bad')", "the tables", 45000);
+    await sleep(900);
+    await say("tables", "[...document.querySelectorAll('#sheets .box')].map(b=>b.querySelector('h2').innerText+' / '+b.querySelector('.m').innerText)");
+    await shot("60-read", false);
+    await go(BASE + "/sharpsight/atelier/rapports/");
+    await until("document.querySelector('[data-prop=\"" + slug + "\"]')", "the reports list");
+    await js("document.querySelector('[data-prop=\"" + slug + "\"]').click()");
+    await until("document.querySelector('#p-sugg button')", "the properties");
+    await sleep(400); await shot("61-properties", false);
+    await js("const i=document.getElementById('p-tag');i.value='gate';i.dispatchEvent(new Event('input'));document.querySelector('#p-sugg [data-add]').click();document.querySelectorAll('#dlg details').forEach((d,n)=>d.open=n>0&&n<4)");
+    await sleep(300); await say("tags after a click", "[...document.querySelectorAll('#p-chips .tag')].map(t=>t.firstChild.data)"); await say("still open", "document.getElementById('dlg').open");
+    await shot("62-properties-more", false);
+    await js("document.querySelector('#dlg .acts button').click()");
+    await js(`(async()=>{const h={'Content-Type':'application/json','X-CSRFToken':SSA.CSRF};
+      const f=(await (await fetch(SSA.ROOT+'/api/code/files',{method:'POST',headers:h,body:JSON.stringify({reports:['${slug}']})})).json()).files;
+      const dt=new DataTransfer();f.forEach(x=>dt.items.add(new File([x.text.replace('max(date) - 6','max(date) - 3').replace('Sites les plus','Les sites les plus')],x.path.split('/').pop())));
+      const i=document.getElementById('pick');i.files=dt.files;i.dispatchEvent(new Event('change',{bubbles:true}));})();1`);
+    await until("document.querySelector('#dlg .rich ul.plan')&&document.getElementById('dlg').open", "the import plan");
+    await sleep(500); await say("plan", "document.querySelector('#dlg .rich').innerText"); await shot("63-import", false);
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
   // « yaml » drives the contract buttons on the list: export the file, then import it back and read the
   // plan the server answered with.
   if (STEPS === "yaml") {

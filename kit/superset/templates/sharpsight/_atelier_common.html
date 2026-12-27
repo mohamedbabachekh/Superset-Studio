@@ -60,7 +60,7 @@ window.SSA=(function(){
         +'<button class="b" value="0">'+(yes?'Annuler':'Fermer')+'</button>'
         +(yes?'<button class="b main" value="1">'+esc(yes)+'</button>':'')+'</div>';
       function end(v){d.removeEventListener('click',pick);d.removeEventListener('cancel',no);if(d.open)d.close();done(v);}
-      function pick(e){var b=e.target.closest('button');if(b)end(b.value==='1');}
+      function pick(e){var b=e.target.closest('.acts button');if(b)end(b.value==='1');}
       function no(){end(false);}
       d.addEventListener('click',pick);d.addEventListener('cancel',no);d.showModal();
     });
