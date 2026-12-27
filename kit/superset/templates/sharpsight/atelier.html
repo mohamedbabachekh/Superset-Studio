@@ -99,16 +99,18 @@
   var S=window.SSA,$=S.$,esc=S.esc,ic=S.ic,fmt=S.fmt;
   var AGG={none:'Détail',sum:'Somme',avg:'Moyenne',min:'Minimum',max:'Maximum',count:'Nombre',count_distinct:'Valeurs distinctes'};
   var OPS={'in':'est','nin':"n'est pas",'~':'contient','^':'commence par','=':'égal à','!=':'différent de','>':'supérieur à',
-           '>=':'au moins','<':'inférieur à','<=':'au plus','between':'entre','null':'est vide','notnull':'est renseigné'};
-  var OPSET={string:['in','nin','~','^','null','notnull'],number:['between','=','!=','>','>=','<','<=','null','notnull'],
+           '>=':'au moins','<':'inférieur à','<=':'au plus','between':'entre','top':'parmi les plus hauts','bottom':'parmi les plus bas','null':'est vide','notnull':'est renseigné'};
+  var OPSET={string:['in','nin','~','^','null','notnull'],number:['between','=','!=','>','>=','<','<=','top','bottom','null','notnull'],calc:['=','!=','~','^','null','notnull'],
              date:['between','=','>=','<=']};
   var PAGE=100;
   var VIEWS={},ORDER=[],REPORTS=[];
   var st=fresh(null),seq=0;
 
-  function fresh(view){return {view:view,cols:[],flts:[],sort:[],limit:1000,totals:true,dens:'',page:0,sel:null,sql:false,last:null,slug:null,dirty:false};}
+  function fresh(view){return {view:view,cols:[],flts:[],sort:[],limit:1000,totals:true,dens:'',page:0,sel:null,sql:false,last:null,slug:null,dirty:false,group:null,pivot:null,chart:null};}
+  function worked(c){return !!(c.formula||c.lookup);}
+  function vis(){return st.cols.filter(function(c){return !c.hidden;});}
   function view(){return VIEWS[st.view]||null;}
-  function calcOf(n){return st.cols.filter(function(c){return c.formula&&c.name===n;})[0];}
+  function calcOf(n){return st.cols.filter(function(c){return worked(c)&&c.name===n;})[0];}
   // A calculated column is a number until its rows say otherwise (a label built with SI, for instance).
   function calcKind(n){var L=st.last,at=L?(L.columns||[]).indexOf(n):-1;
     return at>=0&&L.rows.slice(0,300).some(function(r){return typeof r[at]==='string';})?'string':'number';}
@@ -194,6 +196,8 @@
     if(f.op==='null'||f.op==='notnull')return OPS[f.op];
     if(!ready(f))return 'à définir';
     v=v.map(function(x){return kind(f.name)==='number'?String(x).replace('.',','):show(f.name,x);});
+    if(f.value&&f.value.column)return OPS[f.op]+' '+lab(f.value.column);
+    if(f.op==='top'||f.op==='bottom')return 'les '+v[0]+(f.op==='top'?' plus hauts':' plus bas');
     if(f.op==='between')return v[0]+' à '+v[1];
     if(f.op==='in'||f.op==='nin')return (f.op==='nin'?'sauf ':'')+(v.length>2?v[0]+' et '+(v.length-1)+' autres':v.join(', '));
     return ({'=':'','!=':'\u2260 ','>':'> ','>=':'\u2265 ','<':'< ','<=':'\u2264 '}[f.op]!==undefined
@@ -201,15 +205,15 @@
   }
   function shelves(){
     $('cols').innerHTML=st.cols.map(function(c,i){
-      return '<span class="chip'+(st.sel===i?' sel':'')+'" draggable="true" data-chip="'+i+'"><button data-col="'+i+'" title="Régler cette colonne">'+esc(lab(c.name))
-        +(c.formula?' <i>formule</i>':c.agg&&c.agg!=='none'?' <i>'+AGG[c.agg].toLowerCase()+'</i>':'')+'</button><button class="x" data-del="'+i+'" aria-label="Retirer '+esc(lab(c.name))+'">'+ic('x')+'</button></span>';
+      return '<span class="chip'+(st.sel===i?' sel':'')+(c.hidden?' off':'')+'" draggable="true" data-chip="'+i+'"><button data-col="'+i+'" title="Régler cette colonne">'+esc(lab(c.name))
+        +(c.hidden?' <i>masquée</i>':c.lookup?' <i>recherche</i>':c.formula?' <i>formule</i>':c.agg&&c.agg!=='none'?' <i>'+AGG[c.agg].toLowerCase()+'</i>':'')+'</button><button class="x" data-del="'+i+'" aria-label="Retirer '+esc(lab(c.name))+'">'+ic('x')+'</button></span>';
     }).join('')+(st.cols.length?'<button class="b ghost small" data-calc>'+ic('plus')+'Colonne calculée</button>'
       :'<span class="hint">Cochez des colonnes à gauche, ou glissez-les ici.</span>');
     $('flts').innerHTML=st.flts.map(function(f,i){
       return '<span class="chip"><button data-fedit="'+i+'" title="Modifier ce filtre">'+esc(lab(f.name))+' <i>'+esc(filterText(f))+'</i></button>'
         +'<button class="x" data-fdel="'+i+'" aria-label="Retirer le filtre '+esc(lab(f.name))+'">'+ic('x')+'</button></span>';
     }).join('')+'<span class="menu"><button class="b ghost small" data-menu aria-expanded="false">'+ic('plus')+'Ajouter un filtre</button><span class="sheet">'
-      +(view()?view().columns:[]).filter(function(c){return !st.flts.some(function(f){return f.name===c.name;});})
+      +(view()?view().columns:[]).concat(st.cols.filter(worked)).filter(function(c){return !st.flts.some(function(f){return f.name===c.name;});})
         .map(function(c){return '<button class="it" data-fadd="'+esc(c.name)+'">'+esc(S.nice(c.label,c.name))+'</button>';}).join('')+'</span></span>';
   }
 
@@ -221,14 +225,18 @@
     h='<div class="top"><h2 class="grow">'+esc(lab(c.name))+'</h2><button class="b ghost small icon" data-close aria-label="Fermer">'+ic('x')+'</button></div><div class="body">';
     if(d.note)h+='<p class="muted">'+esc(d.note)+'</p>';
     h+='<div><label class="lab" for="p-label">Titre</label><input class="in" id="p-label" maxlength="200" value="'+esc(lab(c.name))+'"></div>';
+    if(c.lookup)h+='<div><span class="lab">Recherche dans une autre requête</span><p class="calc">'+esc((c.lookup.key?said(c.lookup.key)+' = '+c.lookup.match+' → ':'')+c.lookup.value)+'</p></div>';
     if(c.formula)h+='<div><span class="lab">Formule</span><p class="calc">'+esc(said(c.formula))+'</p><button class="b" data-calcedit="'+st.sel+'">'+ic('cog')+'Modifier la formule</button></div>';
     if((d.aggs||[]).length)h+='<div><label class="lab" for="p-agg">Calcul</label><select class="in" id="p-agg">'
-      +d.aggs.concat(['none']).map(function(a){return '<option value="'+a+'"'+((c.agg||'none')===a?' selected':'')+'>'+(a==='none'?'Aucun (valeurs détaillées)':AGG[a])+'</option>';}).join('')+'</select></div>';
+      +d.aggs.concat(['none']).map(function(a){return '<option value="'+a+'"'+((c.agg||'none')===a?' selected':'')+'>'+(a==='none'?(st.group?'Première valeur du groupe':'Aucun (valeurs détaillées)'):AGG[a])+'</option>';}).join('')+'</select></div>';
     h+='<div><span class="lab">Tri</span><div class="pair"><button class="b'+(s&&s.dir==='asc'?' on':'')+'" data-dir="asc">'+ic('up')+'Croissant</button>'
       +'<button class="b'+(s&&s.dir==='desc'?' on':'')+'" data-dir="desc">'+ic('dn')+'Décroissant</button></div></div>';
     if(d.type==='number')h+='<div><label class="lab" for="p-dec">Décimales</label><select class="in" id="p-dec">'
       +[0,1,2,3,4].map(function(n){return '<option'+(n===dec(c)?' selected':'')+'>'+n+'</option>';}).join('')+'</select></div>'
+      +'<label class="chk"><input type="checkbox" id="p-pct"'+(c.pct?' checked':'')+'>En pourcentage (0,5 devient 50 %)</label>'
       +'<label class="chk"><input type="checkbox" id="p-bar"'+(c.bar?' checked':'')+'>Barres de comparaison</label>';
+    if(c.formula)h+='<label class="chk"><input type="checkbox" id="p-zero"'+(c.zero?' checked':'')+'>Une case vide compte pour 0</label>';
+    h+='<label class="chk"><input type="checkbox" id="p-hide"'+(c.hidden?' checked':'')+'>Masquer dans le tableau (elle sert encore aux calculs, aux filtres et au tri)</label>';
     h+='<div><span class="lab">Position</span><div class="duo"><button class="b" data-move="-1"'+(st.sel===0?' disabled':'')+'>'+ic('left')+'Gauche</button>'
       +'<button class="b" data-move="1"'+(st.sel===st.cols.length-1?' disabled':'')+'>Droite'+ic('right')+'</button></div></div>'
       +'<button class="b ghost red" data-del="'+st.sel+'">'+ic('bin')+'Retirer du rapport</button></div>';
@@ -245,15 +253,18 @@
     var c=st.cols.filter(function(x){return token(x).toLowerCase()===n;})[0]||st.cols.filter(function(x){return x.name.toLowerCase()===n;})[0];
     return c?'['+c.name+']':all;});}
   var FN=[['SI(','SI(condition; valeur si vrai; valeur si faux)'],['ARRONDI(','ARRONDI(valeur; décimales)'],['ABS(','ABS(valeur) : sans le signe'],
-    ['MIN(','MIN(a; b; …) : la plus petite'],['MAX(','MAX(a; b; …) : la plus grande'],['SIVIDE(','SIVIDE(valeur; remplacement) : quand la case est vide']];
+    ['MIN(','MIN(a; b; …) : la plus petite'],['MAX(','MAX(a; b; …) : la plus grande'],['SIVIDE(','SIVIDE(valeur; remplacement) : quand la case est vide'],
+    ['SOMME(','SOMME([Colonne]) sur les lignes du groupe ; SOMME([Colonne]; TOUT) sur tout le tableau'],['MOYENNE(','MOYENNE([Colonne]) ou MOYENNE([Colonne]; TOUT)'],
+    ['MAXI(','MAXI([Colonne]; TOUT) : la plus grande de la colonne'],['MINI(','MINI([Colonne]; TOUT) : la plus petite de la colonne'],['LIGNE()','LIGNE() : le numéro de la ligne'],
+    ['TEXTE(','TEXTE([Date]; "dd/MM/yyyy") ou TEXTE([Montant]; "N2")'],['AUJOURDHUI()','AUJOURDHUI() : la date du jour']];
   function calcDialog(i){
     var was=i==null?null:st.cols[i],d=$('dlg'),others=st.cols.filter(function(c){return c!==was;});
     d.innerHTML='<div class="calcd"><h2>'+(was?'Modifier la colonne calculée':'Colonne calculée')+'</h2>'
       +'<label class="lab" for="k-name">Titre</label><input class="in" id="k-name" maxlength="200" value="'+esc(was?lab(was.name):'')+'" placeholder="Taux de coupure (%)">'
-      +'<label class="lab" for="k-f">Formule</label><textarea class="in code" id="k-f" rows="3" maxlength="1000" spellcheck="false" placeholder="[Coupures] / [Appels] * 100">'+esc(was?said(was.formula):'')+'</textarea>'
+      +'<label class="lab" for="k-f">Formule</label><textarea class="in code" id="k-f" rows="3" maxlength="4000" spellcheck="false" placeholder="[Coupures] / [Appels] * 100">'+esc(was?said(was.formula):'')+'</textarea>'
       +'<p class="kerr" id="k-err" role="alert" hidden></p>'
       +'<span class="lab">Colonnes du tableau</span><div class="picks">'+others.map(function(c){return '<button type="button" class="b small" data-ins="['+esc(token(c))+']">'+esc(lab(c.name))+'</button>';}).join('')+'</div>'
-      +'<span class="lab">Fonctions</span><div class="picks">'+FN.map(function(f){return '<button type="button" class="b small" data-ins="'+f[0]+'" title="'+esc(f[1])+'">'+f[0].slice(0,-1)+'</button>';}).join('')+'</div>'
+      +'<span class="lab">Fonctions</span><div class="picks">'+FN.map(function(f){return '<button type="button" class="b small" data-ins="'+f[0]+'" title="'+esc(f[1])+'">'+f[0].replace(/\(\)?$/,'')+'</button>';}).join('')+'</div>'
       +'<p class="help">Signes : + − * / et & pour coller des textes. Les arguments se séparent par « ; ». Exemple : SI([Débit] < 5; "Faible"; "Correct"). '
       +'Une division par zéro laisse la case vide.</p>'
       +'<div class="acts"><button type="button" class="b" data-kno>Annuler</button><button type="button" class="b main" data-kyes>'+(was?'Appliquer':'Ajouter')+'</button></div></div>';
@@ -271,7 +282,7 @@
       if(!col.formula){wrong('Écrivez une formule.',f);return;}
       var next=st.cols.slice();if(was)next[i]=col;else next.push(col);
       yes.disabled=true;
-      S.api('formula',{body:{view:st.view,columns:next}}).then(function(){end();st.cols=next;touch();redraw();})
+      S.api('formula',{body:Object.assign(state(),{columns:next})}).then(function(){end();st.cols=next;touch();redraw();})
         .catch(function(x){yes.disabled=false;wrong(x.message,f);});
     }
     d.addEventListener('click',click);d.addEventListener('cancel',end);d.showModal();(was?f:nm).focus();
@@ -291,13 +302,14 @@
     var first=fp.el.querySelector('select');if(first)first.focus();
   }
   function drawFilter(){
-    var f=st.flts[fp.i],k=kind(f.name),type=k==='number'?'text" inputmode="decimal':k==='date'?'date':'text',v=fp.value;
-    var h='<h3>'+esc(lab(f.name))+'</h3><select class="in" data-fop aria-label="Condition">'+OPSET[k].map(function(o){
+    var f=st.flts[fp.i],k=kind(f.name),type=k==='number'||fp.op==='top'||fp.op==='bottom'?'text" inputmode="decimal':k==='date'?'date':'text',v=fp.value;
+    if(f.value&&f.value.column){fp.el.innerHTML='<h3>'+esc(lab(f.name))+'</h3><p>'+esc(filterText(f))+'</p><p class="muted">Ce filtre compare deux colonnes de la même ligne.</p><div class="pair"><button class="b" data-fcancel>Fermer</button></div>';return;}
+    var h='<h3>'+esc(lab(f.name))+'</h3>'+(f.over?'<p class="muted">Garde ou retire des groupes entiers ('+esc(f.over.map(lab).join(', '))+').</p>':'')+'<select class="in" data-fop aria-label="Condition">'+OPSET[k==='string'&&calcOf(f.name)?'calc':k].map(function(o){
       return '<option value="'+o+'"'+(o===fp.op?' selected':'')+'>'+OPS[o]+'</option>';}).join('')+'</select>';
     function box(n,val,l){return '<input class="in" type="'+type+'" data-fv="'+n+'" value="'+esc(val==null?'':val)+'" aria-label="'+l+'">';}
     if(fp.op==='in'||fp.op==='nin')h+='<input class="in" type="search" data-fseek placeholder="Rechercher" aria-label="Rechercher une valeur"><div class="vals" data-vals></div>';
     else if(fp.op==='between'){v=Array.isArray(v)?v:['',''];h+='<div class="pair">'+box(0,v[0],'De')+box(1,v[1],'À')+'</div>';}
-    else if(fp.op!=='null'&&fp.op!=='notnull')h+=box(0,Array.isArray(v)?v[0]:v,'Valeur');
+    else if(fp.op!=='null'&&fp.op!=='notnull')h+=box(0,Array.isArray(v)?v[0]:v,fp.op==='top'||fp.op==='bottom'?'Combien':'Valeur');
     h+='<div class="pair"><button class="b" data-fcancel>Annuler</button><button class="b main" data-fapply>Appliquer</button></div>';
     fp.el.innerHTML=h;
     if(fp.op==='in'||fp.op==='nin'){if(!Array.isArray(fp.value))fp.value=fp.value?[fp.value]:[];loadValues('');}
@@ -318,7 +330,7 @@
       v=Array.prototype.map.call(fp.el.querySelectorAll('[data-fv]'),function(e){return kind(f.name)==='number'?e.value.replace(/[\s\u202f]/g,'').replace(',','.'):e.value;});
       if(fp.op!=='between')v=v[0];
     }
-    var draft={name:f.name,op:fp.op,value:v};
+    var draft={name:f.name,op:fp.op,value:v};if(f.over)draft.over=f.over;
     if(ready(draft))st.flts[fp.i]=draft;else st.flts.splice(fp.i,1);     // an empty filter filters nothing: drop it
     closeFilter();touch();panel();shelves();run();
   }
@@ -357,6 +369,7 @@
     S.askRich(html,null);
   }
 
+  function said1(x,c){return c.pct?fmt(x*100,c.dec==null?2:c.dec)+' %':fmt(x,dec(c));}
   function render(all){
     var L=st.last,n=L?L.rows.length:0;
     $('cut').hidden=!(L&&L.truncated);
@@ -373,21 +386,21 @@
     if(!L)return;
     if(st.sql){$('res').innerHTML='<pre>'+esc(L.sql||'')+(L.params&&Object.keys(L.params).length?'\n\n-- '+esc(JSON.stringify(L.params)):'')+'</pre>';$('foot').hidden=true;return;}
     if(!n){blank('Aucun résultat','Aucune ligne ne correspond à ces filtres.',null,'filter');return;}
-    var rows=all?L.rows:L.rows.slice(st.page*PAGE,(st.page+1)*PAGE);
-    var max=st.cols.map(function(c,j){return c.bar?L.rows.reduce(function(m,r){return Math.max(m,Math.abs(r[j])||0);},0):0;});
+    var shown=vis(),rows=all?L.rows:L.rows.slice(st.page*PAGE,(st.page+1)*PAGE);
+    var max=shown.map(function(c,j){return c.bar?L.rows.reduce(function(m,r){return Math.max(m,Math.abs(r[j])||0);},0):0;});
     var h='<table class="r '+st.dens+'"><thead><tr>';
-    st.cols.forEach(function(c,i){
-      var s=st.sort.filter(function(x){return x.name===c.name;})[0],num=kind(c.name)==='number',u=def(c.name).unit;
+    shown.forEach(function(c){
+      var i=st.cols.indexOf(c),s=st.sort.filter(function(x){return x.name===c.name;})[0],num=kind(c.name)==='number',u=def(c.name).unit;
       var sub=[c.agg&&c.agg!=='none'?AGG[c.agg].toLowerCase():'',c.agg==='count'||c.agg==='count_distinct'?'':u||''].filter(Boolean).join(', ');
       h+='<th tabindex="0" scope="col" class="'+(num?'num':'')+(st.sel===i?' sel':'')+'" data-th="'+i+'" title="Trier"'+(s?' aria-sort="'+(s.dir==='asc'?'ascending':'descending')+'"':'')+'>'
-        +esc(lab(c.name))+(sub?' <small>'+esc(sub)+'</small>':'')+(s?' '+ic(s.dir==='asc'?'up':'dn'):'')+'</th>';});
-    h+='</tr></thead><tbody>'+rows.map(function(r){return '<tr>'+st.cols.map(function(c,j){
-      var x=r[j],num=typeof x==='number',t=num?fmt(x,dec(c)):show(c.name,x);
+        +esc(L.heads&&L.heads[c.name]||lab(c.name))+(sub?' <small>'+esc(sub)+'</small>':'')+(s?' '+ic(s.dir==='asc'?'up':'dn'):'')+'</th>';});
+    h+='</tr></thead><tbody>'+rows.map(function(r){return '<tr>'+shown.map(function(c,j){
+      var x=r[j],num=typeof x==='number',t=num?said1(x,c):show(c.name,x);
       return '<td class="'+(kind(c.name)==='number'?'num':'')+(max[j]&&num?' gauge" style="--w:'+Math.round(Math.abs(x)/max[j]*100)+'%':'')+'"'+(t.length>40?' title="'+esc(t)+'"':'')+'>'+esc(t)+'</td>';}).join('')+'</tr>';}).join('')+'</tbody>';
-    if(st.totals&&L.totals){var done=false;
-      h+='<tfoot><tr>'+st.cols.map(function(c,j){var x=L.totals[j];
+    if((st.totals||shown.some(function(c){return c.total;}))&&L.totals){var done=false;
+      h+='<tfoot><tr>'+shown.map(function(c,j){var x=L.totals[j];
         if(x==null){var w=done?'':'Ensemble';done=true;return '<td>'+w+'</td>';}
-        return '<td class="num">'+esc(typeof x==='number'?fmt(x,dec(c)):show(c.name,x))+'</td>';}).join('')+'</tr></tfoot>';}
+        return '<td class="num">'+esc(typeof x==='number'?said1(x,c):show(c.name,x))+'</td>';}).join('')+'</tr></tfoot>';}
     $('res').innerHTML=h+'</table>';
     var pages=Math.ceil(n/PAGE);
     $('foot').hidden=pages<2;
@@ -397,15 +410,15 @@
   }
   function run(){
     var mine=++seq;                                  // only the latest question may draw its answer
-    if(!st.cols.length){
+    if(!vis().length){
       st.last=null;S.note('');render();$('res').classList.remove('busy');
       if(!view())blank('Aucune donnée disponible','Votre administrateur n\u2019a encore publié aucune vue.',null,'warn');
       else blank('Choisissez les colonnes du rapport','Cochez-les dans la liste de gauche. Le tableau se met à jour à chaque changement.','<button class="b main" data-do="all">'+ic('plus')+'Ajouter toutes les colonnes</button>');
       return;
     }
     $('res').classList.add('busy');if(!st.last)blank('Chargement…','',null,null);
-    S.api('run',{body:{view:st.view,columns:st.cols,filters:st.flts.filter(ready),sort:st.sort,limit:st.limit,totals:st.totals}})
-      .then(function(j){if(mine!==seq)return;$('res').classList.remove('busy');S.note('');st.last=j;st.ranAt=new Date();st.page=0;render();$('res').scrollTop=0;})
+    S.api('run',{body:state()})
+      .then(function(j){if(mine!==seq)return;$('res').classList.remove('busy');S.note('',st.hint||'');st.last=j;st.ranAt=new Date();st.page=0;render();$('res').scrollTop=0;})
       .catch(function(e){if(mine!==seq)return;$('res').classList.remove('busy');st.last=null;render();
         blank('Le tableau n\u2019a pas pu être calculé',e.message,'<button class="b" data-do="run">'+ic('redo')+'Réessayer</button>','warn');});
   }
@@ -414,6 +427,7 @@
   // ── changes ──
   // An imported query already returns the lines its author wanted: a sum added on its own would fold them.
   function usual(n){
+    if(st.group)return def(n).type==='number'?'sum':'none';
     if(String(st.view).indexOf('rdl.q_')===0&&!st.cols.some(function(c){return c.agg&&c.agg!=='none';}))return 'none';
     return (def(n).aggs||[])[0]||'none';}
   function add(name,at){
@@ -421,8 +435,10 @@
     st.cols.splice(at==null?st.cols.length:at,0,{name:name,agg:usual(name)});st.sel=null;touch();redraw();
   }
   function del(i){var c=st.cols[i];if(!c)return;
-    var user=st.cols.filter(function(x){return x.formula&&x.formula.indexOf('['+c.name+']')>=0;})[0];
-    if(user){S.toast('« '+lab(user.name)+' » utilise cette colonne. Retirez d\u2019abord ce calcul.');panel();return;}
+    var me='['+c.name+']',user=st.cols.filter(function(x){return x!==c&&[x.formula,x.total,x.head,x.lookup&&x.lookup.key].some(function(f){return f&&f.indexOf(me)>=0;});})[0];
+    var uses=user?'« '+lab(user.name)+' »':worked(c)&&st.flts.some(function(f){return f.name===c.name;})?'Un filtre':(st.group||[]).indexOf(c.name)>=0?'Le regroupement des lignes':'';
+    if(uses){S.toast(c.hidden?uses+' utilise cette colonne. Retirez-le d\u2019abord.':uses+' utilise cette colonne : elle est masquée, pas retirée.');
+      if(!c.hidden){c.hidden=true;st.sel=null;touch();redraw();}else panel();return;}
     st.cols.splice(i,1);
     st.sort=st.sort.filter(function(s){return s.name!==c.name;});st.sel=null;touch();redraw();}
   function addFilter(name){
@@ -448,7 +464,7 @@
   function url(){if(st.block)return;history.replaceState(history.state,'',S.ROOT+'/'+(st.slug?'?rapport='+encodeURIComponent(st.slug):''));}
 
   // ── saved reports ──
-  function state(){return {view:st.view,columns:st.cols,filters:st.flts.filter(ready),sort:st.sort,limit:st.limit,dens:st.dens,totals:st.totals,name:$('rname').value.trim()||'Rapport'};}
+  function state(){return {view:st.view,group:st.group,pivot:st.pivot,chart:st.chart,columns:st.cols,filters:st.flts.filter(ready),sort:st.sort,limit:st.limit,dens:st.dens,totals:st.totals,name:$('rname').value.trim()||'Rapport'};}
   function listReports(){return S.api('reports').then(function(j){REPORTS=j.reports||[];
     $('reports').innerHTML=REPORTS.slice(0,8).map(function(r){return '<div class="rep"><button class="it" data-openr="'+esc(r.slug)+'"><span class="grow"><b>'+esc(r.name)+'</b><small>'
       +esc((VIEWS[r.view_id]?S.nice(VIEWS[r.view_id].label,r.view_id):'Données retirées')+(r.mine?'':', de '+r.owner)+', modifié le '+day(r.updated_at))+'</small></span></button>'
@@ -469,13 +485,19 @@
     st.block={slug:rep.slug,at:at,report:rep.name,was:rep.updated_at};st.totals=false;
     if(b&&VIEWS[b.view]){
       var ok={};view().columns.forEach(function(c){ok[c.name]=1;});
-      st.cols=(b.columns||[]).filter(function(c){return ok[c.name]||c.formula;}).map(function(c){return Object.assign({},c);});
+      st.cols=(b.columns||[]).filter(function(c){return ok[c.name]||worked(c);}).map(function(c){return Object.assign({},c);});
       st.flts=(b.filters||[]).slice();st.sort=(b.sort||[]).slice();
+      st.group=b.group||null;st.pivot=b.pivot||null;st.chart=b.chart||null;
       st.limit=[200,1000,5000,10000].indexOf(b.limit)>=0?b.limit:10000;
     }
     $('rname').value=b?b.title:'Nouveau tableau';$('rname').setAttribute('aria-label','Titre du tableau');document.title=$('rname').value;
     redraw();
-    if(b&&b.pivot)S.note('','Ce tableau est croisé. Vous voyez ici ses lignes ; la page du rapport les présente en colonnes.');
+    function names(l){return l.map(lab).join(', ');}
+    if(b&&b.pivot&&VIEWS[b.view]){var p=b.pivot;
+      S.note('',st.hint=(b.chart?'Ce tableau est dessiné en graphique : ':'Ce tableau est croisé : ')+(p.rows.length?names(p.rows)+(b.chart?' en bas, ':' en lignes, '):'')
+        +(p.cols.length?names(p.cols)+(b.chart?' en couleurs, ':' en colonnes, '):'')+(p.values.length>3?p.values.length+' indicateurs':names(p.values))+(p.stack?' l’un sous l’autre':b.chart?' en hauteur':' dans les cases')
+        +'. Ici vous modifiez ses données à plat ; la mise en page est gardée à l’enregistrement.');}
+    else if(b&&b.chart&&VIEWS[b.view])S.note('',st.hint='Ce tableau est dessiné en graphique sur la page du rapport. Ici vous modifiez ses données ; le graphique suit.');
     else if(b&&!VIEWS[b.view])S.note('warn','La requête de ce tableau n’a pas pu être reprise. Choisissez des données publiées pour le refaire.');
   }
   function save(){
@@ -496,7 +518,7 @@
       if(!st.view){var name=j.name;st=fresh(ORDER[0]||null);url();redraw();$('rname').value='Nouveau rapport';
         S.note('warn','« '+name+' » ne peut plus être ouvert : ses données ne sont plus publiées.');return;}
       var ok={};view().columns.forEach(function(c){ok[c.name]=1;});
-      st.cols.forEach(function(c){if(c.formula)ok[c.name]=1;});
+      st.cols.forEach(function(c){if(worked(c))ok[c.name]=1;});
       function keep(c){return ok[c.name];}
       var gone=st.cols.filter(function(c){return !ok[c.name];}).map(function(c){return S.nice('',c.name);});
       st.cols=st.cols.filter(keep);st.flts=st.flts.filter(keep);st.sort=st.sort.filter(keep);st.dirty=true;
@@ -573,6 +595,9 @@
     if(t.id==='tot'){st.totals=t.checked;touch();run();return;}
     if(t.id==='tight'){st.dens=t.checked?'tight':'';touch();render();return;}
     var c=st.cols[st.sel];if(!c)return;
+    if(t.id==='p-pct'||t.id==='p-zero'||t.id==='p-hide'){var key={'p-pct':'pct','p-zero':'zero','p-hide':'hidden'}[t.id];
+      if(key==='hidden'&&t.checked&&vis().length===1){t.checked=false;S.toast('Un tableau garde au moins une colonne visible.');return;}
+      if(t.checked)c[key]=true;else delete c[key];touch();if(key==='pct')render();else redraw();return;}
     if(t.id==='p-label'){var l=t.value.trim();if(l)c.label=l;else if(!c.formula)delete c.label;touch();shelves();inspector();render();return;}
     if(t.id==='p-agg'){c.agg=t.value;delete c.dec;touch();shelves();inspector();run();}
     if(t.id==='p-dec'){c.dec=+t.value;touch();render();}

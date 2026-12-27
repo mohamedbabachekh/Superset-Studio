@@ -139,6 +139,14 @@ def _where(view: dict, engine, catalog: dict, filters: list) -> tuple[list, dict
             continue
 
         raw = flt.get("value")
+        if isinstance(raw, dict):                         # compared with another column of the same line
+            other = raw.get("column")
+            if other not in catalog:
+                raise Refused(f"Filtre sur une colonne non publiée : « {other} ».")
+            if op not in ("=", "!=", ">", ">=", "<", "<="):
+                raise Refused(f"« {op} » ne compare pas deux colonnes.")
+            where.append(f"{q} {sql_op} {sources.quote(engine, other)}")
+            continue
         values = raw if isinstance(raw, list) else [raw]
         values = [v for v in values if v is not None and str(v).strip() != ""]
         if not values:

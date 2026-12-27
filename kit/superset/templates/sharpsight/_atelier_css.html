@@ -104,6 +104,7 @@
   #ss-atelier .facets .in.sm { max-width: none; width: 100%; }
   #ss-atelier .facets[hidden] { display: none; }
   /* A shared report's own button stays lit, so a glance down the column says which ones are out there. */
+  #ss-atelier .chip.off { opacity: .62; border-style: dashed; }
   #ss-atelier .b.ghost.on { color: var(--primary); background: var(--tint); }
   /* A written definition. Monospace, because it is code, and tall enough to hold a join without
      scrolling — the commonest reason to write one instead of picking a relation. */
@@ -146,6 +147,7 @@
   /* ── messages ── */
   #ss-atelier .note { display: flex; align-items: center; gap: 9px; padding: 9px 12px; margin: 12px 20px 0; border-radius: var(--r);
     border: 1px solid; flex: none; }
+  #ss-atelier .note:not(.err):not(.warn) { background: var(--surface); border-color: var(--line); }
   #ss-atelier .note.err { color: color-mix(in srgb, var(--err) 80%, #000); background: color-mix(in srgb, var(--err) 7%, var(--surface)); border-color: color-mix(in srgb, var(--err) 30%, transparent); }
   #ss-atelier .note.warn { color: var(--warn); background: color-mix(in srgb, #F2B72D 12%, var(--surface)); border-color: color-mix(in srgb, #F2B72D 50%, transparent); }
   #ss-atelier .toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 90; background: #1D2433;

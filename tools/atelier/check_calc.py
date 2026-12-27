@@ -33,7 +33,7 @@ for formula, want in {
     "[a] / 0": None, "[a] / ([b]-4)": None, "ARRONDI([a]/3; 2)": 3.33, "arrondi(2,5)": 3, "ROUND(1234;-2)": 1200,
     "SI([a] > 5; \"Haut\"; \"Bas\")": "Haut", "IF([a]<5;1)": None, "SI([region]=\"CASA\";1;0)": 1, "[region] & \" \" & [b]": "Casa 4",
     "MIN([a];[b];7)": 4, "MAX([a];[b])": 10, "ABS(-[b])": 4, "[a] >= 10": "Oui", "[region] * 2": None,
-    "SI(ET([a]>1;[b]>1);1;0)": 1, "SI(OU([a]>99;[b]>99);1;0)": 0, "SI(NON([a]>99);1;0)": 1, "[d] & \"\"": "2026-07-27",
+    "SI(ET([a]>1;[b]>1);1;0)": 1, "SI(OU([a]>99;[b]>99);1;0)": 0, "SI(NON([a]>99);1;0)": 1, "[d] & \" !\"": "2026-07-27 !",
 }.items():
     got = calc(formula)
     ok(formula, got == want, got)
@@ -43,7 +43,7 @@ ok("figures that arrive as text", calc("[a] * 2", ["Casa", "12,5", 4, None]) == 
 
 for formula, word in {
     "  ": "Écrivez", "[a] +": "manque une valeur", "[a] [b]": "manque peut-être un signe", "SI(1, 2, 3)": "point-virgule", "[a": "crochet",
-    "\"abc": "guillemet", "SOMME([a])": "pas une fonction", "[zz]": "pas dans ce tableau", "[x]": "l’une l’autre", "ABS(1;2)": "attend",
+    "\"abc": "guillemet", "SOMMES([a])": "pas une fonction", "SOMME([a]; 2)": "TOUT", "[zz]": "pas dans ce tableau", "[x]": "l’une l’autre", "ABS(1;2)": "attend",
     "(" * 60 + "1" + ")" * 60: "imbriquées", "1+" * 600 + "1": "trop longue", "__import__(\"os\")": "", "[a].b": "", "1;2": "pas à sa place",
 }.items():
     try:

@@ -15,6 +15,8 @@ import re
 import xml.etree.ElementTree as ET
 
 from .compiler import Refused
+from .calc import worked
+from .rdl_formula import Unsaid, translate
 
 FIELD = re.compile(r"Fields!(\w+)\.Value", re.I)
 PLAIN = re.compile(r"\s*=\s*Fields!(\w+)\.Value\s*", re.I)
@@ -23,7 +25,7 @@ AGGS = {"sum": "sum", "avg": "avg", "min": "min", "max": "max", "count": "count"
         "countdistinct": "count_distinct", "first": "none", "last": "none"}
 NUMBER = re.compile(r"Double|Decimal|Int\d|Single|Byte", re.I)
 BLOCK_LIMIT = 10000
-VERSION = 2       # raised when the reading changes, so files already imported are read again
+VERSION = 3       # raised when the reading changes, so files already imported are read again
 
 
 def _tag(e) -> str:
@@ -119,120 +121,609 @@ def _view_columns(dataset) -> tuple[list, dict]:
     return cols, names
 
 
-def _groups(hierarchy) -> tuple[list, list]:
-    """(grouping fields, their header cells) from the outside in."""
-    fields, heads = [], []
-
-    def walk(member, header):
-        head = _kid(member, "TablixHeader")
-        value = _cell_value(head) if head is not None else ""
-        expressions = _all(_kid(member, "Group", "GroupExpressions"), "GroupExpression")
-        shown = FIELD.search(value or "")
-        if expressions:
-            for ge in expressions:
-                m = FIELD.search(ge.text or "")
-                pick = shown or m
-                if pick and pick.group(1) not in fields:
-                    fields.append(pick.group(1))
-                    heads.append(value)
-        for child in _kids(_kid(member, "TablixMembers"), "TablixMember"):
-            walk(child, value)
-
-    for member in _kids(_kid(hierarchy, "TablixMembers"), "TablixMember"):
-        walk(member, "")
-    return fields, heads
+def _above(e, parents: dict):
+    while (e := parents.get(e)) is not None:
+        yield e
 
 
 def _title_above(item, parents: dict) -> str:
-    """The words the author put over this table: the nearest text box above it, on the same surface."""
-    def top(e) -> float:
-        m = re.match(r"([\d.]+)\s*(cm|mm|in|pt)?", _text(e, "Top"))
-        return float(m.group(1)) * {"mm": .1, "in": 2.54, "pt": .0353}.get(m.group(2) or "cm", 1) if m else 0.0
-
-    here, best = top(item), None
+    """The words the author put over this table: the nearest text box above it, on the same surface. One that
+    sits right over the table wins over one that is off to the side."""
+    here, left = _length(_text(item, "Top")), _length(_text(item, "Left"))
+    right, best = left + (_length(_text(item, "Width")) or 1), None
     for box in _kids(parents.get(item), "Textbox"):
-        words = _cell_value(box)
-        if words and not words.startswith("=") and top(box) <= here and (best is None or top(box) >= best[0]):
-            best = (top(box), words)
+        words, top, at = _cell_value(box), _length(_text(box, "Top")), _length(_text(box, "Left"))
+        if words and not words.startswith("=") and top <= here + .05:
+            over = at < right and at + _length(_text(box, "Width")) > left
+            if best is None or (over, top) >= best[0]:
+                best = ((over, top), words)
     return " ".join(best[1].split())[:120] if best else ""
 
 
-def _block(tablix, names: dict, columns: list) -> dict:
-    """One table: which columns, in which order, under which headings, and whether it is a cross-table."""
-    notes, picked, used = [], [], set()
-    known = {c["name"]: c for c in columns}
+def _format(cell) -> dict:
+    """How the figures of a cell are written: `N2` and `#,0.00` are two decimals, `0.00%` a percentage."""
+    code = next((_text(s, "Format") for s in _all(cell, "Style") if _text(s, "Format")), "")
+    named = re.fullmatch(r"([NnFfPpCc])(\d*)", code)
+    if named:
+        return {"dec": min(int(named[2] or 2), 4)} | ({"pct": True} if named[1] in "Pp" else {})
+    first = code.split(";")[0]
+    if code.startswith("=") or not re.search(r"[0#]", first):
+        return {}
+    after = re.search(r"\.([0#]+)", first)
+    return {"dec": min(len(after[1]) if after else 0, 4)} | ({"pct": True} if re.search(r"%(?!')", first) and "'" not in first else {})
 
-    def add(field: str, agg: str = "none", label: str = "") -> str | None:
-        real = names.get(field.lower())
-        if real is None:
-            notes.append(f"La colonne « {label or field} » vient d’un champ calculé et n’est pas reprise.")
-            return None
-        if real in used:
-            return real
-        if agg != "none" and agg not in known[real]["aggs"]:
-            notes.append(f"« {label or field} » : le calcul {agg} n’est pas possible sur ce type.")
-            agg = "none"
-        used.add(real)
-        picked.append({"name": real, "agg": agg, "label": label or real})
+
+def _leaves(hierarchy) -> list[list]:
+    """For each line (or column) of the body, the members it sits under, from the outside in."""
+    out = []
+
+    def walk(member, above):
+        inner = _kids(_kid(member, "TablixMembers"), "TablixMember")
+        for m in inner:
+            walk(m, above + [member])
+        if not inner:
+            out.append(above + [member])
+
+    for member in _kids(_kid(hierarchy, "TablixMembers"), "TablixMember"):
+        walk(member, [])
+    return out
+
+
+def _group_of(member, what: str = "TablixMember") -> tuple[bool, list]:
+    """(whether this member repeats, the expressions it repeats on). It repeats on nothing for detail lines."""
+    group = _kid(member, "Group")
+    return group is not None, [(g.text or "").strip() for g in _all(_kid(group, "GroupExpressions"), "GroupExpression")]
+
+
+def _sorts_of(e) -> list[tuple]:
+    return [(_text(s, "Value"), "desc" if _text(s, "Direction") == "Descending" else "asc")
+            for s in _all(_kid(e, "SortExpressions"), "SortExpression") if _text(s, "Value")]
+
+
+def _filters_of(e) -> list[tuple]:
+    return [(_text(f, "FilterExpression"), _text(f, "Operator"), [(v.text or "").strip() for v in _all(f, "FilterValue")])
+            for f in _all(_kid(e, "Filters"), "Filter")]
+
+
+_OPS = {"Equal": "=", "NotEqual": "!=", "GreaterThan": ">", "GreaterThanOrEqual": ">=", "LessThan": "<",
+        "LessThanOrEqual": "<=", "In": "in", "Between": "between"}
+_SAME_AS = re.compile(r"\s*=\s*IIF\(\s*Fields!(\w+)\.Value\s*=\s*Fields!(\w+)\.Value\s*,\s*1\s*,\s*0\s*\)\s*", re.I)
+
+
+class _Maker:
+    """The columns of one table, gathered as its cells, filters and sorts are read."""
+
+    def __init__(self, dataset: dict, scope: dict):
+        self.names, self.made, self.scope = dataset["names"], dataset["made"], dict(scope, bring=self.bring)
+        self.known = {c["name"]: c for c in dataset["columns"]}
+        self.columns, self.notes, self.filters, self.sort = [], [], [], []
+        self.row, self.keys, self.local = True, [], False
+        self.taken = {c["name"].casefold() for c in dataset["columns"]}
+
+    def get(self, name: str) -> dict | None:
+        return next((c for c in self.columns if c["name"] == name), None)
+
+    def hide(self, real: str) -> str:
+        """A column something reads: there, and not shown unless a cell shows it too."""
+        if not self.get(real):
+            self.columns.append({"name": real, "agg": "none", "label": real, "hidden": True})
         return real
 
-    rows = [[_cell_value(c) for c in _kids(_kid(r, "TablixCells"), "TablixCell")]
-            for r in _kids(_kid(tablix, "TablixBody", "TablixRows"), "TablixRow")]
-    corner = [_cell_value(c) for r in _all(tablix, "TablixCornerRow")[-1:] for c in _kids(r, "TablixCornerCell")]
-    row_fields, _ = _groups(_kid(tablix, "TablixRowHierarchy"))
-    col_fields, _ = _groups(_kid(tablix, "TablixColumnHierarchy"))
+    def show(self, column: dict, **look) -> str:
+        """Put a column where the cell is. One that was only being read becomes visible, here."""
+        there = self.get(column["name"])
+        if there is None:
+            self.columns.append(column | look)
+        elif there.get("hidden"):
+            self.columns.remove(there)
+            self.columns.append({k: v for k, v in there.items() if k != "hidden"} | column | look)
+        return column["name"]
 
-    # The line that holds the data is the one showing the most fields as they are; a table made only of
-    # subtotals has none, and then the line with the most calculations is the data.
-    def score(cells):
-        return (sum(bool(PLAIN.fullmatch(c)) for c in cells), sum(bool(FIELD.search(c)) for c in cells))
-    data = max(range(len(rows)), key=lambda i: score(rows[i])) if rows else None
-    body = rows[data] if data is not None else []
+    def bring(self, spec: dict, refs: list) -> str:
+        """A value found in another query of the report, as a column of its own that nobody sees."""
+        same = next((c for c in self.columns if c.get("lookup") == spec), None)
+        if same:
+            return same["name"]
+        for real in refs:
+            self.hide(real)
+        name = self.free(f"Recherche {spec['dataset']}")
+        self.columns.append({"name": name, "agg": "none", "label": name, "lookup": spec, "hidden": True})
+        return name
+
+    def free(self, words: str) -> str:
+        base = " ".join(re.sub(r"[\[\]]", " ", words).split())[:70] or "Calcul"
+        name, n = base, 2
+        while name.casefold() in self.taken:
+            name, n = f"{base} {n}", n + 1
+        self.taken.add(name.casefold())
+        return name
+
+    def formula(self, source: str, label: str, row: bool, hidden: bool = False, again: bool = False, **look) -> str:
+        """A column worked out from the others. The same expression twice is the same column."""
+        said = translate(source, self.names, self.made, self.scope, row, self.keys)
+        return self.add_formula(said, label, hidden, again, **look)
+
+    def add_formula(self, said, label: str, hidden: bool, again: bool, **look) -> str:
+        same = None if again else next((c for c in self.columns if c.get("formula") == said.text and bool(c.get("hidden")) == hidden), None)
+        if same:
+            return same["name"]
+        for real in said.refs:
+            self.hide(real)
+        column = {"name": self.free(label or _named_after(said)), "agg": "none", "label": label or "", "formula": said.text}
+        column["label"] = label or column["name"]
+        self.columns.append(column | ({"zero": True} if said.zero else {}) | ({"hidden": True} if hidden else {}) | look)
+        self.tout |= said.tout
+        return column["name"]
+
+    tout = False
+
+    def cell(self, source: str, label: str, row: bool, **look) -> str | None:
+        """The column that shows what a cell shows, or None with a note saying why it is not there."""
+        plain, agg = PLAIN.fullmatch(source), AGG.fullmatch(source)
+        real = self.names.get((plain or agg).group(1 if plain else 2).lower()) if plain or agg else None
+        if real and plain:
+            there = self.get(real)
+            if there and there["agg"] != "none":
+                return self.formula(source, label or real, row, **look)
+            if not row and real not in self.keys:
+                self.local = True                                         # the first value of the group
+            return self.show({"name": real, "agg": "none", "label": label or real}, **look)
+        if real and agg:
+            how = AGGS[agg.group(1).lower()]
+            if row:                                                      # a sum over one line is that line
+                if not (there := self.get(real)) or there["agg"] == "none":
+                    if how != "count" and how != "count_distinct":
+                        return self.show({"name": real, "agg": "none", "label": label or real}, **look)
+            elif how != "none" and how in self.known[real]["aggs"] and (
+                    self.get(real) is None or self.get(real).get("hidden") or self.get(real)["agg"] == how) and real not in self.keys:
+                return self.show({"name": real, "agg": how, "label": label or real}, **look)
+        try:
+            name = self.formula(source, label, row, **look)
+        except Unsaid as why:
+            self.notes.append(f"« {label or _words_of(source) or 'sans titre'} » n’est pas repris : {why}.")
+            return None
+        self.local |= not row
+        return name
+
+    def group_filter(self, member, what: str, plain: bool) -> None:
+        """The filters of one group. On its own key, a group is kept or dropped exactly as its lines are;
+        on anything else, SSRS judges the group as a whole."""
+        keys = [g.strip().lower() for g in _group_of(member)[1]]
+        over = [k for g in _group_of(member)[1] if g and (k := self.key(g))]
+        for expression, operator, wanted in _filters_of(_kid(member, "Group")):
+            if (plain and expression.strip().lower() in keys) or not keys:
+                self.filter(expression, operator, wanted, what)
+                continue
+            at, row, held = len(self.filters), self.row, self.keys
+            self.row, self.keys, self.whole = False, over, True
+            self.filter(expression, operator, wanted, what)
+            self.row, self.keys, self.whole = row, held, False
+            for f in self.filters[at:]:
+                f["over"] = over
+                self.local = True
+
+    whole = False              # reading a filter that judges a group, not a line
+
+    def filter(self, expression: str, operator: str, values: list, what: str = "Le filtre de ce tableau") -> None:
+        """One SSRS filter: asked of the database when it is a plain comparison, worked out here otherwise."""
+        try:
+            self._filter(expression, operator, values)
+        except Unsaid as why:
+            self.notes.append(f"{what} n’est pas repris : {why}. Plus de lignes peuvent s’afficher.")
+
+    def _filter(self, expression: str, operator: str, values: list) -> None:
+        given = []
+        for v in values:
+            quoted = re.fullmatch(r'\s*=\s*(?:"([^"]*)"|(-?\d+(?:\.\d+)?))\s*', v)
+            given.append((quoted[1] if quoted[1] is not None else quoted[2]) if quoted else v)
+        plain, same = PLAIN.fullmatch(expression), _SAME_AS.fullmatch(expression)
+        real = self.names.get(plain.group(1).lower()) if plain else None
+        worked = any(v.startswith("=") for v in given)
+        if operator in ("TopN", "BottomN"):
+            if worked or not given[0].isdigit():
+                raise Unsaid("le nombre de lignes gardées est une formule")
+            name = self.hide(real) if real else self.formula(expression, "Classement", not self.whole, hidden=True)
+            self.local |= not self.row
+            self.filters.append({"name": name, "op": "top" if operator == "TopN" else "bottom", "value": int(given[0])})
+            return
+        if same and operator == "Equal" and given == ["1"] and not self.whole:
+            a, b = (self.names.get(same.group(i).lower()) for i in (1, 2))
+            if a and b:
+                self.filters.append({"name": a, "op": "=", "value": {"column": b}})
+                return
+        like = operator == "Like" and not worked and re.fullmatch(r"(\*?)([^*?#\[\]]*)(\*?)", given[0])
+        op = _OPS.get(operator) or ("~" if like and like[1] else "^" if like and like[3] else "=" if like else None)
+        if op is None:
+            raise Unsaid(f"l’opérateur {operator} n’a pas d’équivalent")
+        if like:
+            given = [like[2]]
+        if real and not worked:
+            if self.whole:
+                self.hide(real)
+            if given == [""] and op in ("=", "!="):
+                self.filters.append({"name": real, "op": "null" if op == "=" else "notnull", "value": None})
+            else:
+                self.filters.append({"name": real, "op": op, "value": given if op in ("in", "between") else given[0]})
+            return
+        if worked:
+            if op not in ("=", "!=", "<", "<=", ">", ">="):
+                raise Unsaid("ses valeurs sont des formules")
+            sign = "<>" if op == "!=" else op
+            name = self.formula(f"=({expression.strip().lstrip('=')}) {sign} ({given[0].lstrip('=')})", "Filtre", not self.whole, hidden=True)
+            self.filters.append({"name": name, "op": "=", "value": "Oui"})
+        else:
+            name = self.formula(expression, "Filtre", not self.whole, hidden=True)
+            self.filters.append({"name": name, "op": op, "value": given if op in ("in", "between") else given[0]})
+        self.local |= not self.row
+
+    def order(self, source: str, way: str, row: bool = True) -> None:
+        plain = PLAIN.fullmatch(source)
+        real = self.names.get(plain.group(1).lower()) if plain else None
+        try:
+            if real:
+                there = self.get(real)
+                if there and there["agg"] != "none":
+                    return
+                name = self.hide(real)
+                self.local |= not self.row and real not in self.keys
+            else:
+                name = self.formula(source, "Tri", row and not re.search(r"\b(sum|avg|count|min|max)\s*\(", source, re.I), hidden=True)
+                self.local |= not self.row
+        except Unsaid as why:
+            self.notes.append(f"L’ordre des lignes n’est pas repris en entier : {why}.")
+            return
+        if all(s["name"] != name for s in self.sort):
+            self.sort.append({"name": name, "dir": way})
+
+    def key(self, expression: str) -> str | None:
+        if not expression.strip("= "):                     # a group on nothing: one group, the whole table
+            return None
+        plain = PLAIN.fullmatch(expression)
+        real = self.names.get(plain.group(1).lower()) if plain else None
+        if real:
+            name = self.hide(real)
+        else:
+            try:
+                name = self.formula(expression, "Groupe", True, hidden=True)
+            except Unsaid as why:
+                self.notes.append(f"Un regroupement n’est pas repris : {why}.")
+                return None
+            self.local = True
+        if name not in self.keys:
+            self.keys.append(name)
+        return name
+
+    def done(self, pivot: dict | None) -> dict:
+        """The block. A table the database can group by itself stays one; the others group their own lines."""
+        if self.tout:              # a figure of the whole query reads the lines the filters leave out
+            for at, f in enumerate(self.filters):
+                if f.get("over") or f["op"] in ("top", "bottom") or worked(self.get(f["name"]) or {}):
+                    continue
+                name, value = self.hide(f["name"]), f["value"]
+                other = f"[{self.hide(value['column'])}]" if isinstance(value, dict) else None
+                self.columns.append({"name": (made := self.free("Filtre")), "agg": "none", "label": made, "hidden": True,
+                                     "formula": f"[{name}] = {other}" if other else f"SIVIDE([{name}]; RIEN)"})
+                self.filters[at] = {"name": made, "op": "=" if other else f["op"], "value": "Oui" if other else value}
+        if not self.row and any(c.get("total") or c.get("head") for c in self.columns):
+            self.local = True                      # they read the lines themselves, not the sums of the groups
+        block = {"columns": self.columns, "pivot": pivot, "filters": self.filters, "sort": self.sort, "notes": self.notes}
+        if not self.row and self.local:
+            block["group"] = self.keys
+        elif not self.row:                # nothing hidden may split the lines the database groups
+            block["columns"] = [c for c in self.columns if not c.get("hidden") or c["name"] in self.keys]
+            names = {c["name"] for c in block["columns"]}
+            block["sort"] = [s for s in self.sort if s["name"] in names]
+        return block
+
+
+def _total(make: _Maker, i: int, said: list, rows: list, placed: dict) -> bool:
+    """The « Total » line under a table: what each of its cells adds up, on the column above it."""
+    found = {}
+    for n, source in enumerate(said[i]):
+        if source.startswith("=") and FIELD.search(source):
+            try:
+                read = translate(source, make.names, make.made, make.scope, False, ())
+            except Unsaid:
+                return False
+            if n not in placed:
+                return False
+            for real in read.refs:
+                make.hide(real)
+            found[placed[n]] = read.text
+    for name, text in found.items():
+        make.get(name)["total"] = text
+    return True
+
+
+def _words_of(source: str) -> str:
+    """The words written in an expression, for a heading like `="S-1 " & First(…)`."""
+    return " ".join(" ".join(w for w in re.findall(r'"([^"]*)"', source) if re.search(r"[^\W\d_]{2}|\w-\d", w) and "<" not in w).split())[:60] \
+        if "&" in source and "(" in source else ""
+
+
+def _named_after(said) -> str:
+    """A heading for a cell whose author gave none."""
+    what = said.refs[0].replace("_", " ").strip() if said.refs else ""
+    if said.line:
+        return "N°"
+    if re.search(r'"D[ée]gradation"', said.text, re.I):
+        return f"Tendance {what}"
+    if re.search(r"\) ?/ ?", said.text) and " - " in said.text:
+        figure = re.search(r"\((?:PREMIER\()?\[([^\]]+)\]\)? - ", said.text)
+        return f"Évolution {figure[1].replace('_', ' ') if figure else what}"
+    return what or "Calcul"
+
+
+def _hidden(member) -> bool:
+    """Hidden by its author, with nothing on the page to bring it back."""
+    v = _kid(member, "Visibility")
+    return _text(v, "Hidden").lower() == "true" and not _text(v, "ToggleItem") if v is not None else False
+
+
+def _block(tablix, dataset: dict, scope: dict) -> dict:
+    """One table: which columns, in which order, under which headings, and whether it is a cross-table."""
+    make = _Maker(dataset, scope)
+    rows = [_kids(_kid(r, "TablixCells"), "TablixCell") for r in _kids(_kid(tablix, "TablixBody", "TablixRows"), "TablixRow")]
+    said = [[_cell_value(c) for c in r] for r in rows]
+    corner = [_cell_value(c) for r in _all(tablix, "TablixCornerRow")[-1:] for c in _kids(r, "TablixCornerCell")]
+    down, across = _leaves(_kid(tablix, "TablixRowHierarchy")), _leaves(_kid(tablix, "TablixColumnHierarchy"))
+    down += [[]] * (len(rows) - len(down))
+
+    # The line that holds the data is the one that repeats and shows the most fields as they are; a table made
+    # only of subtotals has none, and then the line with the most calculations is the data.
+    def score(i: int):
+        cells = said[i]
+        return (any(_group_of(m)[0] for m in down[i]) and any(c.startswith("=") for c in cells + [
+                    _cell_value(_kid(m, "TablixHeader")) for m in down[i] if _kid(m, "TablixHeader") is not None]),
+                sum(bool(PLAIN.fullmatch(c)) for c in cells), sum(bool(FIELD.search(c)) for c in cells))
+    data = max(range(len(rows)), key=score) if rows else None
+    path = down[data] if data is not None else []
 
     def heading(i: int) -> str:
         for r in range((data or 0) - 1, -1, -1):
-            if i < len(rows[r]) and rows[r][i] and not rows[r][i].startswith("="):
-                return " ".join(rows[r][i].split())[:120]
+            if i < len(said[r]) and said[r][i]:
+                words = said[r][i] if not said[r][i].startswith("=") else _words_of(said[r][i])
+                if words:
+                    return " ".join(words.split())[:120]
+        for m in reversed(across[i] if i < len(across) else []):
+            words = _cell_value(_kid(m, "TablixHeader")) if _kid(m, "TablixHeader") is not None else ""
+            words = _words_of(words) if words.startswith("=") else words
+            if words:
+                return " ".join(words.split())[:120]
         return ""
 
-    detail = any(_kid(m, "Group") is not None and _kid(m, "Group", "GroupExpressions") is None
-                 for m in _all(_kid(tablix, "TablixRowHierarchy"), "TablixMember"))
-    for i, f in enumerate(row_fields):
-        words = corner[i] if i < len(corner) and not corner[i].startswith("=") else ""
-        add(f, label=" ".join(words.split())[:120])
-    pivot_rows = [p["name"] for p in picked]
-    pivot_col = [r for r in (add(f) for f in col_fields) if r]
+    def heading_figure(i: int) -> str:
+        """The expression of a heading that says more than words, like `="S-1 " & First(Fields!Semaine.Value)`."""
+        for r in range((data or 0) - 1, -1, -1):
+            if i < len(said[r]) and said[r][i]:
+                return said[r][i] if said[r][i].startswith("=") and FIELD.search(said[r][i]) else ""
+        for m in reversed(across[i] if i < len(across) else []):
+            words = _cell_value(_kid(m, "TablixHeader")) if _kid(m, "TablixHeader") is not None else ""
+            if words:
+                return words if words.startswith("=") and FIELD.search(words) and not _group_of(m)[0] else ""
+        return ""
 
-    values = []
-    for i, cell in enumerate(body):
-        if not cell or not cell.startswith("="):
+    repeats = [_group_of(m) for m in path]
+    detail = any(on and not expressions for on, expressions in repeats)
+    crossing = [m for leaf in across for m in leaf if _group_of(m)[0]]
+    crossing = list(dict.fromkeys(crossing))
+    make.row = detail and not crossing
+    make.scope = dict(make.scope, group=next((_kid(m, "Group").get("Name") or "" for m in reversed(path) if _group_of(m)[0]), ""))
+
+    row_keys = [k for on, expressions in repeats for e in expressions if not make.row and (k := make.key(e))]
+    col_keys = [k for m in crossing for e in _group_of(m)[1] if (k := make.key(e))]
+
+    # the columns down the side, one per heading cell, then the body
+    sides, lead = [], 0
+    for m in path:
+        head = _kid(m, "TablixHeader")
+        if head is None:
             continue
-        label, plain, agg = heading(i), PLAIN.fullmatch(cell), AGG.fullmatch(cell)
-        found = list(dict.fromkeys(f.lower() for f in FIELD.findall(cell)))
-        if plain:
-            got = add(plain.group(1), label=label)
-        elif agg:
-            got = add(agg.group(2), "none" if detail and not col_fields else AGGS[agg.group(1).lower()], label)
-        elif len(found) == 1:
-            got = add(found[0], label=label)
-            notes.append(f"« {label or found[0]} » : la valeur est affichée sans la formule d’origine.")
+        source, words = _cell_value(head), corner[lead] if lead < len(corner) else ""
+        lead += 1
+        if source.startswith("=") and not _hidden(m):
+            got = make.cell(source, " ".join(("" if words.startswith("=") else words).split())[:120], make.row, **_format(head))
+            sides += [got] if got and got not in sides else []
+        elif not source and _group_of(m)[1] and (k := make.key(_group_of(m)[1][0])) and not make.row:
+            sides += [make.show({"name": k, "agg": "none", "label": make.get(k)["label"]})] if k not in sides else []
+    if not sides and crossing and row_keys:             # a cross-table without a heading column: its groups say which line is which
+        sides = [make.show({k: v for k, v in make.get(n).items() if k != "hidden"}) for n in row_keys]
+
+    first = list(sides)
+    values, after, picked, seen_cross, placed, fixed = [], [], list(sides), False, {}, False
+    for i, source in enumerate(said[data] if data is not None else []):
+        leaf = across[i] if i < len(across) else []
+        moving = any(_group_of(m)[0] for m in leaf)
+        seen_cross |= moving
+        if not source.startswith("="):
+            continue
+        if any(_hidden(m) for m in leaf):
+            continue
+        got = make.cell(source, heading(i), make.row, **_format(rows[data][i]))
+        if got:
+            placed[i] = got
+        if got and crossing and got in (values if not moving else after + sides[len(first):]):
+            try:                       # the same figure, once per heading and once for the whole line: two columns
+                got = make.formula(source, heading(i), False, again=True, **_format(rows[data][i]))
+            except Unsaid:
+                got = None
+        if not got or got in picked:
+            continue
+        picked.append(got)
+        if (figure := heading_figure(i)) and make.get(got):
+            try:
+                read = translate(figure, make.names, make.made, make.scope, False, ())
+                for real in read.refs:
+                    make.hide(real)
+                make.get(got)["head"] = read.text
+            except Unsaid:
+                make.notes.append(f"L’en-tête « {heading(i)} » portait aussi une valeur, qui n’est pas reprise.")
+        if got in col_keys:
+            continue
+        if crossing and not moving:
+            make.local = fixed = True                   # the same figure over the whole line: another grouping
+            (after if seen_cross else sides).append(got)
         else:
-            got = None
-            notes.append(f"La colonne calculée « {label or 'sans titre'} » n’est pas reprise.")
-        if got and got not in pivot_rows and got not in pivot_col:
             values.append(got)
 
+    # the other lines that show figures: the same records carried on, or the totals under them
+    def groups_of(i: int) -> list:
+        return [m for m in down[i] if _group_of(m)[0]]
+
+    others = [i for i in range(len(rows)) if any(FIELD.search(c) for c in said[i])
+              and (i > data or (i < data and groups_of(i)) or (i < data and any(AGG.fullmatch(c) for c in said[i])))]
+    alike = [i for i in others if len(groups_of(i)) == len(groups_of(data))]
+    lines = sorted(alike + [data]) if alike else []
+    stack = None
+    if lines and all(sum(c.startswith("=") for c in said[i]) == 1 for i in lines) and not after:
+        where = next(n for n, c in enumerate(said[data]) if c.startswith("="))
+        for got in values:                      # read again, each line under its own name
+            make.columns = [c for c in make.columns if c["name"] != got]
+        values, stack = [], heading(where) if not crossing else ""
+        for i in lines:
+            words = next((c for c in said[i] if c and not c.startswith("=")), "") or next(
+                (w for m in reversed(down[i]) if _kid(m, "TablixHeader") is not None
+                 and (w := _cell_value(_kid(m, "TablixHeader"))) and not w.startswith("=")), "")
+            n = next(n for n, c in enumerate(said[i]) if c.startswith("="))
+            got = make.cell(said[i][n], " ".join(words.split())[:120], make.row, **_format(rows[i][n]))
+            if got and got not in values and got not in sides + col_keys:
+                values.append(got)
+        picked = sides + values
+        if len(values) < 2:
+            stack = None
+    elif lines:
+        make.notes.append(f"L’original présente chaque enregistrement sur {len(lines)} lignes ; seule la plus complète est reprise.")
+    totals = [i for i in others if i not in alike]
+    if totals:
+        if len(totals) > 1 or crossing or groups_of(totals[0]) or not all(_total(make, i, said, rows, placed) for i in totals):
+            make.notes.append(f"{len(totals)} ligne(s) de total de l’original ne sont pas reprises.")
+
+    for m in path:
+        make.group_filter(m, "Le filtre d’un groupe", True)
+    for m in crossing:
+        make.group_filter(m, "Le filtre d’un groupe", not fixed)
+    for expression, operator, wanted in _filters_of(tablix):
+        make.filter(expression, operator, wanted)
+    for m in path:
+        for source, way in _sorts_of(m):
+            make.order(source, way)
+    for source, way in _sorts_of(tablix):
+        make.order(source, way)
+
+    if not picked and not any(FIELD.search(c) for r in said for c in r):
+        return {"columns": []}
     if not picked:
-        picked = [{"name": c["name"], "agg": "none", "label": c["name"]} for c in columns]
-        notes.append("Aucune colonne n’a pu être lue dans le tableau : toutes celles de la requête sont affichées.")
-        pivot_col = []
-    if any(_kid(e, "FilterExpression") is not None for e in _all(tablix, "Filter")):
-        notes.append("Le filtre posé sur ce tableau n’est pas repris : plus de lignes peuvent s’afficher.")
+        make.columns = [{"name": c["name"], "agg": "none", "label": c["name"]} for c in dataset["columns"]]
+        make.notes.append("Aucune colonne n’a pu être lue dans le tableau : toutes celles de la requête sont affichées.")
+        make.row, make.filters, make.sort, col_keys = True, [], [], []
 
     pivot = None
-    if pivot_col and values:
-        pivot = {"rows": [r for r in pivot_rows if r not in pivot_col], "cols": pivot_col, "values": values}
-    return {"columns": picked, "pivot": pivot, "notes": notes}
+    if stack is not None:
+        for k in col_keys:
+            make.show({n: v for n, v in make.get(k).items() if n != "hidden"})
+        pivot = {"rows": sides, "cols": col_keys, "values": values, "stack": True, "head": stack}
+    elif col_keys and values and sides:
+        for k in col_keys:
+            make.show({n: v for n, v in make.get(k).items() if n != "hidden"})
+        pivot = {"rows": sides, "cols": col_keys, "values": values}
+        if after:
+            pivot["side"] = after
+        orders = [(m, s) for m in crossing for s in _sorts_of(m)]
+        if any(way == "desc" or source.strip().lower() not in {g.lower() for g in _group_of(m)[1]} for m, (source, way) in orders):
+            by = []
+            for _m, (source, way) in orders:
+                plain = PLAIN.fullmatch(source)
+                real = make.names.get(plain.group(1).lower()) if plain else None
+                if not real or (make.get(real) or {}).get("agg", "none") != "none":
+                    make.notes.append("L’ordre des colonnes n’est pas repris en entier.")
+                    continue
+                if real not in make.keys:
+                    make.local = True
+                make.show({"name": real, "agg": "none", "label": real})
+                by.append({"name": real, "dir": way})
+            if by:
+                pivot["by"] = by
+    elif col_keys:
+        for k in col_keys:
+            make.show({n: v for n, v in make.get(k).items() if n != "hidden"})
+    return make.done(pivot)
+
+
+_KINDS = {"line": "line", "column": "column", "bar": "bar", "area": "area", "range": None, "scatter": "points", "polar": None}
+
+
+def _chart(item, dataset: dict, scope: dict) -> dict | None:
+    """A chart as a table of its points, plus how to draw it. None when its shape has no equivalent here."""
+    make = _Maker(dataset, scope)
+    make.row = False
+    series = [s for s in _all(_kid(item, "ChartData"), "ChartSeries") if not _hidden(s)]
+    if not series:
+        return None
+
+    def members(which: str) -> list:
+        return [m for m in _all(_kid(item, which), "ChartMember") if _group_of(m)[1]]
+    cats, sers = members("ChartCategoryHierarchy"), members("ChartSeriesHierarchy")
+    axis = [make.show({n: v for n, v in make.get(k).items() if n != "hidden"})
+            for m in cats for e in _group_of(m)[1] if (k := make.key(e))]
+    split = [k for m in sers for e in _group_of(m)[1] if (k := make.key(e)) and k not in axis]
+    for k in split:
+        make.show({n: v for n, v in make.get(k).items() if n != "hidden"})
+    labels = [_text(m, "Label") for m in _all(_kid(item, "ChartSeriesHierarchy"), "ChartMember") if not _group_of(m)[0]]
+
+    kinds, values, lines, stacked = [], [], [], False
+    for n, s in enumerate(series):
+        kind, sub = _text(s, "Type").lower() or "column", _text(s, "Subtype").lower()
+        kind = ("pie" if "pie" in sub or "doughnut" in sub or not sub else "bar") if kind == "shape" else _KINDS.get(kind)
+        if kind is None:
+            return None
+        stacked |= "stacked" in sub
+        source = next((_text(v, "Y") for v in _all(s, "ChartDataPointValues") if _text(v, "Y")), "")
+        words = labels[n] if n < len(labels) and not labels[n].startswith("=") else ""
+        got = make.cell(source, " ".join(words.split())[:120], False) if FIELD.search(source) else None
+        if got and got not in values and got not in axis + split:
+            values.append(got)
+            kinds.append(kind)
+    if not values:
+        return None
+    for m in cats + sers:
+        make.group_filter(m, "Le filtre d’un groupe de ce graphique", True)
+    for expression, operator, wanted in _filters_of(item):
+        make.filter(expression, operator, wanted, "Le filtre de ce graphique")
+    for m in cats:
+        for source, way in _sorts_of(m):
+            make.order(source, way)
+    if axis and not make.sort:
+        make.sort = [{"name": a, "dir": "asc"} for a in axis]
+    if any(_text(s, "Subtype") in ("Pyramid", "Funnel") for s in series):
+        make.notes.append("La pyramide de l’original est dessinée en barres.")
+    points = set(kinds) == {"points"}
+    kinds = ["line" if k == "points" else k for k in kinds]
+    main = next((k for k in kinds if k != "line"), "line")
+    lines = [v for v, k in zip(values, kinds) if k == "line"] if main != "line" else []
+    pivot = {"rows": axis, "cols": split, "values": values} if split and axis else None
+    block = make.done(pivot)
+    if not make.keys:
+        block["group"] = []
+    block["chart"] = {"type": main, "x": axis} | ({"stacked": True} if stacked else {}) | ({"points": True} if points else {}) | ({"lines": lines} if lines else {})
+    return block
+
+
+def _place(item, parents: dict) -> tuple:
+    """Where an item sits on the page: which body, how far down, how far across."""
+    x = y = 0.0
+    e, body = item, 0
+    while e is not None:
+        y += _length(_text(e, "Top"))
+        x += _length(_text(e, "Left"))
+        if _tag(e) == "ReportSection":
+            body = _kids(parents.get(e), "ReportSection").index(e)
+        e = parents.get(e)
+    return body, round(y, 1), x
+
+
+def _length(words: str) -> float:
+    m = re.match(r"(-?[\d.]+)\s*(cm|mm|in|pt|pc)?", words)
+    return float(m.group(1)) * {"mm": .1, "in": 2.54, "pt": .0353, "pc": .4233}.get(m.group(2) or "cm", 1) if m else 0.0
 
 
 def parse(data: bytes, path: str) -> dict:
@@ -273,43 +764,61 @@ def parse(data: bytes, path: str) -> dict:
             problem = "Le rapport ne déclare aucune colonne pour cette requête."
         datasets[d.get("Name")] = {
             "sql": tidy(sql), "columns": cols, "names": names, "problem": problem,
-            "source": where.get(_text(d, "Query", "DataSourceName"), "?"),
-            "notes": (["Le filtre posé sur ces données n’est pas repris : plus de lignes peuvent s’afficher."]
-                      if any(_kid(x, "FilterExpression") is not None for x in _all(d, "Filter")) else [])}
+            "made": {(f.get("Name") or "").lower(): _text(f, "Value") for f in _all(d, "Field") if _text(f, "Value")},
+            "filters": _filters_of(d),
+            "source": where.get(_text(d, "Query", "DataSourceName"), "?")}
 
-    blocks, shown = [], set()
-    for t in _all(root, "Tablix"):
+    blocks, shown, lost = [], set(), 0
+    items = [e for e in root.iter() if _tag(e) in ("Tablix", "Chart")]
+    items = [e for e in items if not any(_tag(p) in ("Tablix", "Chart") for p in _above(e, parents))]
+    for t in sorted(items, key=lambda e: _place(e, parents)):
         ds = _text(t, "DataSetName") or (next(iter(datasets)) if len(datasets) == 1 else "")
         d = datasets.get(ds)
         if d is None:
             continue
+        chart = _tag(t) == "Chart"
+        scope = {"dataset": ds, "datasets": {n.lower() for n in datasets},
+                 "others": {n.lower(): {"name": n, "names": x["names"], "made": x["made"]} for n, x in datasets.items()}}
+        block = None
+        if d["columns"]:
+            block = _chart(t, d, scope) if chart else _block(t, d, scope)
+        if chart and block is None:
+            lost += 1
+            if ds in shown:
+                continue
+            block = {"columns": [{"name": x["name"], "agg": "none", "label": x["name"]} for x in d["columns"]],
+                     "pivot": None, "filters": [], "sort": [], "notes": ["Le graphique d’origine est remplacé par ses données."]}
+        if block is not None and not chart and not block["columns"]:       # words or colours only: a legend, not a table
+            continue
+        block = block or {"columns": [], "pivot": None, "filters": [], "sort": [], "notes": []}
         shown.add(ds)
-        block = _block(t, d["names"], d["columns"]) if d["columns"] else {"columns": [], "pivot": None, "notes": []}
+        for f in d["filters"]:
+            block["notes"].append("Le filtre posé sur ces données n’est pas repris : plus de lignes peuvent s’afficher.")
         page = _text(t, "PageName")
-        block["title"] = (_title_above(t, parents) or ("" if page.startswith("=") else page))
+        caption = " ".join(_text(c, "Caption") for c in _all(_kid(t, "ChartTitles"), "ChartTitle")[:1]) if chart else ""
+        block["words"] = [w for w in (caption if not caption.startswith("=") and caption != "Chart Title" else "", _title_above(t, parents),
+                                      "" if page.startswith("=") else page.strip()) if w]
         block["dataset"] = ds
         blocks.append(block)
 
-    charts = _all(root, "Chart")
-    for c in charts:                    # a chart nobody tabulated: its figures at least come across
-        ds = _text(c, "DataSetName")
-        if ds in datasets and ds not in shown:
-            shown.add(ds)
-            blocks.append({"columns": [{"name": x["name"], "agg": "none", "label": x["name"]}
-                                       for x in datasets[ds]["columns"]],
-                           "pivot": None, "title": "", "dataset": ds,
-                           "notes": ["Le graphique d’origine est remplacé par ses données."]})
+    # One heading over three tables: the first keeps it, the others say what they show.
     given: dict[str, int] = {}
     for n, b in enumerate(blocks, 1):
-        d = datasets[b["dataset"]]
-        base = b["title"] or f"Tableau {n}"
-        given[base] = given.get(base, 0) + 1       # one heading over three tables: three names to tell apart
+        d, words = datasets[b["dataset"]], b.pop("words")
+        base = next((w for w in words if w not in given), "")
+        if not base:
+            figures = [c["label"] for c in b["columns"] if not c.get("hidden")
+                       and c["name"] in ((b.get("pivot") or {}).get("values") or [x["name"] for x in b["columns"] if x["agg"] != "none"])]
+            what = " · ".join(f.replace("_", " ") for f in figures[:2])
+            what = what if what and what.casefold() not in {w.casefold() for w in given} else ""
+            base = what[:120] or (f"{words[0]} · {b['dataset'].replace('_', ' ')}"[:120] if words else f"Tableau {n}")
+        given[base] = given.get(base, 0) + 1
         b["title"] = base if given[base] == 1 else f"{base} ({given[base]})"
-        b["notes"] = list(dict.fromkeys(b["notes"] + d["notes"]))
+        b["notes"] = list(dict.fromkeys(b["notes"]))
         b["problem"] = d["problem"]
     notes = []
-    if charts:
-        notes.append(f"{len(charts)} graphique(s) non repris.")
+    if lost:
+        notes.append(f"{lost} graphique(s) non repris : leur forme n’existe pas ici.")
     return {"name": name, "folder": "/".join(parts[:-1]), "path": "/".join(parts), "blocks": blocks,
             "datasets": datasets, "notes": notes,
             "slug": "rdl" + hashlib.sha256("/".join(parts).encode()).hexdigest()[:14],

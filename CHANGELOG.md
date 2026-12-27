@@ -3,6 +3,24 @@
 Versions are the date a bundle was built (`sharpsight-superset-devkit-<version>.tar.gz`). Everything below was
 built and verified on a running kit before it was written down.
 
+## Not in a bundle yet — SSRS reports shown as SSRS shows them (2026-12-27)
+
+- **Reports imported « avec écarts »: 152 → 12** of 682. The report's own formulas are translated (`atelier/rdl_formula.py`):
+  evolutions, shares of the whole, row numbers, dates and words, values looked up in another query. Filters, sort orders,
+  groups, total lines, percentages and several headings come across. 59 reports stay « à reprendre »: their
+  query expects a parameter or is built by a formula.
+- **Charts** are drawn on the report's page (line, area, column, bar; a pie becomes bars with their share) and as native
+  Excel charts in the export. « Tableau » shows the figures behind.
+- **Corrected without having been announced as a gap**: grouped tables that listed every row, crossed tables that lost a
+  heading column, sort orders.
+- **In the builder**: hide a column, percentages, « une case vide compte pour 0 », filters on a calculated column, top/bottom N,
+  and new functions. The message saying how a crossed table is laid out now stays on screen.
+- **Refused rather than wrong**: a sum over rows cut at 10,000.
+- The 12 left: five filter on a parameter the reader chooses, one pyramid is drawn as bars, six have only some of
+  their queries « à reprendre ».
+- **Not checked**: the figures on the client's databases against the SSRS originals. All 2,426 tables compile for their
+  database; the rules are checked on small data worked out by hand (`check_rdl.py`, `ecarts.mjs`).
+
 ## Not in a bundle yet — reports edited on screen, calculated columns (2026-12-27)
 
 - **« Modifier » on every table of a report**, SSRS reports included, opens the builder on that table: columns,
@@ -10,8 +28,8 @@ built and verified on a running kit before it was written down.
   else changed the report is refused instead of overwriting their work.
 - **« Colonne calculée »**: a formula over the other columns, `SI([Débit] < 5; "Faible"; "Correct")`. Worked out by the
   server on the rows as shown (`atelier/calc.py`), so Oracle, SQL Server and CEM give one answer and nothing typed
-  becomes SQL. The total line applies the formula to the totals. It sorts, exports and travels in the YAML. It cannot
-  be filtered on yet.
+  becomes SQL. The total line applies the formula to the totals. It sorts, exports and travels in the YAML. It could
+  not be filtered on yet; see above.
 - **A column's title** can be changed for one report.
 - **An SSRS report changed here is kept** when its RDL is imported again.
 - **Fixed**: saving a report from the builder erased its description and tags.

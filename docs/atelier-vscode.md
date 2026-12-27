@@ -51,3 +51,37 @@ columns:
 
 Entre crochets, le `name` d’une autre colonne du même tableau. Fonctions : `SI`, `ARRONDI`, `ABS`, `MIN`, `MAX`,
 `VIDE`, `SIVIDE`, `ET`, `OU`, `NON`, avec « ; » entre les arguments.
+
+Sur les lignes du tableau : `SOMME`, `MOYENNE`, `MINI`, `MAXI`, `NOMBRE`, `NOMBREDISTINCT`, `PREMIER`, `DERNIER`.
+Avec `; TOUT`, la fonction porte sur toutes les lignes de la requête : `[trafic] / SOMME([trafic]; TOUT)` donne la part
+du total. `LIGNE()` numérote les lignes. Texte et dates : `TEXTE([jour]; "dd/MM")`, `GAUCHE`, `DROITE`, `EXTRAIRE`,
+`REMPLACER`, `MAJUSCULE`, `AUJOURDHUI()`, `AJOUTJOURS`, `JOUR`, `MOIS`, `ANNEE`.
+
+## Affichage d’une colonne
+
+```yaml
+  - name: evolution
+    label: VAR (j/j-1)
+    formula: '([trafic] - [veille]) / [veille]'
+    decimals: 1
+    percent: true          # 0,065 s’affiche 6,5 %
+    empty_is_zero: true    # une case vide compte pour 0 dans la formule, comme dans SSRS
+    hidden: true           # la colonne sert aux calculs, aux filtres et au tri sans être affichée
+```
+
+## Tableau croisé, graphique
+
+```yaml
+    group: [zone, ville, jour]      # une ligne par valeur de ces colonnes
+    pivot:
+      rows: [zone, ville]           # à gauche
+      cols: [jour]                  # en haut
+      values: [trafic]              # dans les cases
+      side: [evolution]             # une seule fois par ligne, à droite
+    chart:
+      type: line                    # line, area, column, bar ou pie
+      x: [jour]
+```
+
+`chart` dessine le tableau sur la page du rapport et dans Excel. « Tableau » y affiche les chiffres. Un bloc `lookup`, posé par
+l’import d’un RDL, va chercher une valeur dans une autre requête du rapport : laissez-le tel quel.

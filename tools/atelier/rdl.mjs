@@ -29,6 +29,7 @@ const row = a => `<TablixRow><TablixCells>${a.map(cell).join("")}</TablixCells><
 const field = (n, t) => `<Field Name="${n}"><DataField>${n}</DataField><rd:TypeName>System.${t}</rd:TypeName></Field>`;
 const ds = (n, src, sql, fields, extra = "") => `<DataSet Name="${n}"><Query><DataSourceName>${src}</DataSourceName>${extra}<CommandText>${sql}</CommandText></Query><Fields>${fields}</Fields></DataSet>`;
 const Q1 = "select region, qoe_score, 'à 12 :00' as heure\nfrom rapports.v_qualite_region_jour -- la source\nwhere date = '2026-07-27' order by region; \n\n-- ancien filtre";
+const one = `<TablixBody><TablixRows>${row(["=Fields!x.Value"])}</TablixRows></TablixBody><TablixRowHierarchy><TablixMembers><TablixMember><Group Name="Details"/></TablixMember></TablixMembers></TablixRowHierarchy>`;
 const rdl = `<?xml version="1.0" encoding="utf-8"?><Report xmlns="http://schemas.microsoft.com/sqlserver/reporting/2016/01/reportdefinition" xmlns:rd="http://schemas.microsoft.com/SQLServer/reporting/reportdesigner">
 <DataSources><DataSource Name="a"><DataSourceReference>/TEST_PG</DataSourceReference></DataSource><DataSource Name="b"><DataSourceReference>/TEST_NULLE</DataSourceReference></DataSource></DataSources>
 <DataSets>${ds("D1", "a", Q1, field("region", "String") + field("qoe_score", "Double") + field("heure", "String"))}
@@ -36,12 +37,12 @@ ${ds("D2", "a", "select region, date, qoe_score from rapports.v_qualite_region_j
 ${ds("D3", "b", "select 1 as x", field("x", "Int32"))}
 ${ds("D4", "a", "delete from t", field("x", "Int32"))}</DataSets>
 <ReportSections><ReportSection><Body><ReportItems>${tb("Qualité par région", "0")}
-<Tablix Name="T1"><TablixBody><TablixRows>${row(["Région", "Score", "Écart"])}${row(["=Fields!region.Value", "=Fields!qoe_score.Value", "=Fields!qoe_score.Value/Fields!heure.Value"])}</TablixRows></TablixBody>
+<Tablix Name="T1"><TablixBody><TablixRows>${row(["Région", "Score", "Écart"])}${row(["=Fields!region.Value", "=Fields!qoe_score.Value", "=Code.Ecart(Fields!qoe_score.Value)"])}</TablixRows></TablixBody>
 <TablixRowHierarchy><TablixMembers><TablixMember/><TablixMember><Group Name="Details"/></TablixMember></TablixMembers></TablixRowHierarchy><DataSetName>D1</DataSetName><Top>1cm</Top></Tablix>
 ${tb("Score par jour", "5")}<Tablix Name="T2"><TablixBody><TablixRows>${row(["=Sum(Fields!qoe_score.Value)"])}</TablixRows></TablixBody>
 <TablixColumnHierarchy><TablixMembers><TablixMember><Group Name="J"><GroupExpressions><GroupExpression>=Fields!date.Value</GroupExpression></GroupExpressions></Group><TablixHeader><CellContents>${tb("=Fields!date.Value")}</CellContents></TablixHeader></TablixMember></TablixMembers></TablixColumnHierarchy>
 <TablixRowHierarchy><TablixMembers><TablixMember><Group Name="R"><GroupExpressions><GroupExpression>=Fields!region.Value</GroupExpression></GroupExpressions></Group><TablixHeader><CellContents>${tb("=Fields!region.Value")}</CellContents></TablixHeader></TablixMember></TablixMembers></TablixRowHierarchy><DataSetName>D2</DataSetName><Top>6cm</Top></Tablix>
-<Tablix Name="T3"><DataSetName>D3</DataSetName><Top>9cm</Top></Tablix><Tablix Name="T4"><DataSetName>D4</DataSetName><Top>10cm</Top></Tablix>
+<Tablix Name="T3">${one}<DataSetName>D3</DataSetName><Top>9cm</Top></Tablix><Tablix Name="T4">${one}<DataSetName>D4</DataSetName><Top>10cm</Top></Tablix>
 </ReportItems></Body></ReportSection></ReportSections></Report>`;
 const pub = (await A.get("/api/published")).j;
 const db = (pub.views || pub.published).find(v => (v.view_id || v.id) === "rapports.v_qualite_region_jour").database_id;

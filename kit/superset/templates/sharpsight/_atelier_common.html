@@ -35,7 +35,7 @@ window.SSA=(function(){
         if(!r.ok)throw new Error(j.error||j.message||'La demande a \u00e9chou\u00e9.');return j;});
     },function(){throw new Error('Connexion au serveur impossible. V\u00e9rifiez votre r\u00e9seau.');});
   }
-  function note(kind,m){$('errbox').innerHTML=m?'<div class="note '+kind+'" role="alert">'+ic('warn')+'<span>'+esc(m)+'</span></div>':'';}
+  function note(kind,m){$('errbox').innerHTML=m?'<div class="note '+kind+'" role="'+(kind?'alert':'status')+'">'+(kind?ic('warn'):'')+'<span>'+esc(m)+'</span></div>':'';}
   var tt=null;
   function toast(m){var t=$('toast');t.textContent=m;t.classList.add('on');clearTimeout(tt);
     tt=setTimeout(function(){t.classList.remove('on');},2400);}

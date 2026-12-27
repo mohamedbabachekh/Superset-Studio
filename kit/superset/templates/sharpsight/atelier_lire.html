@@ -26,6 +26,7 @@
   #ss-atelier .bb { max-height: 480px; overflow: auto; }
   #ss-atelier .bb table.l th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
   #ss-atelier .bb table.l td { padding: 6px 16px; white-space: nowrap; }
+  #ss-atelier .bb tfoot td { font-weight: 600; border-top: 2px solid var(--border); position: sticky; bottom: 0; background: var(--surface); }
   #ss-atelier .bb .msg { padding: 24px 16px; color: var(--muted); }
   #ss-atelier .bb .msg.bad { color: var(--err); }
   #ss-atelier .bn { padding: 8px 16px; border-top: 1px solid var(--line); font-size: 12px; color: var(--warn); }
@@ -49,14 +50,14 @@
   <dialog id="dlg"></dialog><div class="toast" id="toast" role="status"></div>
 </main>
 {% include "sharpsight/_atelier_common.html" %}
+{% include "sharpsight/_atelier_chart.html" %}
 <script nonce="{{ macros.get_nonce() }}">
 (function(){
   "use strict";
   var S=window.SSA,$=S.$,esc=S.esc,ic=S.ic,SLUG={{ slug | tojson }},MAY_DEFINE={{ 'true' if may_define else 'false' }};
   var AT_ONCE=2,PAGE=200,blocks=[],got=[],queue=[],busy=0,answers={},eye=null,round=0,rep={};
 
-  function ask(b){return {view:b.view,columns:b.columns.map(function(c){return c.formula?{name:c.name,label:c.label,formula:c.formula}:{name:c.name,agg:c.agg,label:c.label};}),
-    filters:b.filters||[],sort:b.sort||[],limit:b.limit||10000};}
+  function ask(b){return {view:b.view,columns:b.columns,filters:b.filters||[],sort:b.sort||[],limit:b.limit||10000,group:b.group,pivot:b.pivot};}
   function dot(i,k){var d=document.querySelector('#toc [data-go="'+i+'"] .dot');if(d)d.className='dot '+k;}
   function body(i){return document.querySelector('#b'+i+' .bb');}
   function meta(i,t){var m=document.querySelector('#b'+i+' .m');if(m)m.textContent=t;}
@@ -75,43 +76,62 @@
     }).then(function(){if(mine===round)busy--;next();});
   }
 
-  // A cross-table is laid out here from the long rows the query returned.
-  function cross(b,j){
-    var at={};b.columns.forEach(function(c,n){at[c.name]=n;});
-    var lab={};b.columns.forEach(function(c){lab[c.name]=c.label||c.name;});
-    var p=b.pivot,cols=[],seen={},lines=[],by={};
-    j.rows.forEach(function(r){
+  // A cross-table is laid out here from the long rows the query returned. `src` says which column of the
+  // table each heading comes from (or each line, when there is one figure per line).
+  function rank(x,y){if(x===y)return 0;if(x==null||y==null)return x==null?1:-1;
+    return typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y),'fr',{numeric:true});}
+  function cross(b,C,j){
+    var at={},lab={};C.forEach(function(c,n){at[c.name]=n;lab[c.name]=title(c,j);});
+    var p=b.pivot,side=p.side||[],sorts=p.by||[],cols=[],seen={},lines=[],by={};
+    j.rows.forEach(function(r,n){
       var ck=p.cols.map(function(c){return r[at[c]];}),cs=JSON.stringify(ck);
-      if(!seen[cs]){seen[cs]=1;cols.push({k:cs,v:ck});}
-      var rk=p.rows.map(function(c){return r[at[c]];}),rs=JSON.stringify(rk);
-      if(!by[rs]){by[rs]={head:rk,cell:{}};lines.push(by[rs]);}
+      if(!seen[cs]){seen[cs]=1;cols.push({k:cs,v:ck,by:sorts.map(function(s){return r[at[s.name]];})});}
+      var rk=p.rows.map(function(c){return r[at[c]];}),rs=JSON.stringify(rk)+(p.stack&&!p.cols.length?n:'');
+      if(!by[rs]){by[rs]={head:rk,cell:{},end:side.map(function(c){return r[at[c]];})};lines.push(by[rs]);}
       if(!by[rs].cell[cs])by[rs].cell[cs]=p.values.map(function(c){return r[at[c]];});
     });
-    cols.sort(function(a,c){for(var n=0;n<a.v.length;n++){var x=a.v[n],y=c.v[n];if(x===y)continue;
-      return typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y),'fr',{numeric:true});}return 0;});
-    var heads=p.rows.map(function(c){return lab[c];});
-    cols.forEach(function(c){p.values.forEach(function(v){heads.push(c.v.map(show).join(' · ')+(p.values.length>1?' · '+lab[v]:''));});});
-    return {heads:heads,rows:lines.map(function(l){var out=l.head.slice();
-      cols.forEach(function(c){var v=l.cell[c.k];p.values.forEach(function(_,n){out.push(v?v[n]:null);});});return out;})};
+    cols.sort(function(a,c){var n,d;
+      for(n=0;n<sorts.length;n++){d=rank(a.by[n],c.by[n])*(sorts[n].dir==='desc'?-1:1);if(d)return d;}
+      for(n=0;n<a.v.length;n++){d=rank(a.v[n],c.v[n]);if(d)return d;}return 0;});
+    var heads=p.rows.map(function(c){return lab[c];}),src=p.rows.map(function(c){return at[c];}),rows=[];
+    function over(c){return c.v.map(function(x){return show(x);}).join(' · ');}
+    if(p.stack){
+      heads.push('Indicateur');cols.forEach(function(c){heads.push(over(c)||p.head||'Valeur');});src=[];
+      lines.forEach(function(l){p.values.forEach(function(v,n){src.push(at[v]);
+        rows.push(l.head.concat([lab[v]],cols.map(function(c){var x=l.cell[c.k];return x?x[n]:null;})));});});
+      return {heads:heads,rows:rows,src:src,stack:true};
+    }
+    cols.forEach(function(c){p.values.forEach(function(v){heads.push(over(c)+(p.values.length>1?' · '+lab[v]:''));src.push(at[v]);});});
+    side.forEach(function(c){heads.push(lab[c]);src.push(at[c]);});
+    return {heads:heads,src:src,rows:lines.map(function(l){var out=l.head.slice();
+      cols.forEach(function(c){var v=l.cell[c.k];p.values.forEach(function(_,n){out.push(v?v[n]:null);});});return out.concat(l.end);})};
   }
+  function title(c,j){return j.heads&&j.heads[c.name]||c.label||c.name;}
   function show(v,dec){
     if(v===null||v===undefined)return '';
     if(typeof v==='number')return S.fmt(v,dec===undefined?(Number.isInteger(v)?0:2):dec);
     var d=/^(\d{4})-(\d\d)-(\d\d)(?:T(\d\d):(\d\d):\d\d)?$/.exec(v);
     return d?d[3]+'/'+d[2]+'/'+d[1]+(d[4]&&d[4]+d[5]!=='0000'?' '+d[4]+':'+d[5]:''):String(v);
   }
+  function figure(v,c,dec){return c.pct?S.fmt(v*100,c.dec==null?2:c.dec)+' %':S.fmt(v,c.dec!=null?c.dec:dec);}
   function draw(i){
     var b=blocks[i],g=got[i],j=g.j;
     if(!j.rows.length){body(i).innerHTML='<div class="msg">Aucune ligne pour cette période.</div>';return;}
-    var t=g.t=g.t||(b.pivot?cross(b,j):{heads:b.columns.map(function(c){return c.label||c.name;}),rows:j.rows});
+    var C=b.columns.filter(function(c){return !c.hidden;});
+    var t=g.t=g.t||(b.pivot?cross(b,C,j):{heads:C.map(function(c){return title(c,j);}),rows:j.rows,src:C.map(function(_,n){return n;})});
+    if(b.chart&&!g.table){
+      body(i).innerHTML='<div class="chart"></div>';
+      S.chart(body(i).firstChild,t,b.chart,b.pivot?b.pivot.rows.length:(b.chart.x||[]).length,C,function(v,c){return figure(v,c,Number.isInteger(v)?0:2);},show);
+      return;
+    }
     var num=t.heads.map(function(_,n){return t.rows.some(function(r){return typeof r[n]==='number';});});
     // one column, one number of decimals
-    var dec=num.map(function(is,n){var c=b.pivot?null:b.columns[n];
-      if(c&&c.dec!=null)return c.dec;return is&&t.rows.some(function(r){return typeof r[n]==='number'&&!Number.isInteger(r[n]);})?2:0;});
+    var dec=num.map(function(is,n){return is&&t.rows.some(function(r){return typeof r[n]==='number'&&!Number.isInteger(r[n]);})?2:0;});
     var left=t.rows.length-g.shown;
+    function cell(v,n,l){return '<td'+(num[n]?' class="num"':'')+'>'+esc(typeof v==='number'?figure(v,C[t.stack?t.src[l]:t.src[n]]||{},dec[n]):show(v))+'</td>';}
     body(i).innerHTML='<table class="l"><thead><tr>'+t.heads.map(function(h,n){return '<th'+(num[n]?' class="num"':'')+'>'+esc(h)+'</th>';}).join('')
-      +'</tr></thead><tbody>'+t.rows.slice(0,g.shown).map(function(r){return '<tr>'+r.map(function(v,n){
-        return '<td'+(num[n]?' class="num"':'')+'>'+esc(show(v,dec[n]))+'</td>';}).join('')+'</tr>';}).join('')+'</tbody></table>'
+      +'</tr></thead><tbody>'+t.rows.slice(0,g.shown).map(function(r,l){return '<tr>'+r.map(function(v,n){return cell(v,n,l);}).join('')+'</tr>';}).join('')+'</tbody>'
+      +(j.totals&&!b.pivot?'<tfoot><tr>'+j.totals.map(function(v,n){return v==null&&!n?'<td>Total</td>':cell(v,n,0);}).join('')+'</tr></tfoot>':'')+'</table>'
       +(left>0?'<div class="msg"><button class="b small" data-more="'+i+'">Afficher '+S.fmt(Math.min(left,PAGE))+' lignes de plus</button> sur '+S.fmt(left)+' restantes</div>':'')
       +(j.truncated?'<div class="msg">Limité aux '+S.fmt(j.rows.length)+' premières lignes.</div>':'');
   }
@@ -125,6 +145,7 @@
         +(rep.may_change&&blocks.length>1?'<button class="b ghost small icon" data-mv="'+i+'" data-to="'+(i-1)+'" aria-label="Monter" title="Monter"'+(i?'':' disabled')+'>'+ic('up')+'</button>'
           +'<button class="b ghost small icon" data-mv="'+i+'" data-to="'+(i+1)+'" aria-label="Descendre" title="Descendre"'+(i<blocks.length-1?'':' disabled')+'>'+ic('dn')+'</button>'
           +'<button class="b ghost small icon" data-rm="'+i+'" aria-label="Retirer ce tableau" title="Retirer ce tableau">'+ic('bin')+'</button>':'')
+        +(b.chart?'<button class="b ghost small" data-tab="'+i+'">'+ic('sheet')+'<span>Tableau</span></button>':'')
         +(b.sql?'<button class="b ghost small icon" data-sql="'+i+'" aria-label="Voir la requête" title="Voir la requête">'+ic('code')+'</button>':'')
         +(b.exportable&&!b.problem?'<button class="b ghost small" data-xlsx="'+i+'">'+ic('down')+'Excel</button>':'')+'</div>'
         +'<div class="bb">'+(b.problem?'<div class="msg bad">'+esc(b.problem)+'</div>':'<div class="msg">En attente</div>')+'</div>'
@@ -158,6 +179,8 @@
       .then(function(y){if(y)change({action:'delete',at:i});});return;}
     if((i=hit('data-go'))!==null){$('b'+i).scrollIntoView({block:'start'});return;}
     if((i=hit('data-retry'))!==null){got[i]=null;want(i);return;}
+    if((i=hit('data-tab'))!==null){var g=got[i];if(!g||!g.j)return;g.table=!g.table;
+      document.querySelector('[data-tab="'+i+'"] span').textContent=g.table?'Graphique':'Tableau';draw(i);return;}
     if((i=hit('data-more'))!==null){got[i].shown+=PAGE;draw(i);return;}
     if((i=hit('data-sql'))!==null){S.askRich('<h2>'+esc(blocks[i].title)+'</h2><pre class="sql">'+esc(blocks[i].sql)+'</pre>',null);return;}
     if((i=hit('data-xlsx'))!==null){S.download('xlsx',Object.assign(ask(blocks[i]),{name:rep.name+' - '+blocks[i].title}));}

@@ -342,7 +342,10 @@ def put_imported_report(slug: str, name: str, who: str, state: dict, folder: str
 def views_of_state(state: dict) -> list[str]:
     """Every view a report reads, in the order of its tables."""
     if state.get("blocks"):
-        return list(dict.fromkeys(b["view"] for b in state["blocks"] if b.get("view")))
+        found = [b["view"] for b in state["blocks"] if b.get("view")]
+        found += [c["lookup"]["view"] for b in state["blocks"] for c in b.get("columns") or []
+                  if isinstance(c.get("lookup"), dict) and c["lookup"].get("view")]
+        return list(dict.fromkeys(found))
     return [state["view"]] if state.get("view") else []
 
 
@@ -611,27 +614,63 @@ def _doc_column(c: dict) -> dict:
         out["label"] = c["label"]
     if c.get("formula"):
         out["formula"] = c["formula"]
+    elif c.get("lookup"):
+        out["lookup"] = c["lookup"]
     else:
         out["agg"] = c.get("agg") or "none"
+    for key in ("total", "head"):
+        if c.get(key):
+            out[key] = c[key]
     if c.get("dec") is not None:
         out["decimals"] = c["dec"]
-    if c.get("bar"):
-        out["bars"] = True
+    for key, said in _MARKS.items():
+        if c.get(key):
+            out[said] = True
     return out
 
 
+#: what a column can be marked with: here → in a file
+_MARKS = {"bar": "bars", "pct": "percent", "hidden": "hidden", "zero": "empty_is_zero"}
+
+
 def _read_column(c: dict) -> dict:
-    out = {"name": str(c.get("name")), "agg": "none" if c.get("formula") else str(c.get("agg") or "none")}
+    out = {"name": str(c.get("name")), "agg": "none" if c.get("formula") or c.get("lookup") else str(c.get("agg") or "none")}
     if c.get("label"):
         out["label"] = " ".join(str(c["label"]).split())[:200]
     if c.get("formula"):
         out["formula"] = str(c["formula"])
+    elif isinstance(c.get("lookup"), dict):
+        out["lookup"] = {k: str(c["lookup"][k]) for k in ("view", "key", "match", "value") if c["lookup"].get(k)}
+    for key in ("total", "head"):
+        if c.get(key):
+            out[key] = str(c[key])
     if isinstance(c.get("decimals"), int):
         out["dec"] = max(0, min(c["decimals"], 4))
-    if c.get("bars") is True:
-        out["bar"] = True
+    for key, said in _MARKS.items():
+        if c.get(said) is True and (key != "zero" or c.get("formula")):
+            out[key] = True
     return out
 
+
+def _read_pivot(pivot: dict, names) -> dict:
+    """The layout of a cross-table, on the columns the table still has."""
+    out = {k: [str(n) for n in pivot.get(k) or [] if n in names] for k in ("rows", "cols", "values")}
+    side = [str(n) for n in pivot.get("side") or [] if n in names]                    # after the crossed part, once per line
+    by = [{"name": str(s["name"]), "dir": "desc" if s.get("dir") == "desc" else "asc"}   # the order of the headings
+          for s in pivot.get("by") or [] if isinstance(s, dict) and s.get("name") in names]
+    stack = {"stack": True, "head": str(pivot.get("head") or "")} if pivot.get("stack") else {}       # one figure per line
+    return out | ({"side": side} if side else {}) | ({"by": by} if by else {}) | stack
+
+
+CHARTS = ("line", "area", "column", "bar", "pie")
+
+
+def _read_chart(chart, names) -> dict | None:
+    if not isinstance(chart, dict) or chart.get("type") not in CHARTS:
+        return None
+    lines = [str(n) for n in chart.get("lines") or [] if n in names]                  # drawn as lines over the columns
+    axis = [str(n) for n in chart.get("x") or [] if n in names]
+    return {"type": chart["type"], "x": axis} | ({"points": True} if chart.get("points") else {}) | ({"stacked": True} if chart.get("stacked") else {}) | ({"lines": lines} if lines else {})
 
 def fit_block(old: dict, state: dict, title: str, view: dict) -> dict:
     """One table of a report, as the builder left it. What the builder does not show is kept: the layout
@@ -639,27 +678,32 @@ def fit_block(old: dict, state: dict, title: str, view: dict) -> dict:
     kinds = {c["name"]: c for c in view.get("columns") or []}
     columns = []
     for c in state.get("columns") or []:
-        c = _read_column(dict(c, decimals=c.get("dec"), bars=c.get("bar")))
+        c = _read_column(dict(c, decimals=c.get("dec"), **{said: c.get(key) for key, said in _MARKS.items()}))
         c.setdefault("label", (kinds.get(c["name"]) or {}).get("label") or c["name"])
         columns.append(c)
     names, before = [c["name"] for c in columns], {c.get("name") for c in old.get("columns") or []}
     pivot = old.get("pivot") if old.get("view") == state.get("view") else None
     if pivot:
-        pivot = {k: [n for n in pivot.get(k) or [] if n in names] for k in ("rows", "cols", "values")}
+        pivot = _read_pivot(pivot, names)
         for c in columns:
-            if c["name"] not in before:
+            if c["name"] not in before and not c.get("hidden"):
                 figure = c.get("formula") or c["agg"] != "none" or (kinds.get(c["name"]) or {}).get("type") == "number"
                 pivot["values" if figure else "rows"].append(c["name"])
-        if not all(pivot.values()):
+        if not pivot["values"] or not (pivot.get("stack") or (pivot["rows"] and pivot["cols"])):
             pivot = None                   # nothing left to cross: the table is shown as lines
+    group = state.get("group") if isinstance(state.get("group"), list) else None
+    extra = {} if group is None else {"group": [g for g in group if g in names]}
+    chart = _read_chart(state.get("chart"), names)
+    if chart:
+        extra["chart"] = chart
     made = [f"« {c['label']} »" for c in columns if c.get("formula")]
     notes = [n for n in old.get("notes") or [] if not (" calculé" in n and any(m in n for m in made))]
     return {"title": title or old.get("title") or "Tableau", "view": state.get("view"), "columns": columns,
             "filters": _plain([{"name": f.get("name"), "op": f.get("op"), "value": f.get("value")}
-                               for f in state.get("filters") or [] if f.get("name")]),
+                               | ({"over": f["over"]} if f.get("over") else {}) for f in state.get("filters") or [] if f.get("name")]),
             "sort": [{"name": s["name"], "dir": "desc" if s.get("dir") == "desc" else "asc"}
                      for s in state.get("sort") or [] if s.get("name") in names],
-            "limit": int(state.get("limit") or 10000), "pivot": pivot, "notes": notes, "problem": None}
+            "limit": int(state.get("limit") or 10000), "pivot": pivot, **extra, "notes": notes, "problem": None}
 
 
 def change_blocks(slug: str, blocks: list, by: str, was: str, said: str) -> str | None:
@@ -689,8 +733,8 @@ def report_doc(report: dict) -> dict:
                 "blocks": [{k: v for k, v in {
                     "title": b.get("title"), "data": b.get("view"), "columns": [_doc_column(c) for c in b.get("columns") or []],
                     "filters": b.get("filters"), "sort": b.get("sort"), "limit": b.get("limit"),
-                    "pivot": b.get("pivot"), "notes": b.get("notes"), "problem": b.get("problem"),
-                    "sql": LiteralText(tidy_text(b["sql"])) if b.get("sql") else None}.items() if v}
+                    "group": b.get("group"), "pivot": b.get("pivot"), "chart": b.get("chart"), "notes": b.get("notes"), "problem": b.get("problem"),
+                    "sql": LiteralText(tidy_text(b["sql"])) if b.get("sql") else None}.items() if v or (k == "group" and v == [])}
                     for b in st["blocks"]]}
     sort = st.get("sort")
     sort = sort if isinstance(sort, list) else ([sort] if sort else [])
@@ -738,7 +782,7 @@ def read_report_doc(doc, where: str = "") -> dict:
         "view": view_id,
         "columns": [_read_column(c) for c in (doc.get("columns") or []) if isinstance(c, dict) and c.get("name")],
         "filters": [_plain({"name": str(f.get("name")), "op": str(f.get("op") or "="),
-                            "value": f.get("value")})
+                            "value": f.get("value")} | ({"over": f["over"]} if f.get("over") else {}))
                     for f in (doc.get("filters") or []) if isinstance(f, dict) and f.get("name")],
         "sort": [{"name": str(o.get("name")), "dir": "desc" if o.get("dir") == "desc" else "asc"}
                  for o in (doc.get("sort") or []) if isinstance(o, dict) and o.get("name")],
@@ -796,7 +840,19 @@ def _read_blocks_doc(doc: dict, name: str, where: str) -> dict:
                     not isinstance(pivot.get(k), list) or not set(map(str, pivot[k])) <= shown
                     for k in ("rows", "cols", "values")):
                 raise ContractError(f"{at}« pivot » doit citer des colonnes de ce tableau (rows, cols, values).")
-        blocks.append({"title": title, "view": one["view"], "limit": one["limit"], "sort": one["sort"],
+        names = {c["name"] for c in one["columns"]}
+        extra = {}
+        if b.get("group") is not None:
+            if not isinstance(b["group"], list) or not set(map(str, b["group"])) <= names:
+                raise ContractError(f"{at}« group » doit citer des colonnes de ce tableau.")
+            extra["group"] = [str(g) for g in b["group"]]
+        if b.get("chart") is not None:
+            extra["chart"] = _read_chart(b["chart"], names)
+            if not extra["chart"]:
+                raise ContractError(f"{at}« chart » attend un type : {', '.join(CHARTS)}.")
+        if pivot is not None:
+            pivot = _read_pivot(pivot, names)
+        blocks.append({"title": title, "view": one["view"], **extra, "limit": one["limit"], "sort": one["sort"],
                        "filters": one["filters"], "pivot": pivot, "problem": None,
                        "notes": [str(x) for x in (b.get("notes") or [])],
                        "columns": [dict(c, label=labels.get(c["name"], c["name"])) for c in one["columns"]]})

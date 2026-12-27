@@ -1,0 +1,131 @@
+{#
+  THE CHART OF A TABLE, drawn from the same laid-out lines the table shows, so the two can never disagree.
+
+  First columns: the axis. Every other column of figures: one series. Eight colours, given in order and never
+  reused: past eight series the ones with the highest peaks keep a colour and the rest are drawn in grey, said so
+  in the legend, and still named under the pointer. The table behind it is one click away.
+#}
+<style nonce="{{ macros.get_nonce() }}">
+  #ss-atelier { --s1:#257de0; --s2:#f47230; --s3:#00b894; --s4:#f2a600; --s5:#ee7fac; --s6:#008a17; --s7:#6a4ce2; --s8:#ec4647; }
+  #ss-atelier.dk { --s1:#338ced; --s2:#e76624; --s3:#00a888; --s4:#d28e05; --s5:#e24d8b; --s6:#0aac23; --s7:#9887ef; --s8:#eb6263; }
+  #ss-atelier .chart { position: relative; padding: 14px 16px 10px; }
+  #ss-atelier .chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+  #ss-atelier .chart text { font: 11px var(--font); fill: var(--muted); }
+  #ss-atelier .chart .grid { stroke: var(--line); stroke-width: 1; }
+  #ss-atelier .chart .ln { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  #ss-atelier .chart .rest { stroke: var(--border); stroke-width: 1.25; }
+  #ss-atelier .chart .dot { stroke: var(--surface); stroke-width: 2; }
+  #ss-atelier .chart .hair { stroke: var(--muted); stroke-width: 1; }
+  #ss-atelier .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 8px 0 0; font-size: 12px; color: var(--muted); }
+  #ss-atelier .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+  #ss-atelier .tip { position: absolute; top: 8px; pointer-events: none; z-index: 3; min-width: 150px; max-width: 280px; padding: 8px 10px; font-size: 12px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 4px 14px rgb(0 0 0 / .14); }
+  #ss-atelier .tip b { display: block; margin-bottom: 4px; }
+  #ss-atelier .tip div { display: flex; gap: 8px; align-items: center; }
+  #ss-atelier .tip span { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #ss-atelier .tip i { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+</style>
+<script nonce="{{ macros.get_nonce() }}">
+(function(){
+  "use strict";
+  var S=window.SSA,esc=S.esc,root=S.$('ss-atelier'),W=960,H=320,L=62,R=16,T=12,B=34;
+  // Superset gives its dark theme as colours, not as a name: the surface itself says which one this is.
+  var rgb=(getComputedStyle(document.querySelector('#ss-atelier .head')||root).backgroundColor.match(/[\d.]+/g)||[]).map(Number);
+  if(rgb.length>2&&(rgb[3]===undefined||rgb[3]>0)&&rgb[0]+rgb[1]+rgb[2]<240)root.classList.add('dk');
+  function ticks(lo,hi){
+    if(lo===hi){hi=hi||1;lo=Math.min(0,lo);}
+    var raw=(hi-lo)/5,p=Math.pow(10,Math.floor(Math.log10(raw))),s=[1,2,2.5,5,10].filter(function(m){return m*p>=raw;})[0]*p,out=[];
+    for(var v=Math.floor(lo/s)*s;v<hi+s*.999;v+=s)out.push(Math.abs(v)<s/1e6?0:v);
+    return out;
+  }
+  function brief(v,pct,step){
+    if(pct)return S.fmt(v*100,step*100<1?2:0)+' %';
+    var a=Math.abs(v),u=a>=1e9?[1e9,' Md']:a>=1e6?[1e6,' M']:a>=1e4?[1e3,' k']:[1,''],x=v/u[0],st=step/u[0];
+    return S.fmt(x,st>=1&&Math.abs(x-Math.round(x))<1e-9?0:st>=.1?1:st>=.01?2:3)+u[1];
+  }
+  // t: {heads, rows, src}; how: {type, x, stacked, lines, points}; fmt(value, column) writes a figure in full
+  S.chart=function(box,t,how,axis,cols,fmt,show){
+    var rows=t.rows,names,vals,label;
+    if(!axis){                                       // a few totals side by side: each one is a bar, or a slice
+      names=[''];label=t.heads.slice();vals=[rows[0]||[]];rows=label.map(function(_,n){return [label[n],vals[0][n]];});axis=1;
+      t={heads:['',''],rows:rows,src:[0,0]};
+    }
+    label=rows.map(function(r){return r.slice(0,axis).map(function(v){return show(v);}).join(' · ');});
+    var series=[];
+    for(var n=axis;n<t.heads.length;n++)if(rows.some(function(r){return typeof r[n]==='number';}))
+      series.push({at:n,name:t.heads[n]||'',col:cols[t.src[n]]||{},v:rows.map(function(r){return typeof r[n]==='number'?r[n]:null;})});
+    if(!series.length){box.innerHTML='<div class="msg">Aucun chiffre à dessiner.</div>';return;}
+    var most=series.slice().sort(function(a,b){function m(s){return Math.max.apply(null,s.v.map(function(x){return Math.abs(x||0);}));}return m(b)-m(a);}).slice(0,8),k=0;
+    series.forEach(function(s){s.c=most.indexOf(s)>=0?'var(--s'+(++k)+')':null;
+      s.line=how.type==='line'||how.type==='area'||(how.lines||[]).indexOf(s.col.name)>=0;});
+    var rest=series.filter(function(s){return !s.c;}).length,pct=series.every(function(s){return s.col.pct;}),svg='',N=rows.length;
+    if(how.type==='pie'||how.type==='bar'){bars();}else{plot();}
+
+    function legend(list){
+      if(list.length<2)return '';
+      return '<div class="legend">'+list.filter(function(s){return s.c;}).map(function(s){return '<span><i style="background:'+s.c+'"></i>'+esc(s.name)+'</span>';}).join('')
+        +(rest?'<span><i style="background:var(--border)"></i>'+rest+' autres, en gris (les 8 plus hautes sont en couleur)</span>':'')+'</div>';
+    }
+    // Shares and horizontal bars: names are long, so they are read down the side.
+    function bars(){
+      var pie=how.type==='pie',s1=series.slice(0,pie?1:8),all=rows.map(function(_,i){return i;}).filter(function(i){return s1.some(function(s){return s.v[i]!=null;});});
+      var sum=pie?s1[0].v.reduce(function(a,b){return a+(b||0);},0):0;
+      if(pie)all.sort(function(a,b){return (s1[0].v[b]||0)-(s1[0].v[a]||0);});
+      var cut=all.length>40?all.length-40:0;all=all.slice(0,40);
+      var max=Math.max.apply(null,all.map(function(i){return Math.max.apply(null,s1.map(function(s){return Math.abs(s.v[i]||0);}));}))||1;
+      box.innerHTML='<div class="hb">'+all.map(function(i){return '<div class="hr"><span class="hn" title="'+esc(label[i])+'">'+esc(label[i])+'</span><div class="ht">'+s1.map(function(s){
+        var v=s.v[i];return '<div class="hl" title="'+esc((s1.length>1?s.name+' : ':'')+(v==null?'':fmt(v,s.col)))+'"><i style="width:'+(v==null?0:Math.max(.4,Math.abs(v)/max*82))+'%;background:'+(s.c||'var(--border)')+'"></i><em>'
+          +esc(v==null?'':fmt(v,s.col))+(pie&&sum&&v!=null?' <small>('+S.fmt(v/sum*100,1)+' %)</small>':'')+'</em></div>';}).join('')+'</div></div>';}).join('')+'</div>'
+        +(cut?'<div class="legend">'+cut+' lignes de plus dans le tableau</div>':'')+legend(s1);
+    }
+    function plot(){
+      var stacked=how.stacked,lo=Infinity,hi=-Infinity,colsN=series.filter(function(s){return !s.line&&s.c;});
+      if(stacked){series=series.filter(function(s){return s.c;});rest=0;}
+      rows.forEach(function(_,i){var up=0,dn=0;series.forEach(function(s){var v=s.v[i];if(v==null)return;
+        if(stacked&&(!s.line||how.type==='area')){if(v>=0)up+=v;else dn+=v;lo=Math.min(lo,dn);hi=Math.max(hi,up);}else{lo=Math.min(lo,v);hi=Math.max(hi,v);}});});
+      if(colsN.length||how.type==='area'){lo=Math.min(0,lo);hi=Math.max(0,hi);}
+      var ys=ticks(lo,hi),step=ys[1]-ys[0]||1,y0=ys[0],y1=ys[ys.length-1],band=(W-L-R)/N;
+      function X(i){return L+band*(i+.5);}function Y(v){return T+(H-T-B)*(1-(v-y0)/((y1-y0)||1));}
+      ys.forEach(function(v){svg+='<line class="grid" x1="'+L+'" x2="'+(W-R)+'" y1="'+Y(v)+'" y2="'+Y(v)+'"/><text x="'+(L-8)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+esc(brief(v,pct,step))+'</text>';});
+      var every=Math.ceil(N/Math.max(1,Math.floor((W-L-R)/(Math.min(14,Math.max.apply(null,label.map(function(l){return l.length;})))*6.6+14))));
+      label.forEach(function(l,i){if(i%every===0)svg+='<text x="'+X(i)+'" y="'+(H-B+18)+'" text-anchor="middle">'+esc(l.length>14?l.slice(0,13)+'…':l)+'</text>';});
+      var base=rows.map(function(){return [0,0];}),slots=stacked?1:colsN.length,wide=Math.max(1,Math.min(24,(band*.8-2*(slots-1))/Math.max(1,slots)));
+      colsN.forEach(function(s,j){s.v.forEach(function(v,i){if(v==null)return;
+        var from=stacked?base[i][v<0?1:0]:0,to=from+v;if(stacked)base[i][v<0?1:0]=to;
+        var a=Y(Math.max(from,to)),h=Math.max(.5,Y(Math.min(from,to))-a-(stacked?2:0)),x=X(i)-(slots*wide+2*(slots-1))/2+(stacked?0:j*(wide+2)),r=Math.min(4,wide/2,h);
+        svg+=stacked||v<0?'<rect x="'+x+'" y="'+a+'" width="'+wide+'" height="'+h+'" fill="'+s.c+'"/>'
+          :'<path d="M'+x+' '+(a+h)+'V'+(a+r)+'q0 '+(-r)+' '+r+' '+(-r)+'h'+(wide-2*r)+'q'+r+' 0 '+r+' '+r+'V'+(a+h)+'z" fill="'+s.c+'"/>';});});
+      series.filter(function(s){return s.line;}).sort(function(a,b){return (a.c?1:0)-(b.c?1:0);}).forEach(function(s){
+        var d='',up=false,dots='';s.y=[];
+        s.v.forEach(function(v,i){if(v==null){up=false;return;}
+          var at=v;if(stacked&&how.type==='area'){at=base[i][0]+=v;}s.y[i]=at;
+          d+=(up?'L':'M')+X(i).toFixed(1)+' '+Y(at).toFixed(1);
+          if(s.c&&(how.points||N===1||(!up&&(i===N-1||s.v[i+1]==null))))dots+='<circle class="dot" cx="'+X(i)+'" cy="'+Y(at)+'" r="4.5" fill="'+s.c+'"/>';up=true;});
+        if(!how.points)svg+='<path class="ln'+(s.c?'':' rest')+'"'+(s.c?' style="stroke:'+s.c+'"':'')+' d="'+d+'"/>';
+        if(how.type==='area'&&s.c&&!stacked&&d&&s.v.every(function(v){return v!=null;}))svg+='<path d="'+d+'L'+X(N-1)+' '+Y(0)+'L'+X(0)+' '+Y(0)+'z" fill="'+s.c+'" opacity=".1"/>';
+        svg+=dots;});
+      box.innerHTML='<svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="'+esc(series.length+' série(s) sur '+N+' points, le détail est dans le tableau')+'">'+svg+'<g data-hover></g></svg>'+legend(series)+'<div class="tip" hidden></div>';
+      var el=box.querySelector('svg'),tip=box.querySelector('.tip'),hov=box.querySelector('[data-hover]');
+      function off(){tip.hidden=true;hov.innerHTML='';}
+      el.addEventListener('pointerleave',off);
+      el.addEventListener('pointermove',function(e){
+        var q=el.getBoundingClientRect(),i=Math.floor(((e.clientX-q.left)/q.width*W-L)/band);
+        if(i<0||i>=N){off();return;}
+        var here=series.filter(function(s){return s.v[i]!=null;}).sort(function(a,b){return b.v[i]-a.v[i];}),more=here.length-10;
+        hov.innerHTML='<line class="hair" x1="'+X(i)+'" x2="'+X(i)+'" y1="'+T+'" y2="'+(H-B)+'"/>'+here.filter(function(s){return s.line&&s.c;}).map(function(s){
+          return '<circle class="dot" cx="'+X(i)+'" cy="'+Y(s.y[i])+'" r="4.5" fill="'+s.c+'"/>';}).join('');
+        tip.innerHTML='<b>'+esc(label[i])+'</b>'+here.slice(0,10).map(function(s){return '<div><i style="background:'+(s.c||'var(--border)')+'"></i><span>'+esc(s.name)+'</span>'+esc(fmt(s.v[i],s.col))+'</div>';}).join('')
+          +(more>0?'<div>et '+more+' autres</div>':'');
+        tip.hidden=false;var px=X(i)/W*q.width+16;
+        tip.style.left=(px+tip.offsetWidth+24>q.width?px-tip.offsetWidth-16:px+12)+'px';});
+    }
+  };
+})();
+</script>
+<style nonce="{{ macros.get_nonce() }}">
+  #ss-atelier .hr { display: grid; grid-template-columns: minmax(90px, 220px) 1fr; gap: 12px; align-items: center; padding: 3px 0; }
+  #ss-atelier .hn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; font-size: 12px; color: var(--muted); }
+  #ss-atelier .hl { display: flex; align-items: center; gap: 8px; margin: 2px 0; }
+  #ss-atelier .hl i { height: 16px; border-radius: 0 4px 4px 0; flex: none; }
+  #ss-atelier .hl em { font: 12px var(--font); white-space: nowrap; }
+</style>

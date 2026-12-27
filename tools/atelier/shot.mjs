@@ -361,6 +361,33 @@ try {
   }
 
   // « edit » : a table of a several-table report, opened, given a calculated column, saved; then moved and removed.
+  // « ecarts »: an SSRS report with charts, a crossed table with an evolution column, a numbered table with its
+  // total, and one figure per line, imported for real, read, opened in the builder, saved, and read again.
+  if (STEPS === "ecarts") {
+    const { readFileSync } = await import("node:fs");
+    const xml = readFileSync(new URL("./fixtures/ecarts.rdl", import.meta.url), "utf8");
+    await go(BASE + "/sharpsight/atelier/rapports/"); await until("document.querySelector('#list tbody tr')", "the reports");
+    await js("SSA.api('published').then(p=>SSA.api('rdl/import',{body:{files:[{path:'Contrôle/Essai écarts.rdl',xml:" + JSON.stringify(xml) + "}],sources:{ESSAI_ECARTS:(p.views||p.published).find(v=>(v.view_id||v.id)==='rapports.v_qualite_region_jour').database_id}}})).then(j=>{window.__s=j.files[0]},e=>{window.__s={status:String(e&&e.message||e)}})");
+    await until("window.__s", "the import", 30000); await say("imported", "window.__s");
+    const slug = await js("window.__s.slug"); if (!slug) throw new Error("not imported");
+    const all = "document.querySelectorAll('#toc .dot.ok').length===6";
+    try {
+      await go(BASE + "/sharpsight/atelier/lire/" + slug); await until(all, "the six", 40000); await sleep(600);
+      const n = await js("document.querySelectorAll('#sheets .box').length");
+      for (let i = 0; i < n; i++) { await js(`document.querySelector('#b${i}').scrollIntoView({block:'start'})`); await sleep(350); await shot("90-read-" + i, false); }
+      const grid = "[...document.querySelectorAll('#b1 table tr')].map(r=>[...r.cells].map(c=>c.innerText).join('|')).join('\\n')";
+      const before = await js(grid); console.log(before);
+      await js("document.querySelector('#b1 a.tint').click()"); await until("location.search.includes('tableau=1')&&document.querySelector('table.r tbody tr')", "the builder", 30000); await sleep(900);
+      console.log((await js("/croisé : Zone, Ville en lignes, jour en colonnes/.test(document.body.innerText)")) ? "  PASS the builder says how the table is laid out" : "  FAIL the builder does not say the table is crossed");
+      await js("[...document.querySelectorAll('[data-col]')].find(b=>/^VAR/.test(b.innerText)).click()"); await sleep(300); await shot("91-builder", false);
+      await js("var p=document.getElementById('p-dec');p.value='2';p.dispatchEvent(new Event('change',{bubbles:true}))"); await sleep(900);
+      await js("document.getElementById('btn-save').click()"); await until("location.pathname.includes('/lire/')&&" + all, "the report again", 40000); await sleep(400);
+      const flat = t => t.replace(/[^|\n]*%/g, "%"); console.log(flat(await js(grid)) === flat(before) && /−6,47 %/.test(await js(grid)) ? "  PASS saving from the builder keeps the crossed table as it was" : "  FAIL the crossed table changed\n" + await js(grid));
+      await js("document.querySelector('#b0 a.tint').click()"); await until("location.search.includes('tableau=0')&&document.querySelector('table.r tbody tr')", "the builder on a chart", 30000); await sleep(900);
+      await shot("92-builder-chart", false);
+    } finally { if (!process.argv.includes("--keep")) { await js("window.__d=0;SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); } else console.log("  KEPT", slug); }
+    ws.close(); chrome.kill(); process.exit(0);
+  }
   if (STEPS === "edit") {
     await go(BASE + "/sharpsight/atelier/rapports/"); await until("document.querySelector('#list tbody tr')", "the reports");
     await say("no duplicates button", "!document.getElementById('b-dup')"); await shot("80-reports", false);

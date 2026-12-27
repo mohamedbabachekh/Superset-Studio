@@ -29,6 +29,9 @@ _NUM_FORMAT = {0: "#,##0", 1: "#,##0.0", 2: "#,##0.00", 3: "#,##0.000", 4: "#,##
 #: a calendar day, with or without a midnight time after it
 _DAY = re.compile(r"^\d{4}-\d{2}-\d{2}([T ]00:00(:00(\.0+)?)?)?$")
 
+#: a share of 1, shown out of 100
+_PCT_FORMAT = {d: "0" + ("." + "0" * d if d else "") + "%" for d in range(5)}
+
 DANGEROUS = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -65,13 +68,15 @@ def _describe_filters(filters: list, catalog: dict) -> list[str]:
     words = {"=": "égal à", "!=": "différent de", ">": "supérieur à", ">=": "au moins",
              "<": "inférieur à", "<=": "au plus", "~": "contient", "^": "commence par",
              "in": "parmi", "nin": "hors de", "between": "entre", "null": "est vide",
-             "notnull": "n’est pas vide"}
+             "notnull": "n’est pas vide", "top": "parmi les plus hauts :", "bottom": "parmi les plus bas :"}
     out = []
     for f in filters or []:
         name = f.get("name")
         label = _label(catalog.get(name) or {"name": name})
         op = words.get(f.get("op", "="), f.get("op", "="))
         value = f.get("value")
+        if isinstance(value, dict):
+            value = _label(catalog.get(value.get("column")) or {"name": value.get("column")})
         if isinstance(value, list):
             value = (" et " if f.get("op") == "between" else ", ").join(str(v) for v in value)
         out.append(f"{label} {op} {'' if value is None else value}".strip())
@@ -123,6 +128,9 @@ def to_xlsx(view: dict, columns: list, rows: list, totals: list | None,
              for d, fmt in _NUM_FORMAT.items()}
     tot_f = {d: book.add_format({"num_format": fmt, "bold": True, "top": 2, "top_color": "#0972BC"})
              for d, fmt in _NUM_FORMAT.items()}
+    pct_f = {d: book.add_format({"num_format": fmt, "border": 1, "border_color": "#E3E8EE"}) for d, fmt in _PCT_FORMAT.items()}
+    ptot_f = {d: book.add_format({"num_format": fmt, "bold": True, "top": 2, "top_color": "#0972BC"})
+              for d, fmt in _PCT_FORMAT.items()}
     tot_label = book.add_format({"bold": True, "top": 2, "top_color": "#0972BC"})
 
     sheet = book.add_worksheet("Données")
@@ -144,7 +152,7 @@ def to_xlsx(view: dict, columns: list, rows: list, totals: list | None,
             if value is None:
                 sheet.write_blank(r, c, None, text_f)
             elif numeric and isinstance(value, (int, float)):
-                sheet.write_number(r, c, value, num_f[dec])
+                sheet.write_number(r, c, value, (pct_f if columns[c].get("pct") else num_f)[dec])
             elif _col.get("type") == "date" and _DAY.match(str(value)):
                 # A real date, so Excel can sort it and group it by month.
                 sheet.write_datetime(r, c, dt.datetime.fromisoformat(str(value)[:10]), date_f)
@@ -166,7 +174,7 @@ def to_xlsx(view: dict, columns: list, rows: list, totals: list | None,
                 else:
                     sheet.write_blank(r, c, None, tot_label)
             elif isinstance(value, (int, float)):
-                sheet.write_number(r, c, value, tot_f[dec])
+                sheet.write_number(r, c, value, (ptot_f if columns[c].get("pct") else tot_f)[dec])
             else:
                 sheet.write_string(r, c, str(value), tot_label)
 
@@ -200,21 +208,49 @@ def _said(value) -> str:
     return value.strftime("%d/%m/%Y") if isinstance(value, dt.date) else "" if value is None else str(value)
 
 
-def cross(columns: list, rows: list, pivot: dict) -> tuple[list, list]:
-    """A cross-table laid out as the page lays it out (atelier_lire.html, `cross`)."""
+def _stacked(at: dict, label: dict, rows: list, pivot: dict) -> tuple[list, list, list]:
+    """One figure per line, its name in front. Here `source` is per line: each has its own way of being written."""
+    heads, lines = {}, {}
+    for n, r in enumerate(rows):
+        over = tuple(r[at[c]] for c in pivot["cols"])
+        heads.setdefault(over, None)
+        start = tuple(r[at[c]] for c in pivot["rows"])
+        lines.setdefault(start if pivot["cols"] else (n, start), (start, {}))[1].setdefault(over, r)
+    over = sorted(heads, key=lambda k: [_order(v) for v in k])
+    titles = [label[c] for c in pivot["rows"]] + ["Indicateur"] + [
+        " · ".join(map(_said, k)) or pivot.get("head") or "Valeur" for k in over]
+    out, source = [], []
+    for start, cells in lines.values():
+        for v in pivot["values"]:
+            out.append([*start, label[v], *[cells[k][at[v]] if k in cells else None for k in over]])
+            source.append(at[v])
+    return titles, out, source
+
+
+def cross(columns: list, rows: list, pivot: dict) -> tuple[list, list, list]:
+    """A cross-table laid out as the page lays it out (atelier_lire.html, `cross`): the headings, the lines,
+    and which column each heading comes from."""
     at = {c["name"]: i for i, c in enumerate(columns)}
     label = {c["name"]: c.get("label") or c["name"] for c in columns}
-    heads, lines = {}, {}
+    if pivot.get("stack"):
+        return _stacked(at, label, rows, pivot)
+    side, by = pivot.get("side") or [], pivot.get("by") or []
+    heads, lines, ends = {}, {}, {}
     for r in rows:
-        over, side = tuple(r[at[c]] for c in pivot["cols"]), tuple(r[at[c]] for c in pivot["rows"])
-        heads.setdefault(over, None)
-        lines.setdefault(side, {}).setdefault(over, [r[at[c]] for c in pivot["values"]])
+        over, start = tuple(r[at[c]] for c in pivot["cols"]), tuple(r[at[c]] for c in pivot["rows"])
+        heads.setdefault(over, [r[at[s["name"]]] for s in by])
+        ends.setdefault(start, [r[at[c]] for c in side])
+        lines.setdefault(start, {}).setdefault(over, [r[at[c]] for c in pivot["values"]])
     over = sorted(heads, key=lambda k: [_order(v) for v in k])
+    for n in reversed(range(len(by))):
+        over.sort(key=lambda k: _order(heads[k][n]), reverse=by[n].get("dir") == "desc")
     many = len(pivot["values"]) > 1
     titles = [label[c] for c in pivot["rows"]] + [
-        " · ".join(map(_said, k)) + (f" · {label[v]}" if many else "") for k in over for v in pivot["values"]]
+        " · ".join(map(_said, k)) + (f" · {label[v]}" if many else "") for k in over for v in pivot["values"]] + [label[c] for c in side]
+    source = [at[c] for c in pivot["rows"]] + [at[v] for _k in over for v in pivot["values"]] + [at[c] for c in side]
     gap = [None] * len(pivot["values"])
-    return titles, [list(side) + [v for k in over for v in cells.get(k, gap)] for side, cells in lines.items()]
+    return titles, [list(start) + [v for k in over for v in cells.get(k, gap)] + ends[start]
+                    for start, cells in lines.items()], source
 
 
 def _sheet_name(title: str, taken: set) -> str:
@@ -247,6 +283,7 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
     day = book.add_format({**line, "num_format": "dd/mm/yyyy", "align": "left"})
     hour = book.add_format({**line, "num_format": "dd/mm/yyyy hh:mm", "align": "left"})
     num = {d: book.add_format({**line, "num_format": f}) for d, f in _NUM_FORMAT.items()}
+    pct = {d: book.add_format({**line, "num_format": f}) for d, f in _PCT_FORMAT.items()}
     bold, link = book.add_format({"bold": True}), book.add_format({**line, "font_color": "#0972BC", "underline": 1, "valign": "top"})
     warn = book.add_format({**line, "bold": True, "font_color": "#B42318", "text_wrap": True, "valign": "top"})
 
@@ -280,15 +317,24 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
         first.write_string(at, 3, " ".join([f"Incomplet : limité aux {len(t['rows'])} premières lignes." if cut
                                             else "Complet." if t["rows"] else "Aucune ligne."]
                                            + [str(n) for n in t.get("notes") or []]), warn if cut else wrap)
-        titles, rows = [c.get("label") or c["name"] for c in t["columns"]], t["rows"]
+        titles, rows, source = [c.get("label") or c["name"] for c in t["columns"]], t["rows"], range(len(t["columns"]))
         if t.get("pivot"):
-            titles, rows = cross(t["columns"], rows, t["pivot"])
+            titles, rows, source = cross(t["columns"], rows, t["pivot"])
+        elif t.get("totals"):
+            line = list(t["totals"])
+            if line and line[0] is None:
+                line[0] = "Total"
+            rows = [*rows, line]
         sheet = book.add_worksheet(name)
         sheet.freeze_panes(1, 0)
         for c, title in enumerate(titles[:16384]):
             vals = [r[c] for r in rows]
             nums = [v for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
-            dec = num[2 if any(isinstance(v, float) and not v.is_integer() for v in nums) else 0]
+            stacked = bool((t.get("pivot") or {}).get("stack"))
+            col = {} if stacked else t["columns"][source[c]]
+            dec = (pct if col.get("pct") else num)[
+                max(0, min(col["dec"], 4)) if col.get("dec") is not None
+                else 2 if any(isinstance(v, float) and not v.is_integer() for v in nums) else 0]
             sheet.write_string(0, c, title, head_num if nums else head)
             sheet.set_column(c, c, max(12, min(40, len(title) + 4, 60)))
             for r, v in enumerate(vals, start=1):
@@ -297,7 +343,9 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
                 elif isinstance(v, bool):
                     sheet.write_boolean(r, c, v, cell)
                 elif isinstance(v, (int, float)):
-                    sheet.write_number(r, c, v, dec)
+                    own = t["columns"][source[r - 1]] if stacked and r <= len(source) else {}
+                    sheet.write_number(r, c, v, (pct if own.get("pct") else num)[max(0, min(own["dec"], 4))]
+                                       if own.get("dec") is not None else dec)
                 elif isinstance(v, dt.datetime):
                     sheet.write_datetime(r, c, v, day if v.time() == dt.time() else hour)
                 elif isinstance(v, dt.date):
@@ -306,9 +354,42 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
                     sheet.write_string(r, c, str(v)[:32767], cell)
         if rows:
             sheet.autofilter(0, 0, len(rows), max(0, min(len(titles), 16384) - 1))
+            if t.get("chart"):
+                _draw(book, sheet, name, t, titles, rows, source)
     book.close()
     buf.seek(0)
     return buf
+
+
+def _draw(book, sheet, name: str, t: dict, titles: list, rows: list, source) -> None:
+    """The chart of a table, drawn by Excel from the cells beside it, so it follows them when they change."""
+    chart, axis = t["chart"], len((t.get("pivot") or {}).get("rows") or t["chart"].get("x") or [])
+    lines = {i for i, c in enumerate(t["columns"]) if c["name"] in (chart.get("lines") or [])}
+    figures = [c for c in range(axis, len(titles)) if any(isinstance(r[c], (int, float)) for r in rows)][:60]
+    if not figures:
+        return
+    if not axis:                    # a few totals side by side: one series, named by the headings
+        one = book.add_chart({"type": chart["type"]})
+        one.add_series({"name": t["title"][:255], "categories": [name, 0, figures[0], 0, figures[-1]],
+                        "values": [name, 1, figures[0], 1, figures[-1]]})
+        one.set_title({"name": t["title"][:255], "name_font": {"size": 12}})
+        sheet.insert_chart(3, 0, one)
+        return
+    kind = {"type": chart["type"]} | ({"subtype": "stacked"} if chart.get("stacked") and chart["type"] != "pie" else {})
+    main, over = book.add_chart(kind), None
+    for c in figures[:1] if chart["type"] == "pie" else figures:
+        into = main
+        if source[c] in lines and chart["type"] != "line":
+            into = over = over or book.add_chart({"type": "line"})
+        into.add_series({"name": [name, 0, c], "values": [name, 1, c, len(rows), c]}
+                        | ({"categories": [name, 1, 0, len(rows), axis - 1]} if axis else {})
+                        | ({"line": {"none": True}, "marker": {"type": "circle"}} if chart.get("points") else {}))
+    if over:
+        main.combine(over)
+    main.set_title({"name": t["title"][:255], "name_font": {"size": 12}})
+    main.set_legend({"none": True} if len(figures) == 1 and chart["type"] != "pie" else {"position": "bottom"})
+    main.set_size({"width": 900, "height": 420})
+    sheet.insert_chart(1, min(len(titles), 16000) + 1, main)
 
 
 def _safe_cell(value) -> str:
