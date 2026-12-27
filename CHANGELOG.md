@@ -18,8 +18,8 @@ built and verified on a running kit before it was written down.
 - **Fixed: `UNION … ORDER BY` on SQL Server.** The order stayed inside the wrapped query, which SQL Server refuses.
   7 of the 113 imported SQL Server queries were affected.
 - **First run on the client's databases** (from .119, read only, 8 queries): Oracle 3 of 3, PERF_OCS 2 of 2, CEM 1 of
-  2 (the other had not answered when the ten-minute run ended), CNU2020 0 of 1 (the bug above, fixed after the
-  run and not yet run again). That queries run is shown; that figures equal the SSRS originals is not.
+  2 (the other had not answered when the ten-minute run ended), CNU2020 1 of 1 once the bug above was fixed
+  (second run, 66 rows). That queries run is shown; that figures equal the SSRS originals is not.
 
 ## Not in a bundle yet — SSRS reports carried into the Atelier (2026-12-26)
 
