@@ -23,7 +23,7 @@ import time
 
 from sqlalchemy import text
 
-from . import compose, exporters, files, sources, store
+from . import calc, compose, exporters, files, sources, store
 from .compiler import (
     HARD_MAX_ROWS,
     HARD_TIMEOUT_MS,
@@ -282,7 +282,12 @@ def install(app) -> None:  # noqa: ANN001
             return stop
         out = []
         kinds = sources.kinds()
-        for v in store.all_views():
+        listed, more = store.all_views(), request.args.get("avec")
+        if more and all(v["view_id"] != more for v in listed):
+            # the query behind an imported table is not in the catalogue; the table being edited needs it
+            one = store.get_view(more)
+            listed = listed + ([one] if one else [])
+        for v in listed:
             if not may_see_view(v):
                 continue
             out.append({
@@ -415,28 +420,34 @@ def install(app) -> None:  # noqa: ANN001
         columns = body.get("columns") or []
         filters = body.get("filters") or []
         wants_totals = bool(body.get("totals"))
+        try:
+            table = calc.Table(view, columns, body.get("sort"), int(body.get("limit") or view["max_rows"]))
+        except Refused as exc:
+            return jsonify({"error": exc.message}), exc.status
 
         # A COMPOSED VIEW HAS NO SINGLE CONNECTION TO OPEN. Each part is asked its own database, already
         # grouped, and the parts are joined here — see compose.py for why that ordering is the whole trick.
         if compose.is_composed(view):
             try:
-                out = compose.run(view, _members_for(view), columns, filters, body.get("sort"),
-                                  int(body.get("limit") or view["max_rows"]), _fetch_part())
+                out = compose.run(view, _members_for(view), table.base, filters, table.sort,
+                                  table.limit, _fetch_part())
             except Refused as exc:
                 return jsonify({"error": exc.message}), exc.status
             except Exception as exc:  # noqa: BLE001
                 log.warning("atelier: composed run failed on %s: %s", view["view_id"], exc)
                 return jsonify({"error": explain(exc)}), 500
-            rows = [[_jsonable(c) for c in r] for r in out["rows"]]
+            rows, totals, cut = table.finish(
+                [[_jsonable(c) for c in r] for r in out["rows"]],
+                [_jsonable(v) for v in compose.totals(view, out["names"], out["rows"], table.base)]
+                if wants_totals else None, out["truncated"])
             who = getattr(current_user, "username", "?")
             log.info("atelier: %s ran composed %s — %d cols, %d rows, %d ms",
                      who, view["view_id"], len(out["names"]), len(rows), out["ms"])
             return jsonify({
-                "columns": out["names"], "rows": rows,
+                "columns": out["names"] if not table.order else [c["name"] for c in columns], "rows": rows,
                 "sql": None, "params": None, "grouped": True, "ms": out["ms"],
-                "truncated": out["truncated"], "cap": int(view["max_rows"]),
-                "totals": ([_jsonable(v) for v in compose.totals(view, out["names"], out["rows"], columns)]
-                           if wants_totals else None),
+                "truncated": cut, "cap": int(view["max_rows"]),
+                "totals": totals,
                 "parts": out["parts"] if may_publish() else None,
             })
 
@@ -444,19 +455,18 @@ def install(app) -> None:  # noqa: ANN001
             return jsonify({"error": UNREACHABLE}), 503
         try:
             with _open(view) as engine:
-                compiled = compile_query(view, engine, columns, filters, body.get("sort"),
-                                         int(body.get("limit") or view["max_rows"]))
+                compiled = compile_query(view, engine, table.base, filters, table.sort, table.limit)
                 names, rows, ms, truncated = _execute(engine, compiled)
 
                 totals = None
                 if wants_totals:
                     # Asked separately, and never fatal: a report is still a report without its total.
                     try:
-                        tot = compile_totals(view, engine, columns, filters)
+                        tot = compile_totals(view, engine, table.base, filters)
                         if tot is not None:
                             _n, trows, _ms, _cut = _execute(engine, tot)
                             if trows:
-                                totals = [None] * len(columns)
+                                totals = [None] * len(table.base)
                                 for slot, (idx, _name, _agg) in enumerate(tot.measures):
                                     totals[idx] = _jsonable(trows[0][slot])
                     except Exception as exc:  # noqa: BLE001
@@ -471,12 +481,15 @@ def install(app) -> None:  # noqa: ANN001
                 return jsonify({"error": why}), 503
             return jsonify({"error": why}), 500
 
+        rows, totals, truncated = table.finish([[_jsonable(c) for c in r] for r in rows], totals, truncated)
+        if table.order:
+            names = [c["name"] for c in columns]
         who = getattr(current_user, "username", "?")
         log.info("atelier: %s ran %s — %d cols, %d rows, %d ms",
                  who, view["view_id"], len(names), len(rows), ms)
         return jsonify({
             "columns": names,
-            "rows": [[_jsonable(c) for c in r] for r in rows],
+            "rows": rows,
             # The statement names schemas and relations: it is for whoever publishes, not for a client.
             "sql": compiled.sql if may_publish() else None,
             "params": {k: str(v) for k, v in compiled.params.items()} if may_publish() else None,
@@ -558,27 +571,28 @@ def install(app) -> None:  # noqa: ANN001
 
         cap = int(payload.get("limit") or view["max_rows"])
         try:
+            table = calc.Table(view, columns, payload.get("sort"), cap)
             if compose.is_composed(view):
                 # The file is the screen, so it takes the same path: the same parts, the same caps and
                 # the same refusal when one of them is truncated.
-                out = compose.run(view, _members_for(view), columns, filters, payload.get("sort"),
-                                  cap, _fetch_part())
+                out = compose.run(view, _members_for(view), table.base, filters, table.sort,
+                                  table.limit, _fetch_part())
                 rows, ms, truncated = out["rows"], out["ms"], out["truncated"]
-                totals = [_jsonable(v) for v in compose.totals(view, out["names"], rows, columns)]
+                totals = [_jsonable(v) for v in compose.totals(view, out["names"], rows, table.base)]
                 cap = int(view["max_rows"])
                 # the exporter writes columns in the caller's order; compose.run already returned them
                 # that way, so nothing is reshuffled here
             else:
                 with _open(view) as engine:
-                    compiled = compile_query(view, engine, columns, filters, payload.get("sort"), cap)
+                    compiled = compile_query(view, engine, table.base, filters, table.sort, table.limit)
                     _names, rows, ms, truncated = _execute(engine, compiled)
-                    cap = compiled.cap
+                    cap = min(compiled.cap, cap) if table.late else compiled.cap
                     totals = None
-                    tot = compile_totals(view, engine, columns, filters)
+                    tot = compile_totals(view, engine, table.base, filters)
                     if tot is not None:
                         _n, trows, _m, _cut = _execute(engine, tot)
                         if trows:
-                            totals = [None] * len(columns)
+                            totals = [None] * len(table.base)
                             for slot, (idx, _name, _agg) in enumerate(tot.measures):
                                 totals[idx] = _jsonable(trows[0][slot])
         except Refused as exc:
@@ -587,14 +601,15 @@ def install(app) -> None:  # noqa: ANN001
             log.warning("atelier: export failed on %s: %s", view["view_id"], exc)
             return deny(explain(exc), 500)
 
-        values = [[_jsonable(c) for c in r] for r in rows]
+        values, totals, truncated = table.finish([[_jsonable(c) for c in r] for r in rows], totals, truncated)
         build = exporters.to_xlsx if shape == "xlsx" else exporters.to_csv
-        buf = build(view, columns, values, totals, filters, who, truncated, cap)
+        buf = build(dict(table.describe(view, values), formulas=table.formulas()), columns, values, totals,
+                    filters, who, truncated, cap)
 
         stem = re.sub(r"[^\w\-]+", "-", (payload.get("name") or view["view_id"]), flags=re.UNICODE).strip("-")
         name = f"{stem or 'rapport'}-{dt.datetime.now():%Y%m%d-%H%M}.{shape}"
         log.info("atelier: %s exported %s as %s — %d rows%s, %d ms",
-                 who, view["view_id"], shape, len(rows), " (TRUNCATED)" if truncated else "", ms)
+                 who, view["view_id"], shape, len(values), " (TRUNCATED)" if truncated else "", ms)
         return send_file(
             buf, as_attachment=True, download_name=name,
             mimetype=("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -615,14 +630,13 @@ def install(app) -> None:  # noqa: ANN001
         names, tables, asked = {d["id"]: d["name"] for d in sources.list_databases()}, [], {}
         app_object = current_app._get_current_object()
 
-        def fetch(view, b):
+        def fetch(view, b, table):
             with app_object.app_context():
                 if _down.get(view["database_id"], 0) > time.time():
                     raise Refused(UNREACHABLE)
                 try:
                     with _open(view) as engine:
-                        compiled = compile_query(view, engine, b["columns"], b.get("filters") or [], b.get("sort"),
-                                                 int(b.get("limit") or view["max_rows"]))
+                        compiled = compile_query(view, engine, table.base, b.get("filters") or [], table.sort, table.limit)
                         _names, rows, _ms, cut = _execute(engine, compiled)
                 except Refused:
                     raise
@@ -649,19 +663,26 @@ def install(app) -> None:  # noqa: ANN001
                     t["error"] = "Ces données ne sont plus publiées."
                 elif view.get("exportable") is False:
                     t["error"] = "L’export n’est pas autorisé pour ces données."
-                elif compose.is_composed(view):
+                if t["error"]:
+                    continue
+                try:
+                    t["table"] = table = calc.Table(view, b["columns"], b.get("sort"), int(b.get("limit") or view["max_rows"]))
+                except Refused as exc:
+                    t["error"] = exc.message
+                    continue
+                if compose.is_composed(view):
                     try:
-                        got = compose.run(view, _members_for(view), b["columns"], b.get("filters") or [], b.get("sort"),
-                                          int(b.get("limit") or view["max_rows"]), _fetch_part())
+                        got = compose.run(view, _members_for(view), table.base, b.get("filters") or [], table.sort,
+                                          table.limit, _fetch_part())
                         t.update(rows=[[_native(c) for c in r] for r in got["rows"]], truncated=got["truncated"])
                     except Refused as exc:
                         t["error"] = exc.message
                     except Exception as exc:  # noqa: BLE001
                         t["error"] = explain(exc)
                 else:
-                    key = json.dumps([b["view"], [(c["name"], c.get("agg")) for c in b["columns"]], b.get("filters"),
-                                      b.get("sort"), b.get("limit")], default=str)
-                    t["job"] = asked[key] = asked.get(key) or pool.submit(fetch, view, b)
+                    key = json.dumps([b["view"], [(c["name"], c.get("agg")) for c in table.base], b.get("filters"),
+                                      table.sort, table.limit], default=str)
+                    t["job"] = asked[key] = asked.get(key) or pool.submit(fetch, view, b, table)
             wait(asked.values(), timeout=max(1, EXPORT_WITHIN - (time.time() - started)))
             for t in tables:
                 job = t.pop("job", None)
@@ -674,6 +695,10 @@ def install(app) -> None:  # noqa: ANN001
                     t["rows"], t["truncated"] = job.result()
                 except Refused as exc:
                     t["error"] = exc.message
+            for t in tables:
+                table = t.pop("table", None)
+                if table and not t["error"]:
+                    t["rows"], _none, t["truncated"] = table.finish(t["rows"], None, t["truncated"])
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
         good = [t for t in tables if not t["error"]]
@@ -760,9 +785,9 @@ def install(app) -> None:  # noqa: ANN001
             database = sources.get_database(view["database_id"])
             if database is None:
                 return deny("La connexion de cette vue n’existe plus.", 400)
+            table = calc.Table(view, state.get("columns"), state.get("sort"), int(state.get("limit") or view["max_rows"]))
             with sources.engine_for(database) as engine:
-                compile_query(view, engine, state.get("columns") or [], state.get("filters") or [],
-                              state.get("sort"), int(state.get("limit") or view["max_rows"]))
+                compile_query(view, engine, table.base, state.get("filters") or [], table.sort, table.limit)
         except Refused as exc:
             return deny(f"Ce rapport ne peut pas être enregistré : {exc.message}", exc.status)
         except Exception as exc:  # noqa: BLE001
@@ -776,11 +801,93 @@ def install(app) -> None:  # noqa: ANN001
             owner = existing["owner"] if (existing and may_release()) else who
             saved = store.save_report(body.get("slug"), body.get("name") or "Rapport", owner,
                                       view["view_id"], state,
-                                      description=body.get("description"),
-                                      tags=body.get("tags"), by=who)
+                                      # the builder does not show these two, so it must not erase them
+                                      description=body.get("description", (existing or {}).get("description")),
+                                      tags=body.get("tags", (existing or {}).get("tags")), by=who)
         except PermissionError as exc:
             return deny(str(exc), 403)
         return jsonify(saved)
+
+    @bp.route("/api/formula", methods=["POST"])
+    def api_formula():
+        """Whether a formula can be read, said while its author is still looking at it. Asks no database."""
+        stop = refuse_read()
+        if stop:
+            return stop
+        body = request.get_json(silent=True) or {}
+        view = store.get_view(body.get("view") or "")
+        if not may_see_view(view):
+            return deny("Ces données ne sont plus publiées.", 400)
+        try:
+            calc.Table(view, body.get("columns"))
+        except Refused as exc:
+            return deny(exc.message, exc.status)
+        return jsonify({"ok": True})
+
+    @bp.route("/api/reports/<slug>/tables", methods=["POST"])
+    def api_report_tables(slug: str):
+        """Change one table of a report of several: replace or add it, move it, remove it. The others are
+        not sent, so they cannot be lost; and a report somebody else changed meanwhile is refused."""
+        stop = refuse_read()
+        if stop:
+            return stop
+        who, report = getattr(current_user, "username", "?"), store.get_report_any(slug)
+        if not report or not _readable(report):
+            return deny("Rapport introuvable.", 404)
+        if report["owner"] != who and not may_publish():
+            return deny("Ce rapport appartient à quelqu’un d’autre.", 403)
+        if not report["multi"]:
+            return deny("Ce rapport n’a qu’un tableau : ouvrez-le dans l’atelier.", 400)
+        body = request.get_json(silent=True) or {}
+        if body.get("was") != report["updated_at"]:
+            return deny("Ce rapport a été modifié entre-temps. Rechargez la page avant de le changer.", 409)
+        blocks, at, action = list(report["state"].get("blocks") or []), body.get("at"), body.get("action")
+        if action != "add" and (not isinstance(at, int) or not 0 <= at < len(blocks)):
+            return deny("Ce tableau n’existe plus.", 404)
+        if action in ("save", "add"):
+            state, old = body.get("state") or {}, blocks[at] if action == "save" else {}
+            view = store.get_view(state.get("view") or "")
+            if not may_see_view(view):
+                return deny("Ces données ne sont plus publiées.", 400)
+            if action == "add" and len(blocks) >= 200:
+                return deny("200 tableaux au maximum dans un rapport.", 400)
+            limit = int(state.get("limit") or view["max_rows"])
+            try:
+                table = calc.Table(view, state.get("columns"), state.get("sort"), limit)
+                if not compose.is_composed(view):
+                    database = sources.get_database(view["database_id"])
+                    if database is None:
+                        return deny("La connexion de cette vue n’existe plus.", 400)
+                    with sources.engine_for(database) as engine:
+                        compile_query(view, engine, table.base, state.get("filters") or [], table.sort, table.limit)
+            except Refused as exc:
+                return deny(f"Ce tableau ne peut pas être enregistré : {exc.message}", exc.status)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("atelier: table check failed: %s", exc)
+                return deny(explain(exc), 500)
+            block = store.fit_block(old, state, " ".join(str(body.get("title") or "").split())[:120], view)
+            if action == "add":
+                blocks.append(block)
+                at = len(blocks) - 1
+            else:
+                blocks[at] = block
+            said = f"tableau « {block['title']} » " + ("ajouté" if action == "add" else "modifié")
+        elif action == "delete":
+            if len(blocks) == 1:
+                return deny("C’est le dernier tableau. Supprimez plutôt le rapport.", 400)
+            said = f"tableau « {blocks.pop(at)['title']} » retiré"
+        elif action == "move":
+            to = body.get("to")
+            if not isinstance(to, int) or not 0 <= to < len(blocks):
+                return deny("Déplacement impossible.", 400)
+            blocks.insert(to, blocks.pop(at))
+            said = f"tableau « {blocks[to]['title']} » déplacé"
+        else:
+            return deny("Action inconnue.", 400)
+        after = store.change_blocks(slug, blocks, who, report["updated_at"], said)
+        if not after:
+            return deny("Ce rapport a été modifié entre-temps. Rechargez la page avant de le changer.", 409)
+        return jsonify({"ok": True, "at": at, "updated_at": after})
 
     @bp.route("/api/reports/<slug>", methods=["GET", "DELETE"])
     def api_report(slug: str):
@@ -850,7 +957,7 @@ def install(app) -> None:  # noqa: ANN001
         else:
             published = {c["name"] for c in view.get("columns", []) if not c.get("hidden")}
             missing = [c.get("name") for c in (report["state"].get("columns") or [])
-                       if c.get("name") not in published]
+                       if c.get("name") not in published and not c.get("formula")]
             if missing:
                 report["stale"] = ("Ces colonnes ne sont plus publiées : "
                                    + ", ".join(f"« {m} »" for m in missing) + ".")
@@ -1136,14 +1243,15 @@ def install(app) -> None:  # noqa: ANN001
                 if not may_see_view(v):
                     return f"« {b['title']} » : vous n’avez pas accès à « {b['view']} »."
                 try:
+                    table = calc.Table(v, b["columns"], b["sort"], b["limit"])
                     if compose.is_composed(v):
                         continue
                     database = sources.get_database(v["database_id"])
                     if database is None:
                         raise Refused("La connexion de cette vue n’existe plus.", 400)
                     with sources.engine_for(database) as engine:
-                        compile_query(dict(v, view_id=b["view"]), engine, b["columns"], b["filters"],
-                                      b["sort"], b["limit"])
+                        compile_query(dict(v, view_id=b["view"]), engine, table.base, b["filters"],
+                                      table.sort, table.limit)
                 except Refused as exc:
                     return f"« {b['title']} » : {exc.message}"
                 except Exception as exc:  # noqa: BLE001
@@ -1182,6 +1290,9 @@ def install(app) -> None:  # noqa: ANN001
             try:
                 probe = dict(view)
                 probe.setdefault("view_id", vid)
+                asked = rec["state"]
+                table = calc.Table(probe, asked.get("columns"), asked.get("sort"),
+                                   int(asked.get("limit") or probe.get("max_rows") or 1000))
                 if compose.is_composed(probe):
                     # a composition has no single connection; checking its recipe is the equivalent
                     compose.check_recipe(probe["compose"], _members_for(probe))
@@ -1191,9 +1302,7 @@ def install(app) -> None:  # noqa: ANN001
                     if database is None:
                         raise Refused("La connexion de cette vue n’existe plus.", 400)
                     with sources.engine_for(database) as engine:
-                        compile_query(probe, engine, rec["state"].get("columns") or [],
-                                      rec["state"].get("filters") or [], rec["state"].get("sort"),
-                                      int(rec["state"].get("limit") or probe.get("max_rows") or 1000))
+                        compile_query(probe, engine, table.base, asked.get("filters") or [], table.sort, table.limit)
             except Refused as exc:
                 rrefused.append({"view_id": rec["name"], "why": exc.message})
                 continue
@@ -1299,6 +1408,11 @@ def install(app) -> None:  # noqa: ANN001
             known = store.get_report_any(r["slug"])
             if known and (known.get("origin") or {}).get("stamp") == stamp:
                 out.append({"path": path, "slug": r["slug"], "status": known["origin"]["status"], "unchanged": True})
+                continue
+            if known and (known.get("origin") or {}).get("edited") and not body.get("overwrite"):
+                # somebody has worked on it here since: the file does not undo that on its own
+                out.append({"path": path, "slug": r["slug"], "status": known["origin"]["status"], "unchanged": True,
+                            "why": "Modifié ici depuis l’import : gardé tel quel."})
                 continue
             ready = {}
             for name in dict.fromkeys(b["dataset"] for b in r["blocks"]):
@@ -1709,18 +1823,6 @@ def install(app) -> None:  # noqa: ANN001
         done = store.move_reports(slugs, store.clean_folder(body.get("folder")),
                                   None if may_publish() else getattr(current_user, "username", "?"))
         return jsonify({"moved": done, "skipped": len(slugs) - done})
-
-    @bp.route("/api/reports/duplicates")
-    def api_reports_duplicates():
-        """Reports asking the same questions. Compares definitions; no database is read."""
-        if not may_define():
-            return deny("Réservé à l’équipe analytique et aux administrateurs.")
-        out = store.duplicates()
-        if not may_release():
-            mine = {r["slug"] for r in _code_reports()}
-            for k in ("same", "source", "inside"):
-                out[k] = [g for g in out[k] if all(r["slug"] in mine for r in g)]
-        return jsonify(out)
 
     @bp.route("/api/published/<path:view_id>/enabled", methods=["POST"])
     def api_enabled(view_id: str):

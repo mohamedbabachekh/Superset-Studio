@@ -154,6 +154,13 @@
   #ss-atelier dialog { border: 1px solid var(--border); border-radius: 10px; padding: 20px; width: 420px; max-width: 92vw;
     color: var(--ink); background: var(--surface); box-shadow: 0 16px 48px rgba(20, 30, 50, .25); margin: auto; }
   #ss-atelier dialog:has(.plan) { width: 760px; }
+  #ss-atelier dialog:has(.calcd) { width: 600px; }
+  #ss-atelier .calcd .in { width: 100%; box-sizing: border-box; }
+  #ss-atelier .calcd .lab { margin-top: 14px; }
+  #ss-atelier .calcd textarea.in.code { min-height: 76px; height: 76px; white-space: pre-wrap; }
+  #ss-atelier .calcd .picks { display: flex; flex-wrap: wrap; gap: 6px; max-height: 132px; overflow: auto; }
+  #ss-atelier .calcd .kerr { color: var(--err); margin-top: 6px; }
+  #ss-atelier .insp .calc { font: 400 12.5px/1.5 var(--mono); overflow-wrap: anywhere; margin-bottom: 8px; }
   #ss-atelier dialog:has(.plan) .rich { width: 100%; }
   #ss-atelier dialog::backdrop { background: rgba(20, 30, 50, .35); }
   #ss-atelier dialog h2 { font: 600 16px/1.35 var(--font); margin-bottom: 8px; }

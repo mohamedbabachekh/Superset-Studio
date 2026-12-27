@@ -1,4 +1,4 @@
-// CONFIGURATION, WHOLE-REPORT EXPORT, DUPLICATES: checked through the API, on data this script makes and removes.
+// CONFIGURATION, WHOLE-REPORT EXPORT: checked through the API, on data this script makes and removes.
 //   DEVKIT_ADMIN_USER=… DEVKIT_ADMIN_PASSWORD=… node tools/atelier/config.mjs [where to keep the workbook]
 import { writeFileSync } from "node:fs";
 const BASE = "http://127.0.0.1:3002", ROOT = BASE + "/sharpsight/atelier", Z = "Essai " + Date.now().toString(36);
@@ -45,10 +45,6 @@ const xlsx = (who, slug) => who("POST", "export", new URLSearchParams({ format: 
 const t0 = Date.now(); r = await xlsx(A, s1); ok("a report with one dead source still exports", r.status === 200 && r.b.subarray(0, 2).toString() === "PK", r.j?.error); console.log("     " + (Date.now() - t0) + " ms, " + r.b.length + " bytes");
 writeFileSync(process.argv[2] || "atelier-code/essai-export.xlsx", r.b);
 ok("a client cannot export a private report", (await xlsx(C, s1)).status === 404);
-
-// ── duplicates ──
-r = await A("GET", "reports/duplicates"); ok("the copy is found", r.j.same.some(g => g.some(x => x.slug === s1) && g.some(x => x.slug === s2)));
-ok("an analyst is not shown private reports", !(await N("GET", "reports/duplicates")).j.same.some(g => g.some(x => x.slug === s1)));
 
 // ── views ──
 await label("domaine", "add", Z); r = await A("POST", "published/bulk", { views: [far.view_id], domaine: Z, listed: true });

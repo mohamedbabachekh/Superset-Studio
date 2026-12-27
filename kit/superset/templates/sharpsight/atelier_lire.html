@@ -40,6 +40,7 @@
 <main id="ss-atelier">
   <header class="head"><a class="b ghost icon" href="/sharpsight/atelier/rapports/" aria-label="Retour aux rapports" title="Retour aux rapports"><svg class="ic"><use href="#i-left"/></svg></a>
     <h1 id="name"></h1><span class="muted" id="where"></span><span class="grow"></span>
+    <a class="b ghost" id="more" hidden href="/sharpsight/atelier/?rapport={{ slug | urlencode }}&amp;tableau=nouveau"><svg class="ic"><use href="#i-plus"/></svg>Ajouter un tableau</a>
     {% if may_define %}<a class="b ghost" id="yaml" href="/sharpsight/atelier/api/reports/{{ slug | urlencode }}/bundle" download><svg class="ic"><use href="#i-code"/></svg>Exporter en YAML</a>{% endif %}
     <button class="b tint" id="whole" title="Un classeur : un sommaire, puis une feuille par tableau"><svg class="ic"><use href="#i-sheet"/></svg>Exporter tout en Excel</button>
     <button class="b" id="again"><svg class="ic"><use href="#i-redo"/></svg>Actualiser</button></header>
@@ -54,7 +55,7 @@
   var S=window.SSA,$=S.$,esc=S.esc,ic=S.ic,SLUG={{ slug | tojson }},MAY_DEFINE={{ 'true' if may_define else 'false' }};
   var AT_ONCE=2,PAGE=200,blocks=[],got=[],queue=[],busy=0,answers={},eye=null,round=0,rep={};
 
-  function ask(b){return {view:b.view,columns:b.columns.map(function(c){return {name:c.name,agg:c.agg};}),
+  function ask(b){return {view:b.view,columns:b.columns.map(function(c){return c.formula?{name:c.name,label:c.label,formula:c.formula}:{name:c.name,agg:c.agg,label:c.label};}),
     filters:b.filters||[],sort:b.sort||[],limit:b.limit||10000};}
   function dot(i,k){var d=document.querySelector('#toc [data-go="'+i+'"] .dot');if(d)d.className='dot '+k;}
   function body(i){return document.querySelector('#b'+i+' .bb');}
@@ -68,10 +69,10 @@
     (answers[key]=answers[key]||S.api('run',{body:q})).then(function(j){
       if(mine!==round)return;
       got[i]={j:j,shown:PAGE};dot(i,'ok');
-      meta(i,S.fmt(j.rows.length)+(j.rows.length>1?' lignes':' ligne')+' · '+S.fmt(j.ms/1000,1)+' s');draw(i);
+      meta(i,count(j));draw(i);
     }).catch(function(e){if(mine!==round)return;delete answers[key];got[i]={err:1};dot(i,'bad');meta(i,'');
       body(i).innerHTML='<div class="msg bad" role="alert">'+esc(e.message)+'<br><br><button class="b small" data-retry="'+i+'">Réessayer</button></div>';
-    }).then(function(){busy--;next();});
+    }).then(function(){if(mine===round)busy--;next();});
   }
 
   // A cross-table is laid out here from the long rows the query returned.
@@ -105,7 +106,8 @@
     var t=g.t=g.t||(b.pivot?cross(b,j):{heads:b.columns.map(function(c){return c.label||c.name;}),rows:j.rows});
     var num=t.heads.map(function(_,n){return t.rows.some(function(r){return typeof r[n]==='number';});});
     // one column, one number of decimals
-    var dec=num.map(function(is,n){return is&&t.rows.some(function(r){return typeof r[n]==='number'&&!Number.isInteger(r[n]);})?2:0;});
+    var dec=num.map(function(is,n){var c=b.pivot?null:b.columns[n];
+      if(c&&c.dec!=null)return c.dec;return is&&t.rows.some(function(r){return typeof r[n]==='number'&&!Number.isInteger(r[n]);})?2:0;});
     var left=t.rows.length-g.shown;
     body(i).innerHTML='<table class="l"><thead><tr>'+t.heads.map(function(h,n){return '<th'+(num[n]?' class="num"':'')+'>'+esc(h)+'</th>';}).join('')
       +'</tr></thead><tbody>'+t.rows.slice(0,g.shown).map(function(r){return '<tr>'+r.map(function(v,n){
@@ -119,6 +121,10 @@
     $('sheets').innerHTML=blocks.map(function(b,i){
       return '<section class="box" id="b'+i+'" data-i="'+i+'"><div class="bh"><h2>'+esc(b.title)+'</h2>'
         +(b.source?'<span class="tag">'+esc(b.source)+'</span>':'')+'<span class="muted m"></span><span class="grow"></span>'
+        +(rep.may_change?'<a class="b tint small" href="'+S.ROOT+'/?rapport='+encodeURIComponent(SLUG)+'&amp;tableau='+i+'">'+ic('cog')+'Modifier</a>':'')
+        +(rep.may_change&&blocks.length>1?'<button class="b ghost small icon" data-mv="'+i+'" data-to="'+(i-1)+'" aria-label="Monter" title="Monter"'+(i?'':' disabled')+'>'+ic('up')+'</button>'
+          +'<button class="b ghost small icon" data-mv="'+i+'" data-to="'+(i+1)+'" aria-label="Descendre" title="Descendre"'+(i<blocks.length-1?'':' disabled')+'>'+ic('dn')+'</button>'
+          +'<button class="b ghost small icon" data-rm="'+i+'" aria-label="Retirer ce tableau" title="Retirer ce tableau">'+ic('bin')+'</button>':'')
         +(b.sql?'<button class="b ghost small icon" data-sql="'+i+'" aria-label="Voir la requête" title="Voir la requête">'+ic('code')+'</button>':'')
         +(b.exportable&&!b.problem?'<button class="b ghost small" data-xlsx="'+i+'">'+ic('down')+'Excel</button>':'')+'</div>'
         +'<div class="bb">'+(b.problem?'<div class="msg bad">'+esc(b.problem)+'</div>':'<div class="msg">En attente</div>')+'</div>'
@@ -129,11 +135,27 @@
       {root:$('sheets'),rootMargin:'300px'});
     document.querySelectorAll('#sheets .box').forEach(function(x){eye.observe(x);});
   }
+  // Move or remove a table. What was already read is kept, so nothing is asked of the sources again.
+  function change(what){
+    S.api('reports/'+encodeURIComponent(SLUG)+'/tables',{body:Object.assign({was:rep.updated_at},what)}).then(function(j){
+      rep.updated_at=j.updated_at;round++;queue=[];busy=0;
+      var b=blocks.splice(what.at,1)[0],g=got.splice(what.at,1)[0];
+      while(got.length<blocks.length)got.push(undefined);
+      if(what.action==='move'){blocks.splice(what.to,0,b);got.splice(what.to,0,g);}
+      got=got.map(function(x){return x&&x.j?x:null;});layout();
+      got.forEach(function(x,i){if(x){dot(i,'ok');meta(i,count(x.j));draw(i);}});
+      if(what.action==='move')$('b'+what.to).scrollIntoView({block:'start'});else S.toast('Tableau retiré');
+    }).catch(function(e){S.note('err',e.message);});
+  }
+  function count(j){return S.fmt(j.rows.length)+(j.rows.length>1?' lignes':' ligne')+' · '+S.fmt(j.ms/1000,1)+' s';}
   $('ss-atelier').addEventListener('click',function(e){
     function hit(a){var x=e.target.closest('['+a+']');return x?+x.getAttribute(a):null;}
     var i;
     if(e.target.closest('#whole')){S.download('xlsx',{report:SLUG});return;}
-    if(e.target.closest('#again')){round++;got=[];queue=[];answers={};layout();return;}
+    if(e.target.closest('#again')){round++;got=[];queue=[];busy=0;answers={};layout();return;}
+    if((i=hit('data-mv'))!==null){change({action:'move',at:i,to:hit('data-to')});return;}
+    if((i=hit('data-rm'))!==null){S.ask('Retirer ce tableau ?','« '+blocks[i].title+' » sera retiré du rapport. Les données ne sont pas touchées.','Retirer',true)
+      .then(function(y){if(y)change({action:'delete',at:i});});return;}
     if((i=hit('data-go'))!==null){$('b'+i).scrollIntoView({block:'start'});return;}
     if((i=hit('data-retry'))!==null){got[i]=null;want(i);return;}
     if((i=hit('data-more'))!==null){got[i].shown+=PAGE;draw(i);return;}
@@ -143,7 +165,8 @@
   S.api('reports/'+encodeURIComponent(SLUG)).then(function(j){
     if(!j.multi){location.replace(S.ROOT+'/?rapport='+encodeURIComponent(SLUG));return;}
     rep=j;blocks=j.state.blocks||[];$('name').textContent=j.name;document.title=j.name;
-    $('where').textContent=(j.folder||'').split('/').join(' › ');layout();
+    $('where').textContent=(j.folder||'').split('/').join(' › ');$('more').hidden=!j.may_change;layout();
+    var to=/^#b\d+$/.test(location.hash)&&$(location.hash.slice(1));if(to)to.scrollIntoView({block:'start'});
   }).catch(function(e){S.note('err',e.message);});
 })();
 </script>

@@ -19,7 +19,8 @@
     <input class="title" id="rname" value="Nouveau rapport" maxlength="120" aria-label="Nom du rapport" title="Renommer">
     <span class="muted" id="state"></span>
     <span class="grow"></span>
-    <div class="menu">
+    <a class="b ghost" id="btn-back" hidden><svg class="ic"><use href="#i-left"/></svg>Retour au rapport</a>
+    <div class="menu" id="m-open">
       <button class="b ghost" data-menu aria-expanded="false" id="btn-open"><svg class="ic"><use href="#i-folder"/></svg>Mes rapports</button>
       <div class="sheet" id="reports" style="width:320px;max-height:420px;overflow:auto"></div>
     </div>
@@ -32,7 +33,7 @@
       </div>
     </div>
     <button class="b main" id="btn-save" disabled>Enregistrer</button>
-    <div class="menu">
+    <div class="menu" id="m-more">
       <button class="b ghost icon" data-menu aria-expanded="false" id="btn-more" aria-label="Autres actions" title="Autres actions"><svg class="ic"><use href="#i-more"/></svg></button>
       <div class="sheet">
         <button class="it" data-do="new"><svg class="ic"><use href="#i-plus"/></svg>Nouveau rapport</button>
@@ -73,7 +74,7 @@
           <div class="sheet" style="width:250px"><div class="pad" style="display:flex;flex-direction:column;gap:12px">
             <div><label class="lab" for="lim">Nombre maximal de lignes</label>
               <select class="in" id="lim"><option value="200">200</option><option value="1000">1 000</option><option value="5000">5 000</option><option value="10000">10 000</option></select></div>
-            <label class="chk"><input type="checkbox" id="tot">Ligne d’ensemble</label>
+            <label class="chk" id="l-tot"><input type="checkbox" id="tot">Ligne d’ensemble</label>
             <label class="chk"><input type="checkbox" id="tight">Lignes compactes</label>
           </div></div>
         </div>
@@ -107,8 +108,14 @@
 
   function fresh(view){return {view:view,cols:[],flts:[],sort:[],limit:1000,totals:true,dens:'',page:0,sel:null,sql:false,last:null,slug:null,dirty:false};}
   function view(){return VIEWS[st.view]||null;}
-  function def(n){var x=view(),r=null;if(x)x.columns.forEach(function(c){if(c.name===n)r=c;});return r||{name:n,type:'string',aggs:[]};}
-  function lab(n){return S.nice(def(n).label,n);}
+  function calcOf(n){return st.cols.filter(function(c){return c.formula&&c.name===n;})[0];}
+  // A calculated column is a number until its rows say otherwise (a label built with SI, for instance).
+  function calcKind(n){var L=st.last,at=L?(L.columns||[]).indexOf(n):-1;
+    return at>=0&&L.rows.slice(0,300).some(function(r){return typeof r[at]==='string';})?'string':'number';}
+  function calcDec(n){var L=st.last,at=L?(L.columns||[]).indexOf(n):-1;      // whole numbers are shown whole
+    return at>=0&&L.rows.every(function(r){return r[at]==null||Number.isInteger(r[at]);})?0:2;}
+  function def(n){var x=view(),r=null,k=calcOf(n);if(k)return {name:n,label:k.label,type:calcKind(n),aggs:[],decimals:calcDec(n)};if(x)x.columns.forEach(function(c){if(c.name===n)r=c;});return r||{name:n,type:'string',aggs:[]};}
+  function lab(n){var c=st.cols.filter(function(x){return x.name===n;})[0];return c&&c.label||S.nice(def(n).label,n);}
   function kind(n){var t=def(n).type;return t==='number'?'number':t==='date'?'date':'string';}
   function dec(c){
     if(c.dec!=null)return c.dec;
@@ -124,8 +131,12 @@
   }
   function touch(){st.dirty=true;chrome();}
   function chrome(){
-    $('state').textContent=st.from?'Rapport de '+st.from+'. Enregistrer en crée une copie à votre nom.':st.slug?(st.dirty?'Modifications non enregistrées':'Enregistré'):'';
-    $('btn-save').disabled=!st.cols.length||(!!st.slug&&!st.dirty);
+    var b=st.block;
+    $('m-open').hidden=$('m-more').hidden=$('l-tot').hidden=!!b;$('btn-back').hidden=!b;
+    if(b)$('btn-back').href=S.ROOT+'/lire/'+encodeURIComponent(b.slug);
+    if(b){$('state').textContent='Tableau de « '+b.report+' »'+(st.dirty?'. Modifications non enregistrées':'');}
+    else $('state').textContent=st.from?'Rapport de '+st.from+'. Enregistrer en crée une copie à votre nom.':st.slug?(st.dirty?'Modifications non enregistrées':'Enregistré'):'';
+    $('btn-save').disabled=!st.cols.length||((!!st.slug||!!b)&&!st.dirty);
     var x=view();
     $('btn-exp').disabled=!(st.last&&st.last.rows.length);
     document.querySelectorAll('[data-export="xlsx"],[data-export="csv"]').forEach(function(b){b.hidden=!!(x&&x.exportable===false);});
@@ -191,8 +202,9 @@
   function shelves(){
     $('cols').innerHTML=st.cols.map(function(c,i){
       return '<span class="chip'+(st.sel===i?' sel':'')+'" draggable="true" data-chip="'+i+'"><button data-col="'+i+'" title="Régler cette colonne">'+esc(lab(c.name))
-        +(c.agg&&c.agg!=='none'?' <i>'+AGG[c.agg].toLowerCase()+'</i>':'')+'</button><button class="x" data-del="'+i+'" aria-label="Retirer '+esc(lab(c.name))+'">'+ic('x')+'</button></span>';
-    }).join('')||'<span class="hint">Cochez des colonnes à gauche, ou glissez-les ici.</span>';
+        +(c.formula?' <i>formule</i>':c.agg&&c.agg!=='none'?' <i>'+AGG[c.agg].toLowerCase()+'</i>':'')+'</button><button class="x" data-del="'+i+'" aria-label="Retirer '+esc(lab(c.name))+'">'+ic('x')+'</button></span>';
+    }).join('')+(st.cols.length?'<button class="b ghost small" data-calc>'+ic('plus')+'Colonne calculée</button>'
+      :'<span class="hint">Cochez des colonnes à gauche, ou glissez-les ici.</span>');
     $('flts').innerHTML=st.flts.map(function(f,i){
       return '<span class="chip"><button data-fedit="'+i+'" title="Modifier ce filtre">'+esc(lab(f.name))+' <i>'+esc(filterText(f))+'</i></button>'
         +'<button class="x" data-fdel="'+i+'" aria-label="Retirer le filtre '+esc(lab(f.name))+'">'+ic('x')+'</button></span>';
@@ -208,6 +220,8 @@
     var d=def(c.name),s=st.sort.filter(function(x){return x.name===c.name;})[0],h='';
     h='<div class="top"><h2 class="grow">'+esc(lab(c.name))+'</h2><button class="b ghost small icon" data-close aria-label="Fermer">'+ic('x')+'</button></div><div class="body">';
     if(d.note)h+='<p class="muted">'+esc(d.note)+'</p>';
+    h+='<div><label class="lab" for="p-label">Titre</label><input class="in" id="p-label" maxlength="200" value="'+esc(lab(c.name))+'"></div>';
+    if(c.formula)h+='<div><span class="lab">Formule</span><p class="calc">'+esc(said(c.formula))+'</p><button class="b" data-calcedit="'+st.sel+'">'+ic('cog')+'Modifier la formule</button></div>';
     if((d.aggs||[]).length)h+='<div><label class="lab" for="p-agg">Calcul</label><select class="in" id="p-agg">'
       +d.aggs.concat(['none']).map(function(a){return '<option value="'+a+'"'+((c.agg||'none')===a?' selected':'')+'>'+(a==='none'?'Aucun (valeurs détaillées)':AGG[a])+'</option>';}).join('')+'</select></div>';
     h+='<div><span class="lab">Tri</span><div class="pair"><button class="b'+(s&&s.dir==='asc'?' on':'')+'" data-dir="asc">'+ic('up')+'Croissant</button>'
@@ -219,6 +233,48 @@
       +'<button class="b" data-move="1"'+(st.sel===st.cols.length-1?' disabled':'')+'>Droite'+ic('right')+'</button></div></div>'
       +'<button class="b ghost red" data-del="'+st.sel+'">'+ic('bin')+'Retirer du rapport</button></div>';
     p.innerHTML=h;
+  }
+
+  // ── calculated columns ──
+  // A formula is kept with the columns' own names, so renaming a heading never breaks one; it is shown and
+  // typed with the headings. Two columns with the same heading are told apart by their own names.
+  function token(c){var l=lab(c.name);
+    return /[\[\]]/.test(l)||st.cols.filter(function(x){return lab(x.name).toLowerCase()===l.toLowerCase();}).length>1?c.name:l;}
+  function said(f){return f.replace(/\[([^\[\]]+)\]/g,function(all,n){var c=st.cols.filter(function(x){return x.name===n.trim();})[0];return c?'['+token(c)+']':all;});}
+  function meant(f){return f.replace(/\[([^\[\]]+)\]/g,function(all,n){n=n.trim().toLowerCase();
+    var c=st.cols.filter(function(x){return token(x).toLowerCase()===n;})[0]||st.cols.filter(function(x){return x.name.toLowerCase()===n;})[0];
+    return c?'['+c.name+']':all;});}
+  var FN=[['SI(','SI(condition; valeur si vrai; valeur si faux)'],['ARRONDI(','ARRONDI(valeur; décimales)'],['ABS(','ABS(valeur) : sans le signe'],
+    ['MIN(','MIN(a; b; …) : la plus petite'],['MAX(','MAX(a; b; …) : la plus grande'],['SIVIDE(','SIVIDE(valeur; remplacement) : quand la case est vide']];
+  function calcDialog(i){
+    var was=i==null?null:st.cols[i],d=$('dlg'),others=st.cols.filter(function(c){return c!==was;});
+    d.innerHTML='<div class="calcd"><h2>'+(was?'Modifier la colonne calculée':'Colonne calculée')+'</h2>'
+      +'<label class="lab" for="k-name">Titre</label><input class="in" id="k-name" maxlength="200" value="'+esc(was?lab(was.name):'')+'" placeholder="Taux de coupure (%)">'
+      +'<label class="lab" for="k-f">Formule</label><textarea class="in code" id="k-f" rows="3" maxlength="1000" spellcheck="false" placeholder="[Coupures] / [Appels] * 100">'+esc(was?said(was.formula):'')+'</textarea>'
+      +'<p class="kerr" id="k-err" role="alert" hidden></p>'
+      +'<span class="lab">Colonnes du tableau</span><div class="picks">'+others.map(function(c){return '<button type="button" class="b small" data-ins="['+esc(token(c))+']">'+esc(lab(c.name))+'</button>';}).join('')+'</div>'
+      +'<span class="lab">Fonctions</span><div class="picks">'+FN.map(function(f){return '<button type="button" class="b small" data-ins="'+f[0]+'" title="'+esc(f[1])+'">'+f[0].slice(0,-1)+'</button>';}).join('')+'</div>'
+      +'<p class="help">Signes : + − * / et & pour coller des textes. Les arguments se séparent par « ; ». Exemple : SI([Débit] < 5; "Faible"; "Correct"). '
+      +'Une division par zéro laisse la case vide.</p>'
+      +'<div class="acts"><button type="button" class="b" data-kno>Annuler</button><button type="button" class="b main" data-kyes>'+(was?'Appliquer':'Ajouter')+'</button></div></div>';
+    var f=d.querySelector('#k-f'),nm=d.querySelector('#k-name'),err=d.querySelector('#k-err');
+    function end(){d.removeEventListener('click',click);d.removeEventListener('cancel',end);if(d.open)d.close();}
+    function wrong(m,el){err.textContent=m;err.hidden=false;el.focus();}
+    function click(e){
+      var p=e.target.closest('[data-ins]');
+      if(p){f.setRangeText(p.getAttribute('data-ins'),f.selectionStart,f.selectionEnd,'end');f.focus();return;}
+      if(e.target.closest('[data-kno]')){end();return;}
+      var yes=e.target.closest('[data-kyes]');if(!yes)return;
+      var title=nm.value.trim().replace(/\s+/g,' ');
+      if(!title){wrong('Donnez un titre à la colonne.',nm);return;}
+      var col=Object.assign({},was||{},{name:was?was.name:'calc_'+Date.now().toString(36),agg:'none',label:title,formula:meant(f.value.trim().replace(/^=\s*/,''))});
+      if(!col.formula){wrong('Écrivez une formule.',f);return;}
+      var next=st.cols.slice();if(was)next[i]=col;else next.push(col);
+      yes.disabled=true;
+      S.api('formula',{body:{view:st.view,columns:next}}).then(function(){end();st.cols=next;touch();redraw();})
+        .catch(function(x){yes.disabled=false;wrong(x.message,f);});
+    }
+    d.addEventListener('click',click);d.addEventListener('cancel',end);d.showModal();(was?f:nm).focus();
   }
 
   // ── filter editor ──
@@ -356,12 +412,18 @@
   function redraw(){closeFilter();chrome();panel();shelves();inspector();run();}
 
   // ── changes ──
+  // An imported query already returns the lines its author wanted: a sum added on its own would fold them.
+  function usual(n){
+    if(String(st.view).indexOf('rdl.q_')===0&&!st.cols.some(function(c){return c.agg&&c.agg!=='none';}))return 'none';
+    return (def(n).aggs||[])[0]||'none';}
   function add(name,at){
     if(st.cols.some(function(c){return c.name===name;}))return;
-    var a=def(name).aggs||[];
-    st.cols.splice(at==null?st.cols.length:at,0,{name:name,agg:a[0]||'none'});st.sel=null;touch();redraw();
+    st.cols.splice(at==null?st.cols.length:at,0,{name:name,agg:usual(name)});st.sel=null;touch();redraw();
   }
-  function del(i){var c=st.cols.splice(i,1)[0];if(!c)return;
+  function del(i){var c=st.cols[i];if(!c)return;
+    var user=st.cols.filter(function(x){return x.formula&&x.formula.indexOf('['+c.name+']')>=0;})[0];
+    if(user){S.toast('« '+lab(user.name)+' » utilise cette colonne. Retirez d\u2019abord ce calcul.');panel();return;}
+    st.cols.splice(i,1);
     st.sort=st.sort.filter(function(s){return s.name!==c.name;});st.sel=null;touch();redraw();}
   function addFilter(name){
     var i=-1;st.flts.forEach(function(f,k){if(f.name===name)i=k;});
@@ -378,12 +440,12 @@
     else cur.dir=dir||'desc';
     touch();inspector();run();
   }
-  function start(v){st=fresh(v);$('rname').value='Nouveau rapport';$('seek').value='';url();S.note('');redraw();}
+  function start(v){var b=st.block,t=$('rname').value;st=fresh(v);st.block=b;$('rname').value=b?t:'Nouveau rapport';$('seek').value='';url();S.note('');redraw();}
   function safe(go){                                  // never lose unsaved work without asking
     if(!(st.dirty&&st.cols.length))return go();
     S.ask('Abandonner les modifications ?','Les modifications de « '+$('rname').value+' » n\u2019ont pas été enregistrées.','Abandonner',true).then(function(y){if(y)go();else panel();});
   }
-  function url(){history.replaceState(history.state,'',S.ROOT+'/'+(st.slug?'?rapport='+encodeURIComponent(st.slug):''));}
+  function url(){if(st.block)return;history.replaceState(history.state,'',S.ROOT+'/'+(st.slug?'?rapport='+encodeURIComponent(st.slug):''));}
 
   // ── saved reports ──
   function state(){return {view:st.view,columns:st.cols,filters:st.flts.filter(ready),sort:st.sort,limit:st.limit,dens:st.dens,totals:st.totals,name:$('rname').value.trim()||'Rapport'};}
@@ -393,14 +455,39 @@
       +(r.mine?'<button class="b ghost small icon" data-killr="'+esc(r.slug)+'" aria-label="Supprimer '+esc(r.name)+'" title="Supprimer">'+ic('bin')+'</button>':'')+'</div>';}).join('')
       ||'<p class="pad muted">Aucun rapport enregistré.</p>';
     $('reports').innerHTML+='<hr><a class="it" href="'+S.ROOT+'/rapports/">'+ic('folder')+'Voir tous les rapports</a>';}).catch(function(e){$('reports').innerHTML='<p class="pad">'+esc(e.message)+'</p>';});}
+  // One table of a report of several: only it is sent, and the report page shows the result.
+  function saveBlock(){
+    var b=st.block,s=state();
+    S.api('reports/'+encodeURIComponent(b.slug)+'/tables',{body:{action:b.at==null?'add':'save',at:b.at,was:b.was,title:$('rname').value,state:s}})
+      .then(function(j){st.dirty=false;location.href=S.ROOT+'/lire/'+encodeURIComponent(b.slug)+'#b'+j.at;})
+      .catch(function(e){chrome();S.note('err',e.message);});
+  }
+  function openBlock(rep,at){
+    var b=at==null?null:(rep.state.blocks||[])[at];
+    if(!rep.multi||!rep.may_change||(at!=null&&!b)){location.replace(S.ROOT+'/lire/'+encodeURIComponent(rep.slug));return;}
+    st=fresh(b&&VIEWS[b.view]?b.view:ORDER[0]||null);
+    st.block={slug:rep.slug,at:at,report:rep.name,was:rep.updated_at};st.totals=false;
+    if(b&&VIEWS[b.view]){
+      var ok={};view().columns.forEach(function(c){ok[c.name]=1;});
+      st.cols=(b.columns||[]).filter(function(c){return ok[c.name]||c.formula;}).map(function(c){return Object.assign({},c);});
+      st.flts=(b.filters||[]).slice();st.sort=(b.sort||[]).slice();
+      st.limit=[200,1000,5000,10000].indexOf(b.limit)>=0?b.limit:10000;
+    }
+    $('rname').value=b?b.title:'Nouveau tableau';$('rname').setAttribute('aria-label','Titre du tableau');document.title=$('rname').value;
+    redraw();
+    if(b&&b.pivot)S.note('','Ce tableau est croisé. Vous voyez ici ses lignes ; la page du rapport les présente en colonnes.');
+    else if(b&&!VIEWS[b.view])S.note('warn','La requête de ce tableau n’a pas pu être reprise. Choisissez des données publiées pour le refaire.');
+  }
   function save(){
     $('btn-save').disabled=true;
+    if(st.block){saveBlock();return;}
     S.api('reports',{body:{slug:st.slug,name:$('rname').value.trim()||'Rapport',state:state()}})
       .then(function(j){st.slug=j.slug;st.from=null;st.dirty=false;url();chrome();S.note('');S.toast('Rapport enregistré');listReports();})
       .catch(function(e){chrome();S.note('err',e.message);});
   }
   function openReport(slug){
     S.api('reports/'+encodeURIComponent(slug)).then(function(j){
+      if(j.multi){location.replace(S.ROOT+'/lire/'+encodeURIComponent(slug));return;}
       var s=j.state||{};st=fresh(VIEWS[s.view]?s.view:null);
       st.cols=s.columns||[];st.flts=s.filters||[];st.sort=Array.isArray(s.sort)?s.sort:s.sort?[s.sort]:[];
       st.limit=[200,1000,5000,10000].indexOf(s.limit)>=0?s.limit:1000;st.dens=s.dens==='tight'?'tight':'';st.totals=s.totals!==false;st.slug=j.mine?j.slug:null;st.from=j.mine?null:j.owner;
@@ -409,6 +496,7 @@
       if(!st.view){var name=j.name;st=fresh(ORDER[0]||null);url();redraw();$('rname').value='Nouveau rapport';
         S.note('warn','« '+name+' » ne peut plus être ouvert : ses données ne sont plus publiées.');return;}
       var ok={};view().columns.forEach(function(c){ok[c.name]=1;});
+      st.cols.forEach(function(c){if(c.formula)ok[c.name]=1;});
       function keep(c){return ok[c.name];}
       var gone=st.cols.filter(function(c){return !ok[c.name];}).map(function(c){return S.nice('',c.name);});
       st.cols=st.cols.filter(keep);st.flts=st.flts.filter(keep);st.sort=st.sort.filter(keep);st.dirty=true;
@@ -430,7 +518,7 @@
     copy:function(){st.slug=null;st.from=null;st.dirty=true;$('rname').value+=' (copie)';url();chrome();S.toast('Copie créée. Enregistrez-la pour la conserver.');},
     sql:function(){st.sql=!st.sql;$('it-sql').querySelector('span').textContent=st.sql?'Afficher le tableau':'Afficher la requête SQL';render();},
     run:run,
-    all:function(){st.cols=view().columns.slice(0,25).map(function(c){return {name:c.name,agg:(c.aggs||[])[0]||'none'};});touch();redraw();}};
+    all:function(){st.cols=view().columns.slice(0,25).map(function(c){return {name:c.name,agg:usual(c.name)};});touch();redraw();}};
   var root=$('ss-atelier');
   document.addEventListener('click',function(e){
     if(!e.target.closest)return;
@@ -451,6 +539,8 @@
       S.ask('Supprimer ce rapport ?','« '+r.name+' » sera supprimé définitivement.','Supprimer',true).then(function(y){if(!y)return;
         S.api('reports/'+encodeURIComponent(a),{method:'DELETE'}).then(function(){if(st.slug===a){st.slug=null;st.dirty=true;url();chrome();}S.toast('Rapport supprimé');listReports();})
           .catch(function(x){S.note('err',x.message);});});return;}
+    if(t.closest('[data-calc]')){calcDialog(null);return;}
+    if((a=hit('data-calcedit'))!==null){calcDialog(+a);return;}
     if((a=hit('data-fadd'))!==null){addFilter(a);return;}
     if((a=hit('data-fedit'))!==null){editFilter(+a);return;}
     if((a=hit('data-fdel'))!==null){closeFilter();st.flts.splice(+a,1);touch();panel();shelves();run();return;}
@@ -483,6 +573,7 @@
     if(t.id==='tot'){st.totals=t.checked;touch();run();return;}
     if(t.id==='tight'){st.dens=t.checked?'tight':'';touch();render();return;}
     var c=st.cols[st.sel];if(!c)return;
+    if(t.id==='p-label'){var l=t.value.trim();if(l)c.label=l;else if(!c.formula)delete c.label;touch();shelves();inspector();render();return;}
     if(t.id==='p-agg'){c.agg=t.value;delete c.dec;touch();shelves();inspector();run();}
     if(t.id==='p-dec'){c.dec=+t.value;touch();render();}
     if(t.id==='p-bar'){c.bar=t.checked;touch();render();}
@@ -523,13 +614,18 @@
     if(z.id==='z-cols')add(d.field,at);else addFilter(d.field);});
   window.addEventListener('beforeunload',function(e){if($('ss-atelier')&&st.dirty&&st.cols.length)e.preventDefault();});
 
-  S.api('views').then(function(j){
+  var q=new URLSearchParams(location.search),slug=q.get('rapport'),vue=q.get('vue'),tab=slug?q.get('tableau'):null,rep=null;
+  var at=/^\d+$/.test(tab||'')?+tab:null;
+  (tab===null?Promise.resolve(null):S.api('reports/'+encodeURIComponent(slug))).then(function(j){
+    rep=j;var b=j&&at!=null?((j.state||{}).blocks||[])[at]:null;
+    return S.api('views'+(b&&b.view?'?avec='+encodeURIComponent(b.view):''));
+  }).then(function(j){
     j.views.forEach(function(x){VIEWS[x.id]=x;ORDER.push(x.id);});
     // Views somebody has named come first; one still showing its technical name is not what to open on.
     function raw(id){var l=VIEWS[id].label;return !l||l===id||l===id.split('.').pop()?1:0;}
     ORDER.sort(function(a,b){return raw(a)-raw(b)||S.nice(VIEWS[a].label,a).localeCompare(S.nice(VIEWS[b].label,b),'fr');});
-    var q=new URLSearchParams(location.search),slug=q.get('rapport'),vue=q.get('vue');
     // « vue » is the console handing over a view it has just published: open the builder on it.
+    if(rep){openBlock(rep,at);return;}
     if(slug)openReport(slug);
     else if(vue&&VIEWS[vue]){start(vue);S.note('','Nouveau rapport sur « '+S.nice(VIEWS[vue].label,vue)+' ». Choisissez les colonnes, puis enregistrez.');}
     else start(ORDER[0]||null);

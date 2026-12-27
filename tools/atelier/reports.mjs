@@ -183,8 +183,13 @@ ok("admin", "and so is a share written in the file", got.shared === false, Strin
 // ── 5. a composition travels with its parts ──────────────────────────────────────────────────────────
 console.log("\n— a composition brings its parts along —");
 {
+  // its own composition, removed at the end: nothing on the kit has to be there already
+  const MINE = "atelier.v_essai_rapports";
+  await A.post("/api/published", { database_id: 1, schema_name: "atelier", object_name: "v_essai_rapports", label: "Essai composé",
+    audience: "team", max_rows: 10000, compose: { kind: "enrich", parts: [
+      { view: "rapports.v_qualite_region_jour", prefix: "dk", key: ["region"] }, { view: "bi.mart_cem_qoe_daily", prefix: "cem", key: ["region"] }] } });
   const views = (await (await A.get("/api/published")).json()).views || [];
-  const comp = views.find(v => v.compose);
+  const comp = views.find(v => v.view_id === MINE);
   // The kit keeps its compositions withdrawn between runs, so this one is published for the duration
   // of the check and handed back exactly as it was found.
   const wasOn = !!(comp && comp.enabled);
@@ -214,6 +219,8 @@ console.log("\n— a composition brings its parts along —");
     ok("admin", "and the composition is left as it was found", !!now && !!now.enabled === wasOn,
        String(now && now.enabled));
   }
+  await A.post(`/api/published/${encodeURIComponent(MINE)}/enabled`, { enabled: false });
+  await A.post(`/api/published/${encodeURIComponent(MINE)}/delete`, {});
 }
 
 // ── 6. tidy up ───────────────────────────────────────────────────────────────────────────────────────

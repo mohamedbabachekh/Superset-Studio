@@ -298,80 +298,6 @@ def move_reports(slugs: list, folder: str | None, owner: str | None) -> int:
     return done
 
 
-# ── the same report twice ────────────────────────────────────────────────────────────────────────────
-_QUOTED = re.compile(r"('[^']*(?:''[^']*)*')|/\*.*?\*/|--[^\n]*", re.S)
-
-
-def _bare(sql: str) -> str:
-    """The query without what does not change its answer: comments, spacing, keyword case. Text between
-    quotes is left alone, because 'Casa' and 'CASA' are not the same filter."""
-    out, code = [], []
-
-    def flush():
-        part = " ".join(" ".join(code).split()).lower()
-        for c in "(),=<>+*/-":
-            part = part.replace(" " + c, c).replace(c + " ", c)
-        out.append(part)
-        code.clear()
-    # one pass, so that « -- » inside a quoted text is not taken for a comment
-    for i, part in enumerate(_QUOTED.split(sql or "")):
-        if i % 2 == 0:
-            code.append(part)
-        elif part:              # None is a comment: what surrounds it stays apart
-            flush()
-            out.append(part)
-    flush()
-    return "".join(out).strip().rstrip(";").strip()
-
-
-def duplicates() -> dict:
-    """Reports that ask the same questions. `same`: every table reads the same query, and nothing that was
-    noted about it (filters, computed columns) differs. `source`: the same, but the originals named
-    different databases, so the figures may differ. `inside`: all of a report is already in a bigger one.
-    A table whose query could not be read matches nothing."""
-    session = _session()
-    sql = {r[0]: f"{r[1]}|{_bare(r[2])}" for r in session.execute(text(
-        f"select view_id, database_id, coalesce(definition_sql, view_id) from {TABLE}"))}
-    rows = []
-    for r in session.execute(text(f"select slug, name, folder, owner, state_json, origin_json, view_id, updated_at from {REPORTS}")):
-        state, origin = json.loads(r.state_json or "{}"), json.loads(r.origin_json or "null") or {}
-        blocks = state["blocks"] if "blocks" in state else [state]
-        asks, notes, blind = [], [], not blocks
-        for b in blocks:
-            q = sql.get(b.get("view")) or (_bare(b.get("sql") or "") if b.get("sql") else "")
-            if not re.search(r"\b(select|with)\b|\|", q):
-                blind = True
-            asks.append(json.dumps([q, _plain(b.get("filters") or [])], ensure_ascii=False, sort_keys=True))
-            # a column computed in SSRS, or a filter left behind, is a difference the query does not show
-            notes += [str(n) for n in (b.get("notes") or [])]
-            if "blocks" not in state:
-                notes.append(json.dumps(sorted((c.get("name"), c.get("agg")) for c in state.get("columns") or [] if c.get("name"))))
-        if blind:
-            continue
-        rows.append({"slug": r.slug, "name": r.name, "folder": r.folder, "owner": r.owner, "tables": len(blocks),
-                     "multi": "blocks" in state, "updated_at": str(r.updated_at)[:19], "asks": frozenset(asks),
-                     "notes": tuple(sorted(set(notes + [str(n) for n in origin.get("notes") or []]))),
-                     "from": tuple(sorted(origin.get("sources") or {}))})
-    by: dict = {}
-    for r in rows:
-        by.setdefault((r["asks"], r["notes"]), []).append(r)
-    show = ("slug", "name", "folder", "owner", "tables", "multi", "updated_at", "from")
-    out: dict = {"same": [], "source": [], "inside": [], "checked": len(rows)}
-    for g in by.values():
-        if len(g) > 1:
-            kind = "same" if len({r["from"] for r in g}) == 1 else "source"
-            out[kind].append([{k: r[k] for k in show} for r in g])
-    first = [g[0] for g in by.values()]
-    for a in first:
-        big = [b for b in first if a["asks"] < b["asks"] and set(a["notes"]) <= set(b["notes"]) and a["from"] == b["from"]]
-        if big:
-            b = min(big, key=lambda x: len(x["asks"]))
-            out["inside"].append([{k: x[k] for k in show} for x in (a, b)])
-    for k in ("same", "source", "inside"):
-        out[k].sort(key=lambda g: (-len(g), g[0]["name"].lower()))
-    return out
-
-
 def put_imported_view(record: dict, username: str) -> None:
     """Store one RDL query. Two reports sharing a query share the row, so columns are added, not replaced,
     and a definition somebody corrected since is left as they corrected it."""
@@ -678,6 +604,81 @@ def to_contract(view: dict, connection: str | None = None) -> str:
 BUNDLE_VERSION = 1
 
 
+def _doc_column(c: dict) -> dict:
+    """One column as a file says it. A calculated one has a formula where the others have a calculation."""
+    out = {"name": c.get("name")}
+    if c.get("label"):
+        out["label"] = c["label"]
+    if c.get("formula"):
+        out["formula"] = c["formula"]
+    else:
+        out["agg"] = c.get("agg") or "none"
+    if c.get("dec") is not None:
+        out["decimals"] = c["dec"]
+    if c.get("bar"):
+        out["bars"] = True
+    return out
+
+
+def _read_column(c: dict) -> dict:
+    out = {"name": str(c.get("name")), "agg": "none" if c.get("formula") else str(c.get("agg") or "none")}
+    if c.get("label"):
+        out["label"] = " ".join(str(c["label"]).split())[:200]
+    if c.get("formula"):
+        out["formula"] = str(c["formula"])
+    if isinstance(c.get("decimals"), int):
+        out["dec"] = max(0, min(c["decimals"], 4))
+    if c.get("bars") is True:
+        out["bar"] = True
+    return out
+
+
+def fit_block(old: dict, state: dict, title: str, view: dict) -> dict:
+    """One table of a report, as the builder left it. What the builder does not show is kept: the layout
+    of a cross-table takes in the new columns and lets go of the removed ones."""
+    kinds = {c["name"]: c for c in view.get("columns") or []}
+    columns = []
+    for c in state.get("columns") or []:
+        c = _read_column(dict(c, decimals=c.get("dec"), bars=c.get("bar")))
+        c.setdefault("label", (kinds.get(c["name"]) or {}).get("label") or c["name"])
+        columns.append(c)
+    names, before = [c["name"] for c in columns], {c.get("name") for c in old.get("columns") or []}
+    pivot = old.get("pivot") if old.get("view") == state.get("view") else None
+    if pivot:
+        pivot = {k: [n for n in pivot.get(k) or [] if n in names] for k in ("rows", "cols", "values")}
+        for c in columns:
+            if c["name"] not in before:
+                figure = c.get("formula") or c["agg"] != "none" or (kinds.get(c["name"]) or {}).get("type") == "number"
+                pivot["values" if figure else "rows"].append(c["name"])
+        if not all(pivot.values()):
+            pivot = None                   # nothing left to cross: the table is shown as lines
+    made = [f"« {c['label']} »" for c in columns if c.get("formula")]
+    notes = [n for n in old.get("notes") or [] if not (" calculé" in n and any(m in n for m in made))]
+    return {"title": title or old.get("title") or "Tableau", "view": state.get("view"), "columns": columns,
+            "filters": _plain([{"name": f.get("name"), "op": f.get("op"), "value": f.get("value")}
+                               for f in state.get("filters") or [] if f.get("name")]),
+            "sort": [{"name": s["name"], "dir": "desc" if s.get("dir") == "desc" else "asc"}
+                     for s in state.get("sort") or [] if s.get("name") in names],
+            "limit": int(state.get("limit") or 10000), "pivot": pivot, "notes": notes, "problem": None}
+
+
+def change_blocks(slug: str, blocks: list, by: str, was: str, said: str) -> str | None:
+    """Write the tables of a report, unless it changed since `was`. Answers its new date, or nothing."""
+    session, state = _session(), {"blocks": blocks}
+    views = views_of_state(state)
+    done = session.execute(text(f"""
+        update {REPORTS} set state_json = :st, views_json = :v, view_id = :first, updated_by = :by, updated_at = now()
+        where slug = :s and left(cast(updated_at as text), 19) = :was"""), {
+        "st": json.dumps(state, ensure_ascii=False), "v": json.dumps(views), "first": (views or [""])[0],
+        "by": by, "s": slug, "was": was}).rowcount
+    session.commit()
+    if not done:
+        return None
+    file_report(slug, state)
+    note_history(slug, by, "modifié", said)
+    return get_report_any(slug)["updated_at"]
+
+
 def report_doc(report: dict) -> dict:
     """One saved report as named fields. Not the stored state blob: that is an internal shape, and a
     file somebody is expected to open and edit has to say what each line means."""
@@ -686,7 +687,7 @@ def report_doc(report: dict) -> dict:
         return {"id": report.get("slug"), "name": report.get("name"), "folder": report.get("folder") or None,
                 "description": report.get("description") or None, "tags": report.get("tags") or [],
                 "blocks": [{k: v for k, v in {
-                    "title": b.get("title"), "data": b.get("view"), "columns": b.get("columns"),
+                    "title": b.get("title"), "data": b.get("view"), "columns": [_doc_column(c) for c in b.get("columns") or []],
                     "filters": b.get("filters"), "sort": b.get("sort"), "limit": b.get("limit"),
                     "pivot": b.get("pivot"), "notes": b.get("notes"), "problem": b.get("problem"),
                     "sql": LiteralText(tidy_text(b["sql"])) if b.get("sql") else None}.items() if v}
@@ -700,8 +701,7 @@ def report_doc(report: dict) -> dict:
         "description": report.get("description") or None,
         "tags": report.get("tags") or [],
         "data": report.get("view_id"),
-        "columns": [{"name": c.get("name"), "agg": c.get("agg") or "none"}
-                    for c in (st.get("columns") or []) if c.get("name")],
+        "columns": [_doc_column(c) for c in (st.get("columns") or []) if c.get("name")],
         "filters": [_plain({"name": f.get("name"), "op": f.get("op"), "value": f.get("value")})
                     for f in (st.get("filters") or []) if f.get("name")],
         "sort": [{"name": o.get("name"), "dir": o.get("dir") or "asc"}
@@ -736,8 +736,7 @@ def read_report_doc(doc, where: str = "") -> dict:
     limit = int(limit) if isinstance(limit, int) and limit > 0 else 1000
     state = {
         "view": view_id,
-        "columns": [{"name": str(c.get("name")), "agg": str(c.get("agg") or "none")}
-                    for c in (doc.get("columns") or []) if isinstance(c, dict) and c.get("name")],
+        "columns": [_read_column(c) for c in (doc.get("columns") or []) if isinstance(c, dict) and c.get("name")],
         "filters": [_plain({"name": str(f.get("name")), "op": str(f.get("op") or "="),
                             "value": f.get("value")})
                     for f in (doc.get("filters") or []) if isinstance(f, dict) and f.get("name")],
@@ -1110,6 +1109,7 @@ def file_report(slug: str, state: dict, **where) -> None:
         origin = json.loads(raw or "null") or {"from": "fichier"}
         origin.update(tables=len(blocks), problems=sum(1 for b in blocks if b.get("problem")))
         if origin["from"] == "rdl":
+            origin["edited"] = True          # an RDL imported again leaves this one alone
             origin["status"] = status_of(blocks, origin.get("notes") or [])
         session.execute(text(f"update {REPORTS} set origin_json = :o where slug = :s"),
                         {"o": json.dumps(origin, ensure_ascii=False), "s": slug})

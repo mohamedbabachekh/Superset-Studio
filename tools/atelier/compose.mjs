@@ -247,9 +247,9 @@ ok("a recipe naming a view we have not got is refused", !(j.imported || []).leng
 
 // ── putting it back ──────────────────────────────────────────────────────────────────────────────────
 console.log("\n— putting it back —");
-await publish({ audience: "team" });
 await A.post(`/api/published/${encodeURIComponent(VID)}/enabled`, { enabled: false });
-console.log("  " + VID + " handed back to the team and withdrawn");
+await A.post(`/api/published/${encodeURIComponent(VID)}/delete`, {});
+console.log("  " + VID + " removed");
 
 console.log(failed ? `\n${failed} FAILED` : "\nALL PASS");
 process.exit(failed ? 1 : 0);

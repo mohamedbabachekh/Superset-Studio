@@ -230,10 +230,17 @@ console.log("\n— the file carries everything that was decided —");
 
 // a bundle carrying a composition AND the views it joins, none of them published here
 {
+  // its own composition, removed at the end: nothing on the kit has to be there already
+  const MINE = "atelier.v_essai_contrats";
+  await A.post("/api/published", { database_id: 1, schema_name: "atelier", object_name: "v_essai_contrats", label: "Essai composé",
+    audience: "team", max_rows: 10000, compose: { kind: "enrich", parts: [
+      { view: "rapports.v_qualite_region_jour", prefix: "dk", key: ["region"] }, { view: "bi.mart_cem_qoe_daily", prefix: "cem", key: ["region"] }] } });
   const bundle = await (await A.get("/api/published/contracts")).text();
+  await A.post(`/api/published/${encodeURIComponent(MINE)}/enabled`, { enabled: false });
+  await A.post(`/api/published/${encodeURIComponent(MINE)}/delete`, {});
   const docs = bundle.split(/^---$/m);
   const part = docs.find(d => d.includes("object: v_qualite_region_jour"));
-  const comp = docs.find(d => /^compose:/m.test(d));
+  const comp = docs.find(d => /^compose:/m.test(d) && d.includes("object: v_essai_contrats"));
   ok("admin", "the kit holds a composition to test with", !!comp && !!part,
      comp ? (comp.split("\n").find(l => l.startsWith("  id:")) || "").trim() : "(none)");
   if (comp && part) {
@@ -280,8 +287,8 @@ for (const t of [
 console.log("\n— putting it back —");
 r = await A.post("/api/published/import", { yaml: before, replace: true });
 console.log("  " + VID + " restored from its own contract: " + JSON.stringify((await r.json()).imported));
-console.log("  (atelier.v_contrat_test is left withdrawn for the next run)");
 await N.post(`/api/published/${encodeURIComponent("atelier.v_contrat_test")}/enabled`, { enabled: false });
+await N.post(`/api/published/${encodeURIComponent("atelier.v_contrat_test")}/delete`, {});
 
 console.log(failed ? `\n${failed} FAILED` : "\nALL PASS");
 process.exit(failed ? 1 : 0);

@@ -3,6 +3,19 @@
 Versions are the date a bundle was built (`sharpsight-superset-devkit-<version>.tar.gz`). Everything below was
 built and verified on a running kit before it was written down.
 
+## Not in a bundle yet — reports edited on screen, calculated columns (2026-12-27)
+
+- **« Modifier » on every table of a report**, SSRS reports included, opens the builder on that table: columns,
+  titles, filters, sorting. Tables are added, moved and removed on the report's page. A page left open while somebody
+  else changed the report is refused instead of overwriting their work.
+- **« Colonne calculée »**: a formula over the other columns, `SI([Débit] < 5; "Faible"; "Correct")`. Worked out by the
+  server on the rows as shown (`atelier/calc.py`), so Oracle, SQL Server and CEM give one answer and nothing typed
+  becomes SQL. The total line applies the formula to the totals. It sorts, exports and travels in the YAML. It cannot
+  be filtered on yet.
+- **A column's title** can be changed for one report.
+- **An SSRS report changed here is kept** when its RDL is imported again.
+- **Fixed**: saving a report from the builder erased its description and tags.
+
 ## Not in a bundle yet — configuration, whole-report Excel, duplicates (2026-12-27)
 
 - **SharpSight ▸ Configuration** replaces « Vues publiées ». « Vues » lists every view, the 1,566 imported SSRS
@@ -11,9 +24,8 @@ built and verified on a running kit before it was written down.
   follows through to the reports and views that use the word. An imported query can be offered in the builder.
 - **« Exporter tout en Excel »** on a report of several tables: one workbook, a summary sheet, then one sheet per
   table. A table that could not be read is named with its reason. With an unreachable Oracle the export took 20 s.
-- **« Doublons »** on the Rapports page compares definitions, not figures, reads no database and deletes nothing.
-  On the imported reports: 732 compared, 82 groups read the same data (87 reports could go), 8 groups ask the same
-  query of differently named sources, 19 reports are already contained in another.
+- **Duplicate SSRS reports**: 732 compared by definition, 82 groups read the same data. The owner had 74 removed from
+  this kit and kept the copies in the DB60 and DB132 folders. The « Doublons » button used for it is gone again.
 - **« Classer »** moves the selected reports to a folder. Importing an RDL again no longer resets that folder.
 - `tools/atelier/config.mjs` checks all of it through the API.
 

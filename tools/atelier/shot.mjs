@@ -112,7 +112,7 @@ async function until(expr, label, ms = 15000) {
 
 async function go(url) {
   await send("Page.navigate", { url }, 60000);
-  await until("document.readyState==='complete'", "load of " + url);
+  await until("document.readyState==='complete'", "load of " + url, 45000);
 }
 
 async function shot(name, full = true) {
@@ -344,7 +344,7 @@ try {
     ws.close(); chrome.kill(); process.exit(0);
   }
 
-  // « config » : the views console, its editor on an imported query, the folders tab, the duplicates.
+  // « config » : the views console, its editor on an imported query, the folders tab.
   if (STEPS === "config") {
     await go(BASE + "/sharpsight/atelier/config/");
     await until("document.querySelector('#rows table.l tbody tr')", "the views"); await sleep(700);
@@ -357,8 +357,41 @@ try {
     await js("document.querySelector('[data-tab=mots]').click()"); await until("document.querySelector('.wl li')", "the words");
     await js("document.querySelectorAll('[data-open]')[1].click()"); await sleep(300); await shot("73-words", false);
     await go(BASE + "/sharpsight/atelier/rapports/"); await until("document.querySelector('#list tbody tr')", "the reports");
-    await js("document.getElementById('b-dup').click()"); await until("document.querySelector('#dlg .rich details')", "the duplicates"); await sleep(300);
-    await say("duplicates", "[...document.querySelectorAll('#dlg summary')].map(x=>x.innerText)"); await shot("74-duplicates", false);
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+
+  // « edit » : a table of a several-table report, opened, given a calculated column, saved; then moved and removed.
+  if (STEPS === "edit") {
+    await go(BASE + "/sharpsight/atelier/rapports/"); await until("document.querySelector('#list tbody tr')", "the reports");
+    await say("no duplicates button", "!document.getElementById('b-dup')"); await shot("80-reports", false);
+    const Q = "rapports.v_qualite_region_jour", col = (n, agg, label) => ({ name: n, agg: agg || "none", label });
+    const doc = JSON.stringify({ rapport: 1, name: "Essai modification", blocks: [
+      { title: "Qualité par région", data: Q, columns: [col("region", "", "Région"), col("active_users", "sum", "Utilisateurs"), col("qoe_score", "avg", "Score")] },
+      { title: "Score par jour", data: Q, columns: [col("region", "", "Région"), col("date", "", "Jour"), col("qoe_score", "avg", "Score")], pivot: { rows: ["region"], cols: ["date"], values: ["qoe_score"] },
+        filters: [{ name: "date", op: "between", value: ["2026-07-27", "2026-07-30"] }] }] });
+    await js("SSA.api('reports/import',{body:{files:{'a.yaml':" + JSON.stringify(doc) + "}}}).then(j=>{window.__s=j.imported[0]})"); await until("window.__s", "the report");
+    const slug = await js("window.__s");
+    try {
+      await go(BASE + "/sharpsight/atelier/lire/" + slug); await until("document.querySelectorAll('#toc .dot.ok').length===2", "the tables", 30000); await shot("81-read", false);
+      await js("document.querySelector('#b0 a.tint').click()"); await until("location.search.includes('tableau=0')&&document.querySelector('table.r tbody tr')", "the builder", 30000); await sleep(500);
+      await shot("82-builder", false);
+      await js("document.querySelector('[data-calc]').click()"); await until("document.querySelector('#k-f')", "the formula");
+      await js("document.querySelector('[data-kyes]').click()"); await say("a title is asked for", "document.getElementById('k-err').textContent");
+      await js("document.getElementById('k-name').value='Utilisateurs par point';document.querySelector('[data-ins=\"[Utilisateurs]\"]').click();var f=document.getElementById('k-f');f.setRangeText(' / [Scor]',f.value.length,f.value.length,'end');document.querySelector('[data-kyes]').click()");
+      await until("/Scor/.test(document.getElementById('k-err').textContent)", "the mistake"); await shot("83-formula", false);
+      await js("var f=document.getElementById('k-f');f.value='ARRONDI([Utilisateurs] / [Score]; 0)';document.querySelector('[data-kyes]').click()");
+      await until("!document.getElementById('dlg').open&&document.querySelectorAll('table.r thead th').length===4&&!document.querySelector('#res.busy')", "the new column"); await sleep(300);
+      await js("[...document.querySelectorAll('[data-col]')].pop().click()"); await sleep(300); await shot("84-column", false);
+      await js("[...document.querySelectorAll('[data-del]')].find(b=>b.getAttribute('aria-label').includes('Score')).click()"); await say("a column in use stays", "document.getElementById('toast').textContent");
+      await js("[...document.querySelectorAll('table.r thead th')].pop().click()"); await sleep(1500);
+      await js("document.getElementById('btn-save').click()"); await until("location.pathname.includes('/lire/')&&document.querySelectorAll('#toc .dot.ok').length===2", "the report again", 30000); await sleep(400);
+      await say("heads", "[...document.querySelectorAll('#b0 th')].map(x=>x.innerText)"); await shot("85-saved", false);
+      await js("document.querySelector('[data-mv=\"1\"][data-to=\"0\"]').click()"); await until("document.querySelector('#b0 h2').innerText==='Score par jour'", "the move"); await sleep(1200);
+      await js("document.querySelector('[data-rm=\"0\"]').click()"); await sleep(200); await js("document.querySelector('#dlg .acts .main').click()");
+      await until("document.querySelectorAll('#sheets .box').length===1", "the removal"); await sleep(300); await shot("86-one-left", false);
+    } finally { await js("SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); }
+    const real = await js("SSA.api('reports?scope=all&light=1').then(j=>{window.__r=j.reports.find(r=>r.multi&&/^rdl/.test(r.slug)&&r.kind==='Oracle').slug})").then(() => until("window.__r", "an SSRS report")).then(() => js("window.__r"));
+    await go(BASE + "/sharpsight/atelier/?rapport=" + real + "&tableau=0"); await until("document.querySelectorAll('[data-col]').length>0", "an SSRS table", 30000); await sleep(1500); await shot("87-ssrs", false);
     ws.close(); chrome.kill(); process.exit(0);
   }
 

@@ -35,3 +35,19 @@ l’un ou l’autre et montre ce qui va changer avant de l’enregistrer.
 - Si la base ne répond pas depuis ce poste, le SQL est enregistré avec la mention « non essayée ».
 - Supprimer un fichier ne supprime pas le rapport.
 - `atelier-code/` contient le SQL du client : il est ignoré par git.
+
+## Une colonne calculée dans le fichier
+
+```yaml
+columns:
+  - name: region
+    label: Région
+    agg: none
+  - name: taux
+    label: Taux de coupure (%)
+    formula: '[coupures] / [appels] * 100'
+    decimals: 2
+```
+
+Entre crochets, le `name` d’une autre colonne du même tableau. Fonctions : `SI`, `ARRONDI`, `ABS`, `MIN`, `MAX`,
+`VIDE`, `SIVIDE`, `ET`, `OU`, `NON`, avec « ; » entre les arguments.

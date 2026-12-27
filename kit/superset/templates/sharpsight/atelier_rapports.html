@@ -44,7 +44,6 @@
 <main id="ss-atelier">
   <header class="head"><h1>Rapports</h1><span class="grow"></span>
     {% if may_define %}
-    <button class="b ghost" id="b-dup"><svg class="ic"><use href="#i-copy"/></svg>Doublons</button>
     <button class="b ghost" id="b-mv" hidden><svg class="ic"><use href="#i-folder"/></svg>Classer</button>
     <button class="b ghost" id="b-exp" disabled></button>
     <button class="b ghost" id="b-imp"><svg class="ic"><use href="#i-up"/></svg>Importer</button>
@@ -330,29 +329,6 @@
           S.toast(j.moved+(j.moved>1?' rapports classés':' rapport classé')+(j.skipped?', '+j.skipped+' laissés à leur propriétaire':''));return load();});}).catch(fail);
   }
 
-  // ── the same report twice ─────────────────────────────────────────────────────────────────────────
-  // Definitions are compared, not figures: no database is read, and nothing is removed from here on its own.
-  var KINDS=[['same','Mêmes données','Chaque tableau lit la même requête, sur la même source. La mise en page peut différer.'],
-    ['source','Même requête, source différente','Les rapports d’origine nommaient des connexions différentes. À vérifier : si elles visent la même base, ce sont des doublons.'],
-    ['inside','Déjà dans un autre rapport','Tous les tableaux du premier rapport sont aussi dans le second.']];
-  function twins(){S.toast('Comparaison des rapports');
-    S.api('reports/duplicates').then(function(j){
-      function line(r){return '<li><a class="link" target="_blank" rel="noopener" href="'+S.ROOT+(r.multi?'/lire/':'/?rapport=')+encodeURIComponent(r.slug)+'">'+esc(r.name)+'</a> <small class="muted">'
-        +esc((r.folder||'Sans dossier').split('/').join(' › '))+' · '+r.tables+(r.tables>1?' tableaux':' tableau')+(r.from.length?' · '+esc(r.from.join(', ')):'')+'</small></li>';}
-      var extra=j.same.reduce(function(n,g){return n+g.length-1;},0);
-      var html='<h2>Rapports en double</h2><p>'+S.fmt(j.checked)+' rapports comparés. '+(extra?'<b>'+extra+'</b> pourraient être retirés sans perdre de données.':'Aucun doublon.')+'</p>'
-        +KINDS.map(function(k,n){var l=j[k[0]];return !l.length?'':'<details'+(n?'':' open')+'><summary>'+k[1]+' ('+l.length+(l.length>1?' groupes':' groupe')+')</summary><p class="help">'+k[2]+'</p>'
-          +l.map(function(g){return '<ul class="plan">'+g.map(line).join('')+'</ul>';}).join('')+'</details>';}).join('')
-        +'<p class="help">La comparaison porte sur les requêtes, pas sur les chiffres. Rien n’est supprimé ici.</p>';
-      return S.askRich(html,j.same.length+j.source.length+j.inside.length?'Télécharger la liste':null).then(function(y){if(!y)return;
-        function c(v){v=String(v==null?'':v);return '"'+(/^[=+\-@]/.test(v)?"'":'')+v.replace(/"/g,'""')+'"';}
-        var out=[['Type','Groupe','Rapport','Dossier','Tableaux','Source','Propriétaire','Modifié le','Lien']];
-        KINDS.forEach(function(k){j[k[0]].forEach(function(g,n){g.forEach(function(r){out.push([k[1],n+1,r.name,r.folder,r.tables,r.from.join(', '),r.owner,r.updated_at,location.origin+S.ROOT+(r.multi?'/lire/':'/?rapport=')+r.slug]);});});});
-        var a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+out.map(function(l){return l.map(c).join(';');}).join('\r\n')],{type:'text/csv'}));a.download='rapports-en-double.csv';
-        document.body.appendChild(a);a.click();a.remove();});
-    }).catch(fail);
-  }
-
   // Several reports leave as a folder, zipped: one YAML per report and one per view, ready for an editor.
   function zip(sel){S.toast('Préparation de '+sel.length+' rapports');
     fetch(S.ROOT+'/api/code/files',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRFToken':S.CSRF},
@@ -375,7 +351,6 @@
     if((a=hit('data-tag'))){$('f-tag').hidden=false;$('f-tag').value=a;draw();return;}
     if(e.target.closest('#b-exp')){var sel=Object.keys(picked);
       if(sel.length===1)grab(S.ROOT+'/api/reports/'+encodeURIComponent(sel[0])+'/bundle');else if(sel.length)zip(sel);return;}
-    if(e.target.closest('#b-dup')){twins();return;}
     if(e.target.closest('#b-mv')){move(Object.keys(picked));return;}
     if(e.target.closest('#b-imp')){$('pick').click();return;}
     if((a=hit('data-sort'))){dir=by===a?-dir:(a==='updated_at'?-1:1);by=a;draw();return;}
