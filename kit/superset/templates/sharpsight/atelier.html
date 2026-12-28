@@ -135,7 +135,7 @@
   function chrome(){
     var b=st.block;
     $('m-open').hidden=$('m-more').hidden=$('l-tot').hidden=!!b;$('btn-back').hidden=!b;
-    if(b)$('btn-back').href=S.ROOT+'/lire/'+encodeURIComponent(b.slug);
+    if(b)$('btn-back').href=S.ROOT+'/lire/'+encodeURIComponent(b.slug)+(S.answers(S.given())?'?'+S.answers(S.given()):'');
     if(b){$('state').textContent='Tableau de « '+b.report+' »'+(st.dirty?'. Modifications non enregistrées':'');}
     else $('state').textContent=st.from?'Rapport de '+st.from+'. Enregistrer en crée une copie à votre nom.':st.slug?(st.dirty?'Modifications non enregistrées':'Enregistré'):'';
     $('btn-save').disabled=!st.cols.length||((!!st.slug||!!b)&&!st.dirty);
@@ -191,10 +191,14 @@
   }
 
   // ── shelves ──
+  // A filter that reads a parameter of the report, `{formula: 'PARAMETRE("Jour")'}`: shown, and changed in the YAML.
+  function asks(f){return [].concat(f.value).some(function(x){return x&&x.formula;});}
+  function wrote(t){var m=/^PARAMETRE\("([^"]+)"\)$/.exec(t),p=m&&PARAMS.filter(function(x){return x.name===m[1];})[0];return p?'paramètre « '+p.label+' »':t;}
   function filterText(f){
     var v=Array.isArray(f.value)?f.value:[f.value];
     if(f.op==='null'||f.op==='notnull')return OPS[f.op];
     if(!ready(f))return 'à définir';
+    if(asks(f))return OPS[f.op]+' '+[].concat(f.value).map(function(x){return x&&x.formula?wrote(x.formula):x;}).join(', ');
     v=v.map(function(x){return kind(f.name)==='number'?String(x).replace('.',','):show(f.name,x);});
     if(f.value&&f.value.column)return OPS[f.op]+' '+lab(f.value.column);
     if(f.op==='top'||f.op==='bottom')return 'les '+v[0]+(f.op==='top'?' plus hauts':' plus bas');
@@ -265,6 +269,7 @@
       +'<p class="kerr" id="k-err" role="alert" hidden></p>'
       +'<span class="lab">Colonnes du tableau</span><div class="picks">'+others.map(function(c){return '<button type="button" class="b small" data-ins="['+esc(token(c))+']">'+esc(lab(c.name))+'</button>';}).join('')+'</div>'
       +'<span class="lab">Fonctions</span><div class="picks">'+FN.map(function(f){return '<button type="button" class="b small" data-ins="'+f[0]+'" title="'+esc(f[1])+'">'+f[0].replace(/\(\)?$/,'')+'</button>';}).join('')+'</div>'
+      +(PARAMS.length?'<span class="lab">Paramètres du rapport</span><div class="picks">'+PARAMS.map(function(p){return '<button type="button" class="b small" data-ins="'+esc('PARAMETRE("'+p.name+'")')+'">'+esc(p.label)+'</button>';}).join('')+'</div>':'')
       +'<p class="help">Signes : + − * / et & pour coller des textes. Les arguments se séparent par « ; ». Exemple : SI([Débit] < 5; "Faible"; "Correct"). '
       +'Une division par zéro laisse la case vide.</p>'
       +'<div class="acts"><button type="button" class="b" data-kno>Annuler</button><button type="button" class="b main" data-kyes>'+(was?'Appliquer':'Ajouter')+'</button></div></div>';
@@ -289,7 +294,7 @@
   }
 
   // ── filter editor ──
-  var fp=null;
+  var fp=null,PARAMS=[];
   function closeFilter(){if(fp){fp.el.remove();fp=null;}}
   function editFilter(i){
     closeFilter();
@@ -303,6 +308,7 @@
   }
   function drawFilter(){
     var f=st.flts[fp.i],k=kind(f.name),type=k==='number'||fp.op==='top'||fp.op==='bottom'?'text" inputmode="decimal':k==='date'?'date':'text',v=fp.value;
+    if(asks(f)){fp.el.innerHTML='<h3>'+esc(lab(f.name))+'</h3><p>'+esc(filterText(f))+'</p><p class="muted">La valeur vient des paramètres du rapport. Le lecteur la choisit en haut de la page.</p><div class="pair"><button class="b" data-fcancel>Fermer</button></div>';return;}
     if(f.value&&f.value.column){fp.el.innerHTML='<h3>'+esc(lab(f.name))+'</h3><p>'+esc(filterText(f))+'</p><p class="muted">Ce filtre compare deux colonnes de la même ligne.</p><div class="pair"><button class="b" data-fcancel>Fermer</button></div>';return;}
     var h='<h3>'+esc(lab(f.name))+'</h3>'+(f.over?'<p class="muted">Garde ou retire des groupes entiers ('+esc(f.over.map(lab).join(', '))+').</p>':'')+'<select class="in" data-fop aria-label="Condition">'+OPSET[k==='string'&&calcOf(f.name)?'calc':k].map(function(o){
       return '<option value="'+o+'"'+(o===fp.op?' selected':'')+'>'+OPS[o]+'</option>';}).join('')+'</select>';
@@ -317,7 +323,7 @@
   function loadValues(q){
     var me=fp,box=fp.el.querySelector('[data-vals]');
     if(!me.all)box.innerHTML='<p class="muted" style="padding:6px 8px">Chargement…</p>';
-    S.api('values?view='+encodeURIComponent(st.view)+'&column='+encodeURIComponent(st.flts[fp.i].name)+(q?'&q='+encodeURIComponent(q):''))
+    S.api('values',{body:Object.assign({view:st.view,column:st.flts[fp.i].name,q:q},owner())})
       .then(function(j){if(fp!==me||me.op!=='in'&&me.op!=='nin')return;me.all=j.values;
         var b=me.el.querySelector('[data-vals]');if(!b)return;
         b.innerHTML=j.values.map(function(x){return '<label><input type="checkbox" data-v="'+esc(x)+'"'+(me.value.indexOf(String(x))>=0?' checked':'')+'>'+esc(x)+'</label>';}).join('')
@@ -464,7 +470,9 @@
   function url(){if(st.block)return;history.replaceState(history.state,'',S.ROOT+'/'+(st.slug?'?rapport='+encodeURIComponent(st.slug):''));}
 
   // ── saved reports ──
-  function state(){return {view:st.view,group:st.group,pivot:st.pivot,chart:st.chart,columns:st.cols,filters:st.flts.filter(ready),sort:st.sort,limit:st.limit,dens:st.dens,totals:st.totals,name:$('rname').value.trim()||'Rapport'};}
+  function owner(){return st.block?{of:st.block.slug,given:S.given()}:{};}
+  function state(){return Object.assign(plainState(),owner());}
+  function plainState(){return {view:st.view,group:st.group,pivot:st.pivot,chart:st.chart,columns:st.cols,filters:st.flts.filter(ready),sort:st.sort,limit:st.limit,dens:st.dens,totals:st.totals,name:$('rname').value.trim()||'Rapport'};}
   function listReports(){return S.api('reports').then(function(j){REPORTS=j.reports||[];
     $('reports').innerHTML=REPORTS.slice(0,8).map(function(r){return '<div class="rep"><button class="it" data-openr="'+esc(r.slug)+'"><span class="grow"><b>'+esc(r.name)+'</b><small>'
       +esc((VIEWS[r.view_id]?S.nice(VIEWS[r.view_id].label,r.view_id):'Données retirées')+(r.mine?'':', de '+r.owner)+', modifié le '+day(r.updated_at))+'</small></span></button>'
@@ -475,13 +483,14 @@
   function saveBlock(){
     var b=st.block,s=state();
     S.api('reports/'+encodeURIComponent(b.slug)+'/tables',{body:{action:b.at==null?'add':'save',at:b.at,was:b.was,title:$('rname').value,state:s}})
-      .then(function(j){st.dirty=false;location.href=S.ROOT+'/lire/'+encodeURIComponent(b.slug)+'#b'+j.at;})
+      .then(function(j){st.dirty=false;var g=S.answers(S.given());location.href=S.ROOT+'/lire/'+encodeURIComponent(b.slug)+(g?'?'+g:'')+'#b'+j.at;})
       .catch(function(e){chrome();S.note('err',e.message);});
   }
   function openBlock(rep,at){
     var b=at==null?null:(rep.state.blocks||[])[at];
     if(!rep.multi||!rep.may_change||(at!=null&&!b)){location.replace(S.ROOT+'/lire/'+encodeURIComponent(rep.slug));return;}
     st=fresh(b&&VIEWS[b.view]?b.view:ORDER[0]||null);
+    PARAMS=rep.state.params||[];
     st.block={slug:rep.slug,at:at,report:rep.name,was:rep.updated_at};st.totals=false;
     if(b&&VIEWS[b.view]){
       var ok={};view().columns.forEach(function(c){ok[c.name]=1;});

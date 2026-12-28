@@ -17,6 +17,7 @@ string becomes part of the query text.
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import re
 from dataclasses import dataclass, field
@@ -93,6 +94,14 @@ class Compiled:
         return stmt
 
 
+def _answered(view: dict, done: Compiled) -> Compiled:
+    """The answers of the reader, bound beside the values of the filters (see params.py)."""
+    if view.get("binds"):
+        done.sql = re.sub(r"\bATLR(\d+)V\b", r":atlr\1v", done.sql)
+        done.params = done.params | view["binds"]
+    return done
+
+
 def _catalog(view: dict) -> dict:
     return {c["name"]: c for c in view.get("columns", []) if not c.get("hidden")}
 
@@ -125,6 +134,7 @@ def _where(view: dict, engine, catalog: dict, filters: list) -> tuple[list, dict
         sql_op, arity = OPERATORS[op]
         q = sources.quote(engine, name)
         is_number = catalog[name].get("type") == "number"
+        dated = catalog[name].get("type") == "date" and getattr(engine.dialect, "name", "") == "oracle"
 
         def cast(raw, col=name, numeric=is_number):
             if numeric:
@@ -132,6 +142,8 @@ def _where(view: dict, engine, catalog: dict, filters: list) -> tuple[list, dict
                     return float(raw)
                 except (TypeError, ValueError):
                     raise Refused(f"« {raw} » n’est pas un nombre, et « {col} » en attend un.") from None
+            if dated and re.match(r"\d{4}-\d\d-\d\d", str(raw)):          # Oracle compares a date with a date, never with text
+                return dt.datetime.fromisoformat(str(raw).strip()[:19])
             return str(raw)
 
         if arity == 0:                                   # is null / is not null take no value at all
@@ -264,6 +276,8 @@ def relation_of(view: dict, engine) -> str:
     if sql:
         # Oracle has no AS before a table alias: `(...) as t` is ORA-00933. Every other backend here
         # accepts the bare alias too, so the bare one is what we write everywhere.
+        if "{{" in sql:
+            raise Refused("Ces données attendent des paramètres. Elles se lisent depuis un rapport qui les demande.", 422)
         return f"(\n{escape_binds(sql)}\n) ss_src"
     return f'{sources.quote(engine, view["schema_name"])}.{sources.quote(engine, view["object_name"])}'
 
@@ -288,6 +302,8 @@ def check_definition(sql: str, backend: str = "postgresql", max_length: int = MA
         raise Refused("Écrivez une requête SELECT.")
     if len(sql) > max_length:
         raise Refused(f"Cette requête est trop longue ({max_length:,} caractères au maximum).".replace(",", "\u202f"))
+    from .params import sample
+    said, sql = sql, sample(sql, backend)              # the parser reads the query with its parameters answered
     try:
         from superset.sql.parse import SQLScript
     except Exception as exc:  # noqa: BLE001
@@ -303,7 +319,7 @@ def check_definition(sql: str, backend: str = "postgresql", max_length: int = MA
         raise Refused("Seule une requête de lecture est acceptée : pas d\u2019insert, d\u2019update, "
                       "de delete, de create ni de select into.")
     _refuse_banned(script, backend or "postgresql")
-    return sql
+    return said
 
 
 def _refuse_banned(script, backend: str) -> None:
@@ -442,8 +458,8 @@ def compile_query(view: dict, engine, columns: list, filters: list, sort=None, l
         sql += f"\norder by {select[0].split(' as ')[0]}"
     sql += tail
 
-    return Compiled(sql=sql, params=params, grouped=grouped, cap=cap, expanding=expanding,
-                    measures=measures, dimensions=dimensions)
+    return _answered(view, Compiled(sql=sql, params=params, grouped=grouped, cap=cap, expanding=expanding,
+                                    measures=measures, dimensions=dimensions))
 
 
 def compile_totals(view: dict, engine, columns: list, filters: list) -> Compiled | None:
@@ -479,8 +495,8 @@ def compile_totals(view: dict, engine, columns: list, filters: list) -> Compiled
     sql = "select\n  " + ",\n  ".join(select) + f"\nfrom {relation}"
     if where:
         sql += "\nwhere " + "\n  and ".join(where)
-    return Compiled(sql=sql, params=params, grouped=False, cap=1, expanding=expanding,
-                    measures=measures, dimensions=[])
+    return _answered(view, Compiled(sql=sql, params=params, grouped=False, cap=1, expanding=expanding,
+                                    measures=measures, dimensions=[]))
 
 
 def compile_values(view: dict, engine, column: str, search: str | None, limit: int = 200) -> Compiled:
@@ -513,4 +529,4 @@ def compile_values(view: dict, engine, column: str, search: str | None, limit: i
     if top:                                   # SQL Server puts its cap right after `select`
         sql = sql.replace("select distinct", f"select distinct {top}", 1)
     sql += tail
-    return Compiled(sql=sql, params=params, grouped=False, cap=cap)
+    return _answered(view, Compiled(sql=sql, params=params, grouped=False, cap=cap))

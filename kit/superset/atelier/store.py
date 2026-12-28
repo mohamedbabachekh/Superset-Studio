@@ -340,12 +340,13 @@ def put_imported_report(slug: str, name: str, who: str, state: dict, folder: str
 
 
 def views_of_state(state: dict) -> list[str]:
-    """Every view a report reads, in the order of its tables."""
+    """Every view a report reads, in the order of its tables; then those its parameters take their choices from."""
+    from .params import views_of
     if state.get("blocks"):
         found = [b["view"] for b in state["blocks"] if b.get("view")]
         found += [c["lookup"]["view"] for b in state["blocks"] for c in b.get("columns") or []
                   if isinstance(c.get("lookup"), dict) and c["lookup"].get("view")]
-        return list(dict.fromkeys(found))
+        return list(dict.fromkeys(found + views_of(state.get("params"))))
     return [state["view"]] if state.get("view") else []
 
 
@@ -708,7 +709,7 @@ def fit_block(old: dict, state: dict, title: str, view: dict) -> dict:
 
 def change_blocks(slug: str, blocks: list, by: str, was: str, said: str) -> str | None:
     """Write the tables of a report, unless it changed since `was`. Answers its new date, or nothing."""
-    session, state = _session(), {"blocks": blocks}
+    session, state = _session(), dict((get_report_any(slug) or {}).get("state") or {}, blocks=blocks)
     views = views_of_state(state)
     done = session.execute(text(f"""
         update {REPORTS} set state_json = :st, views_json = :v, view_id = :first, updated_by = :by, updated_at = now()
@@ -730,6 +731,8 @@ def report_doc(report: dict) -> dict:
     if "blocks" in st:
         return {"id": report.get("slug"), "name": report.get("name"), "folder": report.get("folder") or None,
                 "description": report.get("description") or None, "tags": report.get("tags") or [],
+                **({"parameters": [{k: v for k, v in p.items() if not (k == "label" and v == p["name"])} for p in st["params"]]}
+                   if st.get("params") else {}),
                 "blocks": [{k: v for k, v in {
                     "title": b.get("title"), "data": b.get("view"), "columns": [_doc_column(c) for c in b.get("columns") or []],
                     "filters": b.get("filters"), "sort": b.get("sort"), "limit": b.get("limit"),
@@ -856,10 +859,16 @@ def _read_blocks_doc(doc: dict, name: str, where: str) -> dict:
                        "filters": one["filters"], "pivot": pivot, "problem": None,
                        "notes": [str(x) for x in (b.get("notes") or [])],
                        "columns": [dict(c, label=labels.get(c["name"], c["name"])) for c in one["columns"]]})
+    from . import params
+    from .compiler import Refused
+    try:
+        asked = params.read(_plain(doc.get("parameters")), where)
+    except Refused as exc:
+        raise ContractError(exc.message) from exc
     first = next((b["view"] for b in blocks if b["view"]), "")
     return {"slug": (str(doc.get("id")).strip() or None) if doc.get("id") else None, "name": name,
             "description": (str(doc.get("description")).strip() or None) if doc.get("description") else None,
-            "tags": clean_tags(doc.get("tags")), "view_id": first, "state": {"blocks": blocks}}
+            "tags": clean_tags(doc.get("tags")), "view_id": first, "state": {"blocks": blocks} | ({"params": asked} if asked else {})}
 
 
 def to_bundle(reports: list[dict], views: list[dict], connections: dict) -> str:

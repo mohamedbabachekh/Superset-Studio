@@ -1,8 +1,8 @@
 """An SSRS expression written as an Atelier formula: `=IIf(IsNothing(Avg(Fields!X.Value)), 0, …)` becomes
 `SIVIDE(MOYENNE([X]); 0)`.
 
-Only what can be said exactly is translated. A parameter, a function written in the report's own VB, a value
-looked up in another query: each is refused with its reason, which becomes the note on the table.
+Only what can be said exactly is translated. What cannot is refused with its reason, which becomes the note on
+the table. A parameter reads `PARAMETRE("Jour")`; a short function of the report's own VB is written in place.
 
 SCOPE. In SSRS a bare field inside a group is the first value of the group, `Sum(x)` adds up the group, and
 `Sum(x, "DataSet")` the whole query. The formula says the same with `PREMIER`, `SOMME` and `; TOUT`.
@@ -34,6 +34,17 @@ _LINES = {"vbcrlf", "vblf", "vbcr", "environment.newline", "constants.vbcrlf", "
 _DATES = {"dateformat.shortdate": "dd/MM/yyyy", "dateformat.longdate": "dddd dd MMMM yyyy",
           "dateformat.generaldate": "dd/MM/yyyy HH:mm", "dateformat.shorttime": "HH:mm", "microsoft.visualbasic.dateformat.shortdate": "dd/MM/yyyy"}
 JOIN, SUM, TIMES, ATOM = 2, 3, 4, 5
+_ASKED = re.compile(r'PARAMETRE\("\w+"\)')
+_GAPS = {'"d"': "ECARTJOURS", "dateinterval.day": "ECARTJOURS", '"m"': "ECARTMOIS", "dateinterval.month": "ECARTMOIS"}
+
+
+def functions(code: str) -> dict:
+    """The functions of a report's VB: name → (its arguments, its lines)."""
+    out = {}
+    for m in re.finditer(r"Function\s+(\w+)\s*\((.*?)\)[^\n]*\n(.*?)End Function", code or "", re.S | re.I):
+        out[m[1].lower()] = ([a.lower() for a in re.findall(r"(\w+)\s+As\b", m[2], re.I)],
+                             [" ".join(x.split()) for x in m[3].splitlines() if x.strip() and not x.strip().startswith("'")])
+    return out
 
 
 class Said:
@@ -53,6 +64,7 @@ class _Vb:
             self.items.append(m)
             at = m.end()
         self.at, self.names, self.made, self.scope, self.row, self.keys = 0, names, made, scope, row, set(keys)
+        self.vars = {}                                        # the arguments of a VB function being written in place
         self.refs, self.over, self.tout, self.zero, self.line, self.inside, self.deep = [], False, False, False, False, False, 0
 
     # ── tokens ──
@@ -147,9 +159,16 @@ class _Vb:
         return left
 
     def rest(self):
-        left = self.times()
+        left = self.whole_times()
         while self.word("mod"):
-            left = (f"RESTE({left[0]}; {self.times()[0]})", ATOM)
+            left = (f"RESTE({left[0]}; {self.whole_times()[0]})", ATOM)
+        return left
+
+    def whole_times(self):
+        """`a \\ b`: a division that forgets what is left."""
+        left = self.times()
+        while self.op("\\"):
+            left = (f"QUOTIENT({left[0]}; {self.times()[0]})", ATOM)
         return left
 
     def times(self):
@@ -171,7 +190,18 @@ class _Vb:
             k, v = self.kind()
             self.at += 1
             if k == "word" and v.lower() in ("date", "value"):
+                if v.lower() == "date" and "PARAMETRE(" in value[0]:       # an answer may carry an hour
+                    value = (f"SANSHEURE({value[0]})", ATOM)
                 continue
+            if k == "word" and v.lower() == "length":
+                value = (f"LONGUEUR({value[0]})", ATOM)
+                continue
+            if k == "word" and v.lower() == "substring":
+                self.need("(")
+                cut = self.many()
+                if len(cut) in (1, 2):
+                    value = (f"EXTRAIRE({'; '.join([value[0], f'{self.tie(cut[0], SUM)} + 1'] + [c[0] for c in cut[1:]])})", ATOM)
+                    continue
             if k == "word" and v.lower() == "tostring":
                 self.need("(")
                 how = None if self.op(")") else self.either()[0]
@@ -246,14 +276,30 @@ class _Vb:
                 return out
             self.need(",")
 
+    def after(self, value, words: str):
+        """`.Value.Date.ToString` comes as one word: what follows the name is read as the members it is."""
+        if words:
+            rest = [m for part in words.split(".") if part for m in (_TOKEN.match("."), _TOKEN.match(part))]
+            self.items[self.at:self.at] = rest
+            return self.member(value)
+        return value
+
     def named(self, word: str):
         low = word.lower()
         if low.startswith("parameters!"):
-            raise Unsaid("dépend d’un paramètre saisi par le lecteur")
+            name, _dot, rest = word[11:].partition(".")
+            real = self.scope.get("params", {}).get(name.lower())
+            what, _dot, rest = rest.partition(".")
+            if real is None or what.lower() not in ("value", "label"):
+                raise Unsaid(f"lit « {word} », que ce rapport ne demande pas")
+            return self.after((f'PARAMETRE("{real}")', ATOM), rest)
+        if low.split(".")[0] in self.vars:
+            head, _dot, rest = low.partition(".")
+            return self.after(self.vars[head], rest)
         if low.startswith(("globals!", "user!", "reportitems!", "variables!")):
             raise Unsaid(f"lit « {word} », qui n’existe que dans SSRS")
         if low.startswith("code."):
-            raise Unsaid("utilise du code VB écrit dans le rapport")
+            return self.written_out(low[5:])
         if low in _LINES:
             return '" "', ATOM
         if low == "nothing":
@@ -303,6 +349,14 @@ class _Vb:
             return out, ATOM
         if low in _SAME and n == 1:
             return a[0]
+        if low == "datevalue" and n == 1:
+            return say("SANSHEURE", t[0]) if "PARAMETRE(" in t[0] else a[0]
+        if low == "join" and n in (1, 2) and _ASKED.fullmatch(t[0]) and (n == 1 or t[1].strip('" ') == ","):
+            return a[0]
+        if low == "datediff" and n == 3 and t[0].lower() in _GAPS:
+            return say(_GAPS[t[0].lower()], t[1], t[2])
+        if low.endswith("regex.replace") and n == 3 and t[2] == '""' and (kept := re.fullmatch(r'"\[\^((?:\w-\w|\w|[ _.]|\\[-._])+)\]"', t[1])):
+            return say("GARDER", t[0], '"' + kept[1].replace("\\", "") + '"')
         if low in ("cstr", "str") and n == 1:
             return f'{self.tie(a[0], JOIN)} & ""', JOIN
         if low in ("cint", "clng", "math.round", "round") and n in (1, 2):
@@ -323,6 +377,8 @@ class _Vb:
             step = {'"d"': 1, "dateinterval.day": 1, '"ww"': 7}.get(t[0].lower())
             if step:
                 return say("AJOUTJOURS", t[2], t[1] if step == 1 else f"({t[1]}) * {step}")
+            if t[0].lower() in ('"h"', '"m"', "dateinterval.hour", "dateinterval.month"):
+                return say("AJOUTHEURES" if "h\"" in t[0].lower() or "hour" in t[0].lower() else "AJOUTMOIS", t[2], t[1])
         if low == "dateserial" and n == 3:
             return say("DATE", *t)
         if low == "datepart" and n == 2 and t[0].lower() == '"ww"':
@@ -335,6 +391,39 @@ class _Vb:
         if low in ("day", "month", "year") and n == 1:
             return say({"day": "JOUR", "month": "MOIS", "year": "ANNEE"}[low], t[0])
         raise Unsaid(f"la fonction « {word} » n’a pas d’équivalent")
+
+    def written_out(self, name: str):
+        """A function of the report's own VB, when it is only conditions and values: `If … Then Return …`,
+        `Dim x As String = …`, `Return …`. Its formula takes the place of the call."""
+        code = self.scope.get("code", {}).get(name)
+        if code is None or not self.op("("):
+            raise Unsaid("utilise du code VB écrit dans le rapport")
+        args, (names, lines) = self.many(), code
+        if len(args) != len(names) or self.deep > 10:
+            raise Unsaid("utilise du code VB écrit dans le rapport")
+        known, cases = dict(zip(names, args)), []
+
+        def read(words):
+            inner = _Vb(words, {}, {}, self.scope, True)
+            inner.vars, inner.deep = known, self.deep + 1
+            text = inner.either()
+            if inner.at < len(inner.items):
+                raise Unsaid("utilise du code VB écrit dans le rapport")
+            self.zero |= inner.zero
+            return text
+        for line in lines:
+            if m := re.fullmatch(r"If (.+?) Then Return (.+)", line, re.I):
+                cases.append((read(m[1])[0], read(m[2])[0]))
+            elif m := re.fullmatch(r"Dim (\w+)(?: As \w+)? = (.+)", line, re.I):
+                known[m[1].lower()] = read(m[2])
+            elif m := re.fullmatch(r"Return (.+)", line, re.I):
+                out = read(m[1])
+                for c, v in reversed(cases):
+                    out = f"SI({c}; {v}; {out[0]})", ATOM
+                return out
+            else:
+                break
+        raise Unsaid("utilise du code VB écrit dans le rapport")
 
     def elsewhere(self, dataset: str, work):
         """Read something with the names of another query, line by line."""

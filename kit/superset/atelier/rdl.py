@@ -16,7 +16,8 @@ import xml.etree.ElementTree as ET
 
 from .compiler import Refused
 from .calc import worked
-from .rdl_formula import Unsaid, translate
+from .params import MARK, _scan
+from .rdl_formula import _LINES, _TOKEN, Unsaid, functions, translate
 
 FIELD = re.compile(r"Fields!(\w+)\.Value", re.I)
 PLAIN = re.compile(r"\s*=\s*Fields!(\w+)\.Value\s*", re.I)
@@ -25,7 +26,7 @@ AGGS = {"sum": "sum", "avg": "avg", "min": "min", "max": "max", "count": "count"
         "countdistinct": "count_distinct", "first": "none", "last": "none"}
 NUMBER = re.compile(r"Double|Decimal|Int\d|Single|Byte", re.I)
 BLOCK_LIMIT = 10000
-VERSION = 3       # raised when the reading changes, so files already imported are read again
+VERSION = 5       # raised when the reading changes, so files already imported are read again
 
 
 def _tag(e) -> str:
@@ -73,6 +74,211 @@ def _cell_value(cell) -> str:
     return ""
 
 
+def _asked(source: str, scope: dict) -> str:
+    """An expression that reads parameters and no field, as a formula."""
+    return translate(source, {}, {}, scope, True).text
+
+
+def _spelled_out(sql: str, scope: dict) -> str:
+    """`="select … where d = '" & Format(Parameters!J.Value, "yyyyMMdd") & "'"`: the words of the query, with a
+    marker (see params.py) where the report inserts a value."""
+    body, at, deep, start, pieces = sql.strip()[1:], 0, 0, 0, []
+    while at < len(body):
+        m = _TOKEN.match(body, at)
+        if not m:
+            if not body[at:].strip():
+                break
+            raise Unsaid(f"signe non reconnu « {body[at:at + 12].strip()} »")
+        op = m.group("op")
+        if op in ("(", ")"):
+            deep += 1 if op == "(" else -1
+        elif op in ("&", "+") and not deep:
+            pieces.append(body[start:at])
+            start = m.end()
+        at = m.end()
+    pieces.append(body[start:])
+    out = []
+    for piece in (p.strip() for p in pieces):
+        if re.fullmatch(r'"(?:[^"]|"")*"', piece, re.S):
+            out.append(piece[1:-1].replace('""', '"'))
+        elif piece.lower() in _LINES:
+            out.append("\n")
+        elif piece:
+            several = re.fullmatch(r"\(*Code\.(\w+)\(\s*Parameters!(\w+)\.Value\s*\)\)*", piece, re.I)
+            code = " ".join(scope["code"].get(several[1].lower(), ([], []))[1]) if several else ""
+            if "For Each" in code and "Join(\"','\"" in code:      # it writes a','b','c between the quotes of the query
+                piece = f"Parameters!{several[2]}.Value"
+            out.append("{{ " + _asked(piece, scope) + " }}")
+    whole = "".join(out)
+    for m in _scan("hive").finditer(whole):
+        name = re.fullmatch(r'\{\{ PARAMETRE\("(\w+)"\) \}\}', m[0])
+        if name and scope["kinds"].get(name[1]) == "text":
+            raise Unsaid(f"le texte saisi pour « {name[1]} » devient un morceau de la requête")
+    return whole
+
+
+_BLANK = re.compile(r"(?:\s|--[^\n]*(?:\n|\Z)|/\*.*?\*/)+", re.S)
+_DECLARE = re.compile(r"DECLARE\s+@(\w+)\s+(?:AS\s+)?(\w+(?:\s*\(\s*\w+(?:\s*,\s*\d+)?\s*\))?)\s*=", re.I)
+#: the day of the week counted from Monday whatever the server's first day is: the setting makes no difference to it
+_MONDAY = re.compile(r"\(\s*DATEPART\s*\(\s*(?:WEEKDAY|DW)\s*,\s*(?:GETDATE\s*\(\s*\)|[@\w.]+)\s*\)\s*\+\s*@@DATEFIRST\s*-\s*\d\s*\)\s*%\s*7", re.I)
+
+
+def _one_select(sql: str) -> str:
+    """A SQL Server query that sets a few values first, as the one SELECT it amounts to: each `DECLARE @x date = …`
+    is written where @x is read. Anything else in front is left alone, and the usual check refuses it."""
+    at, given, whole = 0, [], sql
+    while True:
+        blank = _BLANK.match(sql, at)
+        at = blank.end() if blank else at
+        if sql[at:at + 1] == ";":
+            at += 1
+            continue
+        first = re.compile(r"SET\s+DATEFIRST\s+[1-7]\b", re.I).match(sql, at)
+        if first:
+            plain = _MONDAY.sub("", _BLANK.sub(" ", sql[first.end():]))
+            if re.search(r"@@DATEFIRST|\b(?:DATEPART|DATENAME)\s*\(\s*(?:WEEKDAY|DW|WEEK|WK|WW)\b", plain, re.I):
+                return whole
+            at = first.end()
+            continue
+        said = _DECLARE.match(sql, at)
+        if not said:
+            break
+        deep, end = 0, said.end()
+        for m in re.compile(r"--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'|[(),;]|\b(?:DECLARE|WITH|SELECT|SET)\b", re.S | re.I).finditer(sql, said.end()):
+            end = m.start()
+            if m[0] in "()":
+                deep += 1 if m[0] == "(" else -1
+            elif not deep and m[0] == ",":                 # several in one DECLARE
+                return whole
+            elif not deep and m[0][:2] not in ("--", "/*") and m[0][0] != "'":
+                break
+        else:
+            return whole
+        value = _BLANK.sub(" ", sql[said.end():end]).strip()
+        for name, text in given:
+            value = _put(value, name, text)
+        given.append((said[1], f"CAST({value} AS {said[2]})"))
+        at = end
+    rest = sql[at:]
+    for name, text in given:
+        rest = _put(rest, name, text)
+    return rest if given or ";" in _BLANK.sub(" ", sql[:at]) else whole
+
+
+def _put(sql: str, name: str, text: str) -> str:
+    """`@name` replaced, except inside words and comments."""
+    return re.sub(rf"--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'|(?<!@)@{name}\b", lambda m: text if m[0][0] == "@" else m[0], sql, flags=re.S | re.I)
+
+
+_ORACLE = {"DD": "dd", "MM": "MM", "YYYY": "yyyy", "YY": "yy", "HH24": "HH", "MI": "mm", "SS": "ss"}
+
+
+def _bound(sql: str, wanted: list, scope: dict) -> str:
+    """The query with a marker where it waits for a value: `:JOUR`, `@Year`, or `?` in their order."""
+    marks = {}
+    for name, value in wanted:
+        words = value if value.startswith("=") else '="' + value.replace('"', '""') + '"'
+        marks[name.lstrip(":@").lower()] = "{{ " + _asked(words, scope) + " }}"
+    order, turn = list(marks.values()) if len(marks) == len(wanted) else [], [0]
+
+    def one(m):
+        if m[0] == "?":
+            turn[0] += 1
+            return order[(turn[0] - 1) % len(order)] if order else "?"
+        return marks.get(m[1].lower(), m[0])
+
+    def plain(text):
+        return re.sub(r"(?<![:@\w])[:@](\w+)|\?", one, text)
+    out, at = [], 0
+    for m in _scan("").finditer(sql):
+        out += [plain(sql[at:m.start()]), m[0]]
+        at = m.end()
+    sql = "".join(out) + plain(sql[at:])
+
+    def dated(m):                                          # TO_DATE wants the words of a date, not a date
+        name, how = m[2], m[4]
+        if scope["kinds"].get(name) != "date":
+            scope["hints"].setdefault(name, how)
+            return m[0]
+        said = re.sub("YYYY|YY|DD|MM|HH24|MI|SS", lambda k: _ORACLE[k[0]], how.upper())
+        return f'{m[1]}{{{{ TEXTE(PARAMETRE("{name}"); "{said}") }}}}{m[3]}'
+    return re.sub(r"""(TO_DATE\(\s*)\{\{ PARAMETRE\("(\w+)"\) \}\}(\s*,\s*'([^']+)')""", dated, sql, flags=re.I)
+
+
+_KINDS_ASKED = {"datetime": "date", "integer": "number", "float": "number", "boolean": "bool"}
+
+
+def _params_of(root) -> tuple[list, dict]:
+    """What the report asks its reader, before anything reads it, and the scope its formulas are read in."""
+    scope = {"dataset": "", "datasets": set(), "others": {}, "params": {}, "kinds": {}, "hints": {},
+             "code": functions(next((_text(e) for e in _kids(root, "Code")), ""))}
+    found = [p for p in _all(root, "ReportParameter") if re.fullmatch(r"\w+", p.get("Name") or "")]
+    for p in found:
+        scope["params"][p.get("Name").lower()] = p.get("Name")
+        scope["kinds"][p.get("Name")] = _KINDS_ASKED.get(_text(p, "DataType").lower(), "text")
+    return found, scope
+
+
+def _param(p, scope: dict, datasets: dict) -> tuple[dict, list]:
+    """One question of the report, and what could not be carried over from it."""
+    name, notes = p.get("Name"), []
+    kind = scope["kinds"][name]
+    out = {"name": name, "label": " ".join(_text(p, "Prompt").split()).rstrip(" :") or name, "type": kind}
+
+    def yes(what):
+        return _text(p, what).lower() == "true"
+    if yes("MultiValue"):
+        out["multi"] = True
+    if yes("Nullable") or yes("AllowBlank"):
+        out["optional"] = True
+    if yes("Hidden") or not _text(p, "Prompt"):
+        out["hidden"] = True
+    if scope["hints"].get(name):
+        out["hint"] = scope["hints"][name]
+
+    def said(words):
+        if words.startswith("="):
+            return _asked(words, scope)
+        return words if kind == "number" and re.fullmatch(r"-?\d+(\.\d+)?", words) else '"' + words.replace('"', "") + '"'
+
+    def asked_of(e):
+        there = _kid(e, "DataSetReference")
+        if there is None:
+            return None
+        d = datasets.get(_text(there, "DataSetName"))
+        value, label = (d["names"].get(_text(there, k).lower()) if d else None for k in ("ValueField", "LabelField"))
+        if not value or d["problem"]:
+            raise Unsaid("la requête qui les donne n’est pas reprise")
+        return {"dataset": _text(there, "DataSetName"), "value": value} | ({"label": label} if label and label != value else {})
+    try:
+        valid = _kid(p, "ValidValues")
+        found = asked_of(valid)
+        listed = [(_text(v, "Value"), _text(v, "Label")) for v in _all(valid, "ParameterValue")]
+        if found:
+            out["options"] = found
+        elif listed and not any(v.startswith("=") for pair in listed for v in pair):
+            out["options"] = [{"value": v, "label": label or v} for v, label in listed]
+        elif listed:
+            raise Unsaid("ils sont écrits par une formule")
+    except Unsaid as why:
+        notes.append(f"Les choix de « {out['label']} » ne sont pas repris : {why}. La valeur se saisit.")
+    try:
+        first = _kid(p, "DefaultValue")
+        found = asked_of(first)
+        values = [(v.text or "").strip() for v in _all(_kid(first, "Values"), "Value")]
+        values = [v for v in values if v]
+        if found:
+            out["default"] = found
+        elif values:
+            out["default"] = [said(v) for v in values]
+    except Unsaid as why:
+        notes.append(f"La valeur proposée pour « {out['label']} » n’est pas reprise : {why}.")
+        out.pop("hidden", None)                            # nobody else can give it
+    if out.get("hidden") and not out.get("default") and not out.get("optional"):
+        out.pop("hidden")
+    return out, notes
+
+
 def _literal_sql(sql: str) -> str | None:
     """`="select …" & " from t"` is a query written as an expression. Without a parameter in it, it is
     just text to unquote; with one, only SSRS can compute it, and None says so."""
@@ -98,6 +304,11 @@ def tidy(sql: str) -> str:
         if cut == sql.rstrip():
             return cut.strip()
         sql = cut
+
+
+def _made(value: str) -> str:
+    """A field the report writes itself: a formula, or, without its `=`, the same words on every line."""
+    return value if value.startswith("=") else '="' + value.replace('"', '""') + '"'
 
 
 def _view_columns(dataset) -> tuple[list, dict]:
@@ -198,7 +409,7 @@ class _Maker:
         self.known = {c["name"]: c for c in dataset["columns"]}
         self.columns, self.notes, self.filters, self.sort = [], [], [], []
         self.row, self.keys, self.local = True, [], False
-        self.taken = {c["name"].casefold() for c in dataset["columns"]}
+        self.taken = {c["name"].casefold() for c in dataset["columns"]} | set(dataset["made"])
 
     def get(self, name: str) -> dict | None:
         return next((c for c in self.columns if c["name"] == name), None)
@@ -303,6 +514,7 @@ class _Maker:
                 self.local = True
 
     whole = False              # reading a filter that judges a group, not a line
+    first = False              # reading a filter of the query itself: it comes before everything else
 
     def filter(self, expression: str, operator: str, values: list, what: str = "Le filtre de ce tableau") -> None:
         """One SSRS filter: asked of the database when it is a plain comparison, worked out here otherwise."""
@@ -312,6 +524,16 @@ class _Maker:
             self.notes.append(f"{what} n’est pas repris : {why}. Plus de lignes peuvent s’afficher.")
 
     def _filter(self, expression: str, operator: str, values: list) -> None:
+        plain = PLAIN.fullmatch(expression)
+        real = self.names.get(plain.group(1).lower()) if plain else None
+        joined = " ".join(values)
+        if real and operator in _OPS and not FIELD.search(joined) and (
+                re.search(r"\bParameters!", joined, re.I) or (self.first and any(v.startswith("=") for v in values))):
+            if self.whole:
+                self.hide(real)
+            said = [{"formula": _asked(v if v.startswith("=") else f'="{v}"', self.scope)} for v in values]
+            self.filters.append({"name": real, "op": _OPS[operator], "value": said if len(said) > 1 else said[0]})
+            return
         given = []
         for v in values:
             quoted = re.fullmatch(r'\s*=\s*(?:"([^"]*)"|(-?\d+(?:\.\d+)?))\s*', v)
@@ -400,7 +622,7 @@ class _Maker:
                 if f.get("over") or f["op"] in ("top", "bottom") or worked(self.get(f["name"]) or {}):
                     continue
                 name, value = self.hide(f["name"]), f["value"]
-                other = f"[{self.hide(value['column'])}]" if isinstance(value, dict) else None
+                other = f"[{self.hide(value['column'])}]" if isinstance(value, dict) and "column" in value else None
                 self.columns.append({"name": (made := self.free("Filtre")), "agg": "none", "label": made, "hidden": True,
                                      "formula": f"[{name}] = {other}" if other else f"SIVIDE([{name}]; RIEN)"})
                 self.filters[at] = {"name": made, "op": "=" if other else f["op"], "value": "Oui" if other else value}
@@ -708,6 +930,22 @@ def _chart(item, dataset: dict, scope: dict) -> dict | None:
     return block
 
 
+def _first_filters(dataset: dict, scope: dict) -> tuple[list, list]:
+    """The filters set on the query itself. They act before any table reads it, totals of the whole included."""
+    make = _Maker(dataset, scope)
+    make.first = True
+    for expression, operator, wanted in dataset["filters"]:
+        if operator in ("TopN", "BottomN", "TopPercent", "BottomPercent") or not PLAIN.fullmatch(expression):
+            make.notes.append("Le filtre posé sur ces données n’est pas repris : plus de lignes peuvent s’afficher.")
+        else:
+            make.filter(expression, operator, wanted, "Le filtre posé sur ces données")
+    return ([], make.notes or ["Le filtre posé sur ces données n’est pas repris."]) if make.columns else (make.filters, make.notes)
+
+
+def _read_by(blocks: list) -> set:
+    return {b["dataset"] for b in blocks} | {c["lookup"]["dataset"] for b in blocks for c in b["columns"] if c.get("lookup")}
+
+
 def _place(item, parents: dict) -> tuple:
     """Where an item sits on the page: which body, how far down, how far across."""
     x = y = 0.0
@@ -745,6 +983,7 @@ def parse(data: bytes, path: str) -> dict:
     where = {s.get("Name"): source_key(_text(s, "DataSourceReference"),
                                        _text(s, "ConnectionProperties", "ConnectString"))
              for s in _all(root, "DataSource")}
+    asked, reading = _params_of(root)
     datasets = {}
     for d in _all(root, "DataSet"):
         if not d.get("Name"):
@@ -752,19 +991,24 @@ def parse(data: bytes, path: str) -> dict:
         sql = next(((c.text or "") for c in _all(d, "CommandText")), "")
         cols, names = _view_columns(d)
         problem = None
-        if _all(d, "QueryParameter"):
-            problem = "La requête attend un paramètre saisi par le lecteur. Ce cas n’est pas encore repris."
-        elif sql.lstrip().startswith("="):
-            sql = _literal_sql(sql) or ""
-            if not sql:
-                problem = "La requête est construite par une formule du rapport. Elle est à réécrire."
+        try:
+            if sql.lstrip().startswith("="):
+                sql = _literal_sql(sql) or _spelled_out(sql, reading)
+            wanted = [(q.get("Name") or "", _text(q, "Value")) for q in _all(d, "QueryParameter")]
+            if wanted:
+                sql = _bound(sql, wanted, reading)
+            sql = _one_select(sql)
+        except Unsaid as why:
+            sql, problem = "", f"La requête est construite par une formule du rapport : {why}. Elle est à réécrire."
+        if problem:
+            pass
         elif _text(d, "Query", "CommandType") not in ("", "Text"):
             problem = "La requête appelle une procédure stockée. Ce cas n’est pas repris."
         if not problem and not cols:
             problem = "Le rapport ne déclare aucune colonne pour cette requête."
         datasets[d.get("Name")] = {
             "sql": tidy(sql), "columns": cols, "names": names, "problem": problem,
-            "made": {(f.get("Name") or "").lower(): _text(f, "Value") for f in _all(d, "Field") if _text(f, "Value")},
+            "made": {(f.get("Name") or "").lower(): _made(_text(f, "Value")) for f in _all(d, "Field") if _text(f, "Value")},
             "filters": _filters_of(d),
             "source": where.get(_text(d, "Query", "DataSourceName"), "?")}
 
@@ -777,7 +1021,7 @@ def parse(data: bytes, path: str) -> dict:
         if d is None:
             continue
         chart = _tag(t) == "Chart"
-        scope = {"dataset": ds, "datasets": {n.lower() for n in datasets},
+        scope = reading | {"dataset": ds, "datasets": {n.lower() for n in datasets},
                  "others": {n.lower(): {"name": n, "names": x["names"], "made": x["made"]} for n, x in datasets.items()}}
         block = None
         if d["columns"]:
@@ -792,8 +1036,14 @@ def parse(data: bytes, path: str) -> dict:
             continue
         block = block or {"columns": [], "pivot": None, "filters": [], "sort": [], "notes": []}
         shown.add(ds)
-        for f in d["filters"]:
-            block["notes"].append("Le filtre posé sur ces données n’est pas repris : plus de lignes peuvent s’afficher.")
+        kept, lost_here = _first_filters(d, scope)
+        block["filters"], block["notes"] = block["filters"] + kept, block["notes"] + lost_here
+        for c in block["columns"]:
+            if c.get("lookup"):
+                kept, lost_here = _first_filters(datasets[c["lookup"]["dataset"]], scope)
+                block["notes"] += lost_here
+                if kept:
+                    c["lookup"]["filters"] = kept
         page = _text(t, "PageName")
         caption = " ".join(_text(c, "Caption") for c in _all(_kid(t, "ChartTitles"), "ChartTitle")[:1]) if chart else ""
         block["words"] = [w for w in (caption if not caption.startswith("=") and caption != "Chart Title" else "", _title_above(t, parents),
@@ -819,7 +1069,25 @@ def parse(data: bytes, path: str) -> dict:
     notes = []
     if lost:
         notes.append(f"{lost} graphique(s) non repris : leur forme n’existe pas ici.")
-    return {"name": name, "folder": "/".join(parts[:-1]), "path": "/".join(parts), "blocks": blocks,
+    # only what something reads is asked: the defaults of what is asked count, and the choices of nobody else
+    questions, reads = {}, repr(blocks) + " ".join(d["sql"] for n, d in datasets.items() if n in _read_by(blocks))
+    while True:
+        more = [p for p in asked if p.get("Name") not in questions and f'PARAMETRE("{p.get("Name")}")' in reads]
+        if not more:
+            break
+        for p in more:
+            questions[p.get("Name")], why = _param(p, reading, datasets)
+            notes += why
+            reads += repr(questions[p.get("Name")].get("default")).replace("\\", "")
+            for k in ("options", "default"):
+                there = questions[p.get("Name")].get(k)
+                if isinstance(there, dict):
+                    reads += datasets[there["dataset"]]["sql"]
+    for q in questions.values():                           # a date asked with its hour
+        if q["type"] == "date" and (re.search(r"\d\d?:\d\d|hh", q["label"], re.I)
+                                    or re.search(rf'PARAMETRE\("{q["name"]}"\); \\*"[^"]*HH', reads)):
+            q["time"] = True
+    return {"name": name, "params": [questions[p.get("Name")] for p in asked if p.get("Name") in questions], "folder": "/".join(parts[:-1]), "path": "/".join(parts), "blocks": blocks,
             "datasets": datasets, "notes": notes,
             "slug": "rdl" + hashlib.sha256("/".join(parts).encode()).hexdigest()[:14],
             "sha": hashlib.sha256(data).hexdigest()}

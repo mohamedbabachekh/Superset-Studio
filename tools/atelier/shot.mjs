@@ -388,6 +388,35 @@ try {
     } finally { if (!process.argv.includes("--keep")) { await js("window.__d=0;SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); } else console.log("  KEPT", slug); }
     ws.close(); chrome.kill(); process.exit(0);
   }
+  // « params »: what a report asks its reader. The bar is filled as a person fills it, the address keeps the answers.
+  if (STEPS === "params") {
+    const { readFileSync } = await import("node:fs");
+    const xml = readFileSync(new URL("./fixtures/parametres.rdl", import.meta.url), "utf8"), pass = async (what, expr) => console.log(((await js(expr)) ? "  PASS " : "  FAIL ") + what);
+    await go(BASE + "/sharpsight/atelier/rapports/"); await until("document.querySelector('#list tbody tr')", "the reports");
+    await js("SSA.api('published').then(p=>SSA.api('rdl/import',{body:{files:[{path:'Contrôle/Essai paramètres.rdl',xml:" + JSON.stringify(xml) + "}],sources:{ESSAI_ECARTS:(p.views||p.published).find(v=>(v.view_id||v.id)==='rapports.v_qualite_region_jour').database_id}}})).then(j=>{window.__s=j.files[0]},e=>{window.__s={status:e.message}})");
+    await until("window.__s", "the import", 30000); await say("imported", "window.__s");
+    const slug = await js("window.__s.slug"); if (!slug) throw new Error("not imported");
+    const both = "document.querySelectorAll('#toc .dot.ok').length===2", rows = i => `[...document.querySelectorAll('#b${i} tbody tr')].map(r=>[...r.cells].map(c=>c.innerText).join('|')).join(' / ')`;
+    try {
+      await go(BASE + "/sharpsight/atelier/lire/" + slug); await until("document.querySelector('#ask .q')", "the questions", 30000); await sleep(500);
+      await pass("it asks before it runs, and says what is missing", "/Renseignez « Ville à écarter »/.test(document.body.innerText)&&!document.querySelector('#sheets table')&&document.getElementById('whole').disabled"); await shot("95-ask", false);
+      await js("var d=document.querySelector('#ask input[type=date]');d.value='2026-07-26';document.querySelector('#ask details').open=true;[...document.querySelectorAll('#ask [data-one]')].filter(x=>x.value==='Centre'||x.value==='Ouest').forEach(x=>x.click())"); await sleep(250); await shot("96-choices", false);
+      await js("[...document.querySelectorAll('#ask .q')].filter(q=>/écarter/.test(q.innerText))[0].querySelector('input').value='Rabat';document.querySelector('#ask [type=submit]').click()"); await until(both, "the tables", 30000); await sleep(400); await shot("97-shown", false);
+      const first = await js(rows(0)); console.log("  ", first);
+      await pass("the two zones chosen, and the day before without Rabat", "/^Agadir[^/]*\\/ Marrakech[^/]*\\/ Tanger[^/]*\\/ Tétouan[^/]*$/.test(" + rows(0) + ")&&document.querySelectorAll('#b1 tbody tr').length===7&&!/Rabat/.test(document.querySelector('#b1').innerText)");
+      await pass("the address keeps the answers", "/p\\.Jour=2026-07-26/.test(location.search)&&/p\\.Sauf=Rabat/.test(location.search)");
+      await go(await js("location.href")); await until(both, "the same after a reload", 30000); console.log((await js(rows(0))) === first ? "  PASS a reload shows the same" : "  FAIL a reload changed the tables");
+      await js("document.querySelector('#b0 a.tint').click()"); await until("location.search.includes('tableau=0')&&document.querySelector('table.r tbody tr')", "the editor", 30000); await sleep(700); await shot("98-editor", false);
+      await pass("the editor shows the same lines, and names the parameter in the filter", "document.querySelectorAll('table.r tbody tr').length===4&&/paramètre « Zones »/.test(document.body.innerText)");
+      await js("[...document.querySelectorAll('[data-col]')].find(b=>/Trafic/i.test(b.innerText)).click()"); await sleep(300);
+      await js("var p=document.getElementById('p-dec');p.value='0';p.dispatchEvent(new Event('change',{bubbles:true}))"); await sleep(700);
+      await js("document.getElementById('btn-save').click()"); await until("location.pathname.includes('/lire/')&&" + both, "the report again", 40000); await sleep(300);
+      await pass("saved, back on the same answers, the filter still follows them", "document.querySelectorAll('#b0 tbody tr').length===4&&/p\\.Jour=2026-07-26/.test(location.search)");
+      await js("document.querySelector('[data-usual]').click()"); await until("/Renseignez/.test(document.body.innerText)", "the usual values", 20000);
+      await pass("« Valeurs par défaut » starts over", "!location.search&&document.querySelector('#ask input[type=date]').value==='2026-07-30'");
+    } finally { await js("window.__d=0;SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); }
+    ws.close(); chrome.kill(); process.exit(0);
+  }
   if (STEPS === "edit") {
     await go(BASE + "/sharpsight/atelier/rapports/"); await until("document.querySelector('#list tbody tr')", "the reports");
     await say("no duplicates button", "!document.getElementById('b-dup')"); await shot("80-reports", false);

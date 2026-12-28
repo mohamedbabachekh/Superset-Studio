@@ -136,6 +136,27 @@ def _on_date(work):
     return run
 
 
+def _between(a, b, count):
+    """How many days, or months, from `a` to `b`: the calendar's, as DateDiff counts them."""
+    a, b = _date(a) if a is not None else None, _date(b) if b is not None else None
+    return None if a is None or b is None else count(b) - count(a)
+
+
+def _months_on(d, n: int):
+    at = d.year * 12 + d.month - 1 + n
+    first = d.replace(year=at // 12, month=at % 12 + 1, day=1)
+    last = (first.replace(day=28) + dt.timedelta(days=4)).replace(day=1) - dt.timedelta(days=1)
+    return first.replace(day=min(d.day, last.day))
+
+
+def _only(v: str, kept: str) -> str:
+    """The characters of `v` that are listed: letters, figures, and ranges such as A-Z."""
+    listed = set()
+    for m in re.finditer(r"(\w)-(\w)|(.)", kept, re.S):
+        listed |= {chr(c) for c in range(ord(m[1]), min(ord(m[2]), ord(m[1]) + 200) + 1)} if m[1] else {m[3]}
+    return "".join(c for c in v if c in listed)
+
+
 _DAYS = "lundi mardi mercredi jeudi vendredi samedi dimanche".split()
 _MONTHS = "janvier février mars avril mai juin juillet août septembre octobre novembre décembre".split()
 
@@ -206,6 +227,7 @@ FUNCTIONS = {
     "OU": (1, 20, lambda *v: any(v)),
     "NON": (1, 1, lambda v: not v),
     "RESTE": (2, 2, _math(lambda x, y: x - y * math.trunc(x / y))),
+    "QUOTIENT": (2, 2, _math(lambda x, y: math.trunc(round(x) / round(y)))),
     "TEXTE": (2, 2, _written),
     "MAJUSCULE": (1, 1, lambda v: None if v is None else _text(v).upper()),
     "MINUSCULE": (1, 1, lambda v: None if v is None else _text(v).lower()),
@@ -220,6 +242,14 @@ FUNCTIONS = {
     "AJOUTJOURS": (2, 2, _on_date(lambda d, n: d + dt.timedelta(days=n))),
     "JOURSEMAINE": (1, 1, _on_date(lambda d: d.weekday() + 1)),
     "NUMSEMAINE": (1, 1, _on_date(lambda d: (d.timetuple().tm_yday + dt.date(d.year, 1, 1).isoweekday() % 7 - 1) // 7 + 1)),
+    "SANSHEURE": (1, 1, _on_date(lambda d: dt.date(d.year, d.month, d.day))),
+    "AJOUTHEURES": (2, 2, _on_date(lambda d, n: dt.datetime(d.year, d.month, d.day, getattr(d, "hour", 0), getattr(d, "minute", 0))
+                                   + dt.timedelta(hours=n))),
+    "AJOUTMOIS": (2, 2, _on_date(lambda d, n: _months_on(d, int(n)))),
+    "ECARTJOURS": (2, 2, lambda a, b: _between(a, b, lambda x: dt.date(x.year, x.month, x.day).toordinal())),
+    "ECARTMOIS": (2, 2, lambda a, b: _between(a, b, lambda x: x.year * 12 + x.month)),
+    "LONGUEUR": (1, 1, lambda v: len(_text(v))),
+    "GARDER": (2, 2, lambda v, kept: None if v is None else _only(_text(v), _text(kept))),
     "JOUR": (1, 1, _on_date(lambda d: d.day)),
     "MOIS": (1, 1, _on_date(lambda d: d.month)),
     "ANNEE": (1, 1, _on_date(lambda d: d.year)),
@@ -280,7 +310,8 @@ class _Line(dict):
 
 # ── reading a formula ────────────────────────────────────────────────────────────────────────────────
 class _Reader:
-    def __init__(self, formula: str, zero: bool = False, longest: int = MAX_FORMULA):
+    def __init__(self, formula: str, zero: bool = False, longest: int = MAX_FORMULA, given=None):
+        self.given = given                               # what the reader of the report answered
         self.items, self.at, self.depth, self.refs = [], 0, 0, []
         self.zero, self.over, self.tout, self.line = zero, set(), False, False      # which scopes it reads
         at, formula = 0, formula.strip()
@@ -409,6 +440,17 @@ class _Reader:
                 self.take("("), self.take(")")
                 self.line = True
                 return (lambda r: r.at) if name == "LIGNE" else (lambda r: r.read)
+            if name == "PARAMETRE":
+                self.take("(")
+                kind, asked = self.items[self.at] if self.at < len(self.items) else (None, "")
+                self.at += 1
+                self.take(")")
+                key = str(asked).strip().casefold()
+                if kind != "text" or self.given is None or key not in self.given:
+                    raise Refused(f"« {asked} » n’est pas un paramètre de ce rapport.")
+                v = self.given[key]
+                v = ", ".join(_text(x) for x in v) if isinstance(v, list) else v
+                return lambda _r: v
             if name not in FUNCTIONS:
                 raise Refused(f"« {what} » n’est pas une fonction connue. Une colonne s’écrit entre crochets : [{what}].")
             low, high, work = FUNCTIONS[name]
@@ -476,15 +518,15 @@ class Other:
     """What a table looks up in another view: `match` finds the line there, `value` is what to bring back.
     Without `match`, `value` is one figure over that whole view."""
 
-    def __init__(self, spec: dict, longest: int):
+    def __init__(self, spec: dict, longest: int, given=None):
         self.view, self.found, self.one = str(spec.get("view") or ""), {}, None
         match = str(spec.get("match") or "")
-        self.match, self.value = _Reader(match, longest=longest) if match else None, _Reader(str(spec.get("value") or ""), longest=longest)
+        self.match, self.value = _Reader(match, longest=longest, given=given) if match else None, _Reader(str(spec.get("value") or ""), longest=longest, given=given)
         self._match, self._value = self.match.whole() if match else None, self.value.whole()
         names = dict.fromkeys((self.match.refs if match else []) + self.value.refs)
         if not self.view or not names:
             raise Refused("Une recherche dit dans quelle vue chercher, et quoi.")
-        self.columns = [{"name": n, "agg": "none"} for n in names]
+        self.columns, self.filters = [{"name": n, "agg": "none"} for n in names], spec.get("filters") or []
 
     def give(self, rows: list, truncated: bool) -> None:
         if truncated:
@@ -517,7 +559,7 @@ class Table:
     order asked for, `shown` is what it answers. A table with nothing to work out goes through unchanged.
     """
 
-    def __init__(self, view: dict, columns: list, sort=None, limit: int = 0, filters=None, group=None, pivot=None):
+    def __init__(self, view: dict, columns: list, sort=None, limit: int = 0, filters=None, group=None, pivot=None, given=None):
         self.columns = [c for c in columns or [] if isinstance(c, dict)]
         self.shown = [c for c in self.columns if not c.get("hidden")]
         self.grouping = isinstance(group, list)
@@ -552,11 +594,11 @@ class Table:
             try:
                 if c.get("lookup"):
                     spec = c["lookup"] if isinstance(c["lookup"], dict) else {}
-                    reader, other = _Reader(str(spec.get("key") or "0"), longest=longest), Other(spec, longest)
+                    reader, other = _Reader(str(spec.get("key") or "0"), longest=longest, given=given), Other(spec, longest, given)
                     self.others.append(other)
                     waiting[name] = ((lambda key, o: lambda r: o.find(key(r)))(reader.whole(), other), reader.refs)
                 else:
-                    reader = _Reader(str(c["formula"]), bool(c.get("zero")), longest)
+                    reader = _Reader(str(c["formula"]), bool(c.get("zero")), longest, given)
                     waiting[name] = (reader.whole(), reader.refs)
             except Refused as exc:
                 raise Refused(f"Colonne « {self.said[name]} » : {exc.message}") from None
@@ -583,7 +625,7 @@ class Table:
         for c in self.columns:                 # the « Total » line and a heading that carries a figure: read over the table
             for what in ("total", "head"):
                 if c.get(what) and not c.get("hidden"):
-                    reader = _Reader(str(c[what]), what == "total", longest)
+                    reader = _Reader(str(c[what]), what == "total", longest, given)
                     work = reader.whole()
                     if not set(reader.refs) <= known:
                         raise Refused(f"Colonne « {self.said[c['name']]} » : son total lit une colonne absente du tableau.")
@@ -809,4 +851,4 @@ class Table:
 def of(view: dict, spec: dict, limit: int = 0) -> Table:
     """The table a saved block, a request or a file describes."""
     return Table(view, spec.get("columns"), spec.get("sort"), int(limit or spec.get("limit") or view["max_rows"]),
-                 spec.get("filters"), spec.get("group"), spec.get("pivot"))
+                 spec.get("filters"), spec.get("group"), spec.get("pivot"), spec.get("given"))

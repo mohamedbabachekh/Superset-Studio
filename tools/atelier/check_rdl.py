@@ -194,7 +194,7 @@ b = show(chart)
 ok("a chart: its axis, its series, its points", b["chart"] == {"type": "line", "x": ["day"]} and b["heads"][1:] == ["Nord", "Sud"] and [r[1:] for r in b["rows"]] == [[70, 70], [69.5, 60]], (b["heads"], b["rows"]))
 
 b = show(tablix([["=Code.Show(Fields!rate.Value)", f("city"), "=Parameters!P.Value & Fields!city.Value"]], member(detail=True), STATIC * 3))
-ok("what cannot be said is said to be missing", len(b["notes"]) == 2 and "code VB" in b["notes"][0] and "paramètre" in b["notes"][1], b["notes"])
+ok("what cannot be said is said to be missing", len(b["notes"]) == 2 and "code VB" in b["notes"][0] and "ne demande pas" in b["notes"][1], b["notes"])
 
 view = {"view_id": "rdl.q_x", "columns": [{"name": "a", "type": "number", "aggs": ["sum"]}, {"name": "k", "type": "string", "aggs": []}], "max_rows": 10000}
 t = calc.Table(view, [{"name": "k"}, {"name": "a", "agg": "sum"}], group=["k"])

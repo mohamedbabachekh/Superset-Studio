@@ -35,6 +35,11 @@ window.SSA=(function(){
         if(!r.ok)throw new Error(j.error||j.message||'La demande a \u00e9chou\u00e9.');return j;});
     },function(){throw new Error('Connexion au serveur impossible. V\u00e9rifiez votre r\u00e9seau.');});
   }
+  // What the reader of a report answered travels in the address, `p.Jour=2026-12-27`: a link or a reload asks the same thing.
+  function given(){var out={};new URLSearchParams(location.search).forEach(function(v,k){
+    if(k.indexOf('p.')===0)(out[k.slice(2)]=out[k.slice(2)]||[]).push(v);});return out;}
+  function answers(g){var q=new URLSearchParams();Object.keys(g||{}).forEach(function(k){
+    var l=[].concat(g[k]);(l.length?l:['']).forEach(function(v){q.append('p.'+k,v==null?'':v);});});return q.toString();}
   function note(kind,m){$('errbox').innerHTML=m?'<div class="note '+kind+'" role="'+(kind?'alert':'status')+'">'+(kind?ic('warn'):'')+'<span>'+esc(m)+'</span></div>':'';}
   var tt=null;
   function toast(m){var t=$('toast');t.textContent=m;t.classList.add('on');clearTimeout(tt);
@@ -107,7 +112,7 @@ window.SSA=(function(){
     history[n]=function(){var r=o.apply(this,arguments);leave();return r;};});
   window.addEventListener('popstate',leave);
 
-  return {ROOT:ROOT,CSRF:CSRF,$:$,esc:esc,ic:ic,fmt:fmt,nice:nice,api:api,note:note,toast:toast,ask:ask,askRich:askRich,download:download,
+  return {ROOT:ROOT,CSRF:CSRF,$:$,esc:esc,ic:ic,fmt:fmt,nice:nice,api:api,given:given,answers:answers,note:note,toast:toast,ask:ask,askRich:askRich,download:download,
           closeMenus:closeMenus,toggleMenu:toggleMenu};
 })();
 </script>

@@ -75,7 +75,7 @@ def _describe_filters(filters: list, catalog: dict) -> list[str]:
         label = _label(catalog.get(name) or {"name": name})
         op = words.get(f.get("op", "="), f.get("op", "="))
         value = f.get("value")
-        if isinstance(value, dict):
+        if isinstance(value, dict) and value.get("column"):
             value = _label(catalog.get(value.get("column")) or {"name": value.get("column")})
         if isinstance(value, list):
             value = (" et " if f.get("op") == "between" else ", ").join(str(v) for v in value)
@@ -91,6 +91,7 @@ def _provenance(view: dict, columns: list, filters: list, catalog: dict,
         ("Vue certifiée", "oui" if view.get("certified") else "non"),
         ("Colonnes", ", ".join(_label(catalog.get(c.get("name"), c)) for c in columns)),
         *([("Colonnes calculées", " · ".join(view["formulas"]))] if view.get("formulas") else []),
+        *[(f"Paramètre · {k}", v) for k, v in view.get("said") or []],
         ("Filtres", " · ".join(_describe_filters(filters, catalog))),
         ("Lignes dans ce fichier", f"{rows}"),
         ("Résultat complet", f"non, limité aux {cap} premières lignes" if truncated else "oui"),
@@ -292,7 +293,8 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
     first.write_string(0, 0, report["name"], book.add_format({"bold": True, "font_size": 14}))
     at = 1
     for k, v in (("Dossier", (report.get("folder") or "").replace("/", " › ")), ("Exporté par", who),
-                 ("Exporté le", time.strftime("%d/%m/%Y %H:%M")), ("Source", "SharpSight · Atelier de rapports")):
+                 ("Exporté le", time.strftime("%d/%m/%Y %H:%M")), ("Source", "SharpSight · Atelier de rapports"),
+                 *(report.get("said") or [])):
         if v:
             first.write_string(at, 0, k, bold)
             first.write_string(at, 1, v)

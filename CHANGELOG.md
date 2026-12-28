@@ -3,12 +3,30 @@
 Versions are the date a bundle was built (`sharpsight-superset-devkit-<version>.tar.gz`). Everything below was
 built and verified on a running kit before it was written down.
 
+## Not in a bundle yet — reports that ask their reader (2026-12-28)
+
+- **Parameters at the top of a report**: a day, an hour, a list of zones, a threshold, a name. « Afficher » runs the tables,
+  the address keeps the answers, the Excel summary repeats them. Choices and usual values can come from a query;
+  usual values are worked out on each opening, so « hier » stays yesterday.
+- **SSRS reports with gaps or « à reprendre »: 71 → 6** of 682. Queries with parameters (`:JOUR`, `@Year`, `?`), queries
+  written by a formula of the report, and filters set on a query are carried over. SQL Server queries that set a few
+  values first (`DECLARE @x date = …`, `SET DATEFIRST` when nothing depends on it) become the one SELECT they amount to.
+- The 6 left: « Disponibilité Oujda » and « Probe_CEM » hold no table; « QoE par RAT(30jrs) » has `WHERE WHERE` in its original
+  query; « Distributions CPE FTTH » uses an Oracle join (`PARTITION BY … RIGHT OUTER JOIN`) the read-only check cannot read;
+  « Attaches_Global_Controle » misses one chart counted by its own VB code; « EMAIL » draws its pyramid as bars.
+- **Not checked**: these queries on the client's Oracle, SQL Server and CEM, which this machine cannot reach. All 2,619
+  tables compile, 178 of them with sample answers; real rows were compared on the kit's PostgreSQL only.
+- **What a reader types is never pasted into SQL**: it is bound. Only digits are written in a statement (`atelier/params.py`).
+  A report that uses a reader's text as a piece of its query is not carried over.
+- **In the files**: `parameters` in a report, `{{ PARAMETRE("Jour") }}` in the SQL of a view (`docs/atelier-vscode.md`).
+- Tests: `check_params.py`, `params.mjs`, `shot.mjs params`.
+
 ## Not in a bundle yet — SSRS reports shown as SSRS shows them (2026-12-27)
 
 - **Reports imported « avec écarts »: 152 → 12** of 682. The report's own formulas are translated (`atelier/rdl_formula.py`):
   evolutions, shares of the whole, row numbers, dates and words, values looked up in another query. Filters, sort orders,
-  groups, total lines, percentages and several headings come across. 59 reports stay « à reprendre »: their
-  query expects a parameter or is built by a formula.
+  groups, total lines, percentages and several headings come across. 59 reports stay « à reprendre »: 57
+  because a query expects a parameter or is built by a formula (see above), two because the file holds no table.
 - **Charts** are drawn on the report's page (line, area, column, bar; a pie becomes bars with their share) and as native
   Excel charts in the export. « Tableau » shows the figures behind.
 - **Corrected without having been announced as a gap**: grouped tables that listed every row, crossed tables that lost a

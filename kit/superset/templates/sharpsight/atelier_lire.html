@@ -32,6 +32,17 @@
   #ss-atelier .bn { padding: 8px 16px; border-top: 1px solid var(--line); font-size: 12px; color: var(--warn); }
   #ss-atelier .bn ul { margin: 0; padding-left: 18px; }
   #ss-atelier pre.sql { margin: 0; max-height: 50vh; overflow: auto; font: 400 12px/1.5 var(--mono); white-space: pre; }
+  #ss-atelier .ask { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 14px; padding: 10px 20px; border-bottom: 1px solid var(--line); background: var(--surface); flex: none; margin: 0; }
+  #ss-atelier .ask[hidden] { display: none; }
+  #ss-atelier .ask .q { display: flex; flex-direction: column; gap: 4px; min-width: 150px; max-width: 320px; position: relative; }
+  #ss-atelier .ask .q .two { display: flex; gap: 6px; }
+  #ss-atelier .ask .q.miss .in, #ss-atelier .ask .q.miss summary { border-color: var(--err); }
+  #ss-atelier .ask small { color: var(--muted); font-size: 11.5px; }
+  #ss-atelier .ask small.bad { color: var(--err); }
+  #ss-atelier .ask summary { list-style: none; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 30px; }
+  #ss-atelier .ask summary::-webkit-details-marker { display: none; }
+  #ss-atelier .ask .list { position: absolute; z-index: 5; top: 100%; left: 0; min-width: 100%; max-height: 300px; overflow: auto; margin-top: 4px; padding: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.14); }
+  #ss-atelier .ask .list label { display: flex; gap: 8px; align-items: center; padding: 5px 7px; margin: 0; font: inherit; white-space: nowrap; cursor: pointer; }
   @media (max-width: 900px) {
     #ss-atelier .read { grid-template-columns: minmax(0, 1fr); }
     #ss-atelier .toc { display: none; }
@@ -45,6 +56,7 @@
     {% if may_define %}<a class="b ghost" id="yaml" href="/sharpsight/atelier/api/reports/{{ slug | urlencode }}/bundle" download><svg class="ic"><use href="#i-code"/></svg>Exporter en YAML</a>{% endif %}
     <button class="b tint" id="whole" title="Un classeur : un sommaire, puis une feuille par tableau"><svg class="ic"><use href="#i-sheet"/></svg>Exporter tout en Excel</button>
     <button class="b" id="again"><svg class="ic"><use href="#i-redo"/></svg>Actualiser</button></header>
+  <form class="ask" id="ask" aria-label="Paramètres du rapport" hidden></form>
   <div id="errbox"></div>
   <div class="read"><nav class="toc" id="toc" aria-label="Tableaux du rapport"></nav><div class="sheets" id="sheets"></div></div>
   <dialog id="dlg"></dialog><div class="toast" id="toast" role="status"></div>
@@ -55,9 +67,9 @@
 (function(){
   "use strict";
   var S=window.SSA,$=S.$,esc=S.esc,ic=S.ic,SLUG={{ slug | tojson }},MAY_DEFINE={{ 'true' if may_define else 'false' }};
-  var AT_ONCE=2,PAGE=200,blocks=[],got=[],queue=[],busy=0,answers={},eye=null,round=0,rep={};
+  var AT_ONCE=2,PAGE=200,blocks=[],got=[],queue=[],busy=0,answers={},eye=null,round=0,rep={},asked=[],chosen=S.given(),vals={},waiting=false;
 
-  function ask(b){return {view:b.view,columns:b.columns,filters:b.filters||[],sort:b.sort||[],limit:b.limit||10000,group:b.group,pivot:b.pivot};}
+  function ask(b){return {view:b.view,columns:b.columns,filters:b.filters||[],sort:b.sort||[],limit:b.limit||10000,group:b.group,pivot:b.pivot,of:SLUG,given:vals};}
   function dot(i,k){var d=document.querySelector('#toc [data-go="'+i+'"] .dot');if(d)d.className='dot '+k;}
   function body(i){return document.querySelector('#b'+i+' .bb');}
   function meta(i,t){var m=document.querySelector('#b'+i+' .m');if(m)m.textContent=t;}
@@ -136,22 +148,88 @@
       +(j.truncated?'<div class="msg">Limité aux '+S.fmt(j.rows.length)+' premières lignes.</div>':'');
   }
 
+  // ── what the report asks ──
+  // Only what the reader changed is sent back to work out the rest: a default that follows another answer
+  // (the end of the week of the chosen day) moves with it.
+  function words(q,v){var c=(q.choices||[]).filter(function(o){return String(o.value)===String(v);})[0];
+    return c&&c.label?c.label:q.type==='bool'?(v?'Oui':'Non'):show(v);}
+  function field(q,n){
+    var id='q'+n,v=q.value,h;
+    if(q.choices&&q.multi){
+      var on=v.map(String),all=q.choices.length&&on.length===q.choices.length;
+      h='<details><summary class="in" id="'+id+'">'+esc(!on.length?'Aucun choix':all?'Tous ('+on.length+')':on.length>2?on.length+' choix':v.map(function(x){return words(q,x);}).join(', '))+'</summary><div class="list">'
+        +'<label><input type="checkbox" data-every'+(all?' checked':'')+'>Tous</label>'
+        +q.choices.map(function(o){return '<label><input type="checkbox" data-one value="'+esc(o.value)+'"'+(on.indexOf(String(o.value))>=0?' checked':'')+'>'+esc(words(q,o.value))+'</label>';}).join('')+'</div></details>';
+    }else if(q.choices||q.type==='bool'){
+      var l=q.choices||[{value:true},{value:false}],there=l.some(function(o){return String(o.value)===String(v);});
+      h='<select class="in" id="'+id+'">'+(there&&!q.optional?'':'<option value="">'+(q.optional?'(vide)':'Choisir')+'</option>')
+        +(there||v==null?'':'<option value="'+esc(v)+'" selected>'+esc(show(v))+'</option>')
+        +l.map(function(o){return '<option value="'+esc(o.value)+'"'+(String(o.value)===String(v)?' selected':'')+'>'+esc(words(q,o.value))+'</option>';}).join('')+'</select>';
+    }else if(q.multi)h='<input class="in" id="'+id+'" value="'+esc(v.join('; '))+'" placeholder="Valeurs séparées par « ; »">';
+    else if(q.type==='date'){
+      var d=String(v||'').split('T');
+      h='<span class="two"><input class="in" type="date" id="'+id+'" value="'+esc(d[0])+'">'
+        +(q.time||d[1]&&d[1].slice(0,5)!=='00:00'?'<input class="in" type="time" data-time aria-label="Heure" value="'+esc((d[1]||'00:00').slice(0,5))+'">':'')+'</span>';
+    }else h='<input class="in" id="'+id+'"'+(q.type==='number'?' inputmode="decimal"':'')+' value="'+esc(v==null?'':q.type==='number'?String(v).replace('.',','):v)+'"'+(q.hint?' placeholder="'+esc(q.hint)+'"':'')+'>';
+    return '<div class="q" data-q="'+n+'"><label class="lab" for="'+id+'">'+esc(q.label)+(q.optional?' <span class="muted">(facultatif)</span>':'')+'</label>'+h
+      +(q.trouble?'<small class="bad">'+(q.choices?'':'Valeurs proposées indisponibles. ')+esc(q.trouble)+'</small>':'')+'</div>';
+  }
+  function read(q,n){
+    var box=document.querySelector('#ask [data-q="'+n+'"]'),el=box.querySelector('#q'+n);
+    if(q.choices&&q.multi)return Array.prototype.filter.call(box.querySelectorAll('[data-one]'),function(x){return x.checked;}).map(function(x){return x.value;});
+    if(q.multi)return el.value.split(';').map(function(x){return x.trim();}).filter(Boolean);
+    if(q.type==='date'&&el.type==='date'){var t=box.querySelector('[data-time]');return el.value?el.value+'T'+(t&&t.value||'00:00')+':00':'';}
+    return q.type==='number'&&!q.choices?el.value.replace(/[\s\u202f]/g,'').replace(',','.'):el.value;
+  }
+  function same(a,b){return JSON.stringify([].concat(a==null||a===''?[]:a).map(String))===JSON.stringify([].concat(b==null||b===''?[]:b).map(String));}
+  function bar(){
+    $('ask').hidden=!asked.length;
+    $('ask').innerHTML=asked.map(field).join('')+'<button class="b main" type="submit">Afficher</button>'
+      +(Object.keys(chosen).length?'<button class="b ghost" type="button" data-usual>Valeurs par défaut</button>':'');
+  }
+  function settle(){
+    var mine=++round;queue=[];busy=0;got=[];answers={};
+    var btn=document.querySelector('#ask [type=submit]');if(btn)btn.disabled=true;
+    return S.api('reports/'+encodeURIComponent(SLUG)+'/params',{body:{given:chosen}}).then(function(j){
+      if(mine!==round)return;
+      S.note('');asked=j.params;vals={};asked.forEach(function(q){vals[q.name]=q.value;});waiting=j.missing.length>0;bar();
+      asked.forEach(function(q,n){if(j.missing.indexOf(q.name)>=0)document.querySelector('#ask [data-q="'+n+'"]').classList.add('miss');});
+      $('whole').disabled=waiting;
+      history.replaceState(history.state,'',location.pathname+(Object.keys(chosen).length?'?'+S.answers(chosen):'')+location.hash);
+      layout();
+      if(waiting)S.note('','Renseignez '+asked.filter(function(q){return j.missing.indexOf(q.name)>=0;}).map(function(q){return '« '+q.label+' »';}).join(', ')+', puis « Afficher ».');
+    }).catch(function(e){if(mine!==round)return;if(btn)btn.disabled=false;S.note('err',e.message);});
+  }
+  $('ask').addEventListener('submit',function(e){e.preventDefault();
+    asked.forEach(function(q,n){var v=read(q,n);if(!same(v,q.value))chosen[q.name]=v;});settle();});
+  $('ask').addEventListener('change',function(e){
+    var box=e.target.closest('.list');if(!box)return;
+    var ones=Array.prototype.slice.call(box.querySelectorAll('[data-one]')),every=box.querySelector('[data-every]');
+    if(e.target===every)ones.forEach(function(x){x.checked=every.checked;});
+    var n=ones.filter(function(x){return x.checked;}).length;every.checked=n===ones.length;
+    box.parentNode.querySelector('summary').textContent=!n?'Aucun choix':n===ones.length?'Tous ('+n+')':n+' choix';});
+  $('ask').addEventListener('click',function(e){if(e.target.closest('[data-usual]')){chosen={};settle();}});
+  document.addEventListener('click',function(e){document.querySelectorAll('#ask details[open]').forEach(function(d){if(!d.contains(e.target))d.open=false;});});
+
   function layout(){
+    var with_=S.answers(chosen);with_=with_?'&'+with_:'';
+    $('more').href=S.ROOT+'/?rapport='+encodeURIComponent(SLUG)+'&tableau=nouveau'+with_;
     $('toc').innerHTML=blocks.map(function(b,i){return '<button class="it" data-go="'+i+'" title="'+esc(b.title)+'"><i class="dot'+(b.problem?' bad':'')+'"></i><span>'+esc(b.title)+'</span></button>';}).join('');
     $('sheets').innerHTML=blocks.map(function(b,i){
       return '<section class="box" id="b'+i+'" data-i="'+i+'"><div class="bh"><h2>'+esc(b.title)+'</h2>'
         +(b.source?'<span class="tag">'+esc(b.source)+'</span>':'')+'<span class="muted m"></span><span class="grow"></span>'
-        +(rep.may_change?'<a class="b tint small" href="'+S.ROOT+'/?rapport='+encodeURIComponent(SLUG)+'&amp;tableau='+i+'">'+ic('cog')+'Modifier</a>':'')
+        +(rep.may_change?'<a class="b tint small" href="'+S.ROOT+'/?rapport='+encodeURIComponent(SLUG)+'&amp;tableau='+i+esc(with_)+'">'+ic('cog')+'Modifier</a>':'')
         +(rep.may_change&&blocks.length>1?'<button class="b ghost small icon" data-mv="'+i+'" data-to="'+(i-1)+'" aria-label="Monter" title="Monter"'+(i?'':' disabled')+'>'+ic('up')+'</button>'
           +'<button class="b ghost small icon" data-mv="'+i+'" data-to="'+(i+1)+'" aria-label="Descendre" title="Descendre"'+(i<blocks.length-1?'':' disabled')+'>'+ic('dn')+'</button>'
           +'<button class="b ghost small icon" data-rm="'+i+'" aria-label="Retirer ce tableau" title="Retirer ce tableau">'+ic('bin')+'</button>':'')
         +(b.chart?'<button class="b ghost small" data-tab="'+i+'">'+ic('sheet')+'<span>Tableau</span></button>':'')
         +(b.sql?'<button class="b ghost small icon" data-sql="'+i+'" aria-label="Voir la requête" title="Voir la requête">'+ic('code')+'</button>':'')
         +(b.exportable&&!b.problem?'<button class="b ghost small" data-xlsx="'+i+'">'+ic('down')+'Excel</button>':'')+'</div>'
-        +'<div class="bb">'+(b.problem?'<div class="msg bad">'+esc(b.problem)+'</div>':'<div class="msg">En attente</div>')+'</div>'
+        +'<div class="bb">'+(b.problem?'<div class="msg bad">'+esc(b.problem)+'</div>':'<div class="msg">'+(waiting?'En attente des paramètres':'En attente')+'</div>')+'</div>'
         +(MAY_DEFINE&&(b.notes||[]).length?'<details class="bn"><summary>'+b.notes.length+(b.notes.length>1?' écarts':' écart')+' avec le rapport d’origine</summary><ul>'
           +b.notes.map(function(n){return '<li>'+esc(n)+'</li>';}).join('')+'</ul></details>':'')+'</section>';}).join('');
     if(eye)eye.disconnect();
+    if(waiting)return;
     eye=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){eye.unobserve(e.target);want(+e.target.dataset.i);}});},
       {root:$('sheets'),rootMargin:'300px'});
     document.querySelectorAll('#sheets .box').forEach(function(x){eye.observe(x);});
@@ -172,7 +250,8 @@
   $('ss-atelier').addEventListener('click',function(e){
     function hit(a){var x=e.target.closest('['+a+']');return x?+x.getAttribute(a):null;}
     var i;
-    if(e.target.closest('#whole')){S.download('xlsx',{report:SLUG});return;}
+    if(e.target.closest('#whole')){S.download('xlsx',{report:SLUG,given:vals});return;}
+    if(e.target.closest('#again')&&asked.length){settle();return;}
     if(e.target.closest('#again')){round++;got=[];queue=[];busy=0;answers={};layout();return;}
     if((i=hit('data-mv'))!==null){change({action:'move',at:i,to:hit('data-to')});return;}
     if((i=hit('data-rm'))!==null){S.ask('Retirer ce tableau ?','« '+blocks[i].title+' » sera retiré du rapport. Les données ne sont pas touchées.','Retirer',true)
@@ -188,7 +267,10 @@
   S.api('reports/'+encodeURIComponent(SLUG)).then(function(j){
     if(!j.multi){location.replace(S.ROOT+'/?rapport='+encodeURIComponent(SLUG));return;}
     rep=j;blocks=j.state.blocks||[];$('name').textContent=j.name;document.title=j.name;
-    $('where').textContent=(j.folder||'').split('/').join(' › ');$('more').hidden=!j.may_change;layout();
+    $('where').textContent=(j.folder||'').split('/').join(' › ');$('more').hidden=!j.may_change;
+    if(!(j.state.params||[]).length){layout();return;}
+    return settle();
+  }).then(function(){
     var to=/^#b\d+$/.test(location.hash)&&$(location.hash.slice(1));if(to)to.scrollIntoView({block:'start'});
   }).catch(function(e){S.note('err',e.message);});
 })();

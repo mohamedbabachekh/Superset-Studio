@@ -85,3 +85,43 @@ du total. `LIGNE()` numérote les lignes. Texte et dates : `TEXTE([jour]; "dd/MM
 
 `chart` dessine le tableau sur la page du rapport et dans Excel. « Tableau » y affiche les chiffres. Un bloc `lookup`, posé par
 l’import d’un RDL, va chercher une valeur dans une autre requête du rapport : laissez-le tel quel.
+
+## Paramètres demandés au lecteur
+
+Un rapport peut demander un jour, une liste de zones ou un seuil en haut de la page, comme dans SSRS. Les questions
+s’écrivent dans le rapport :
+
+```yaml
+    parameters:
+      - name: Jour
+        label: Jour analysé
+        type: date                 # date, number, text ou bool
+        default: ['AJOUTJOURS(AUJOURDHUI(); -1)']      # recalculé à chaque ouverture
+      - name: Zones
+        type: text
+        multi: true                # plusieurs réponses
+        options:                   # les choix : une liste, ou une vue et sa colonne
+          view: rapports.v_zones
+          value: zone
+```
+
+Autres réglages : `optional: true` (peut rester vide), `time: true` (la date se saisit avec l’heure), `hidden: true`
+(calculé par `default`, jamais demandé), `hint` (exemple affiché dans la case vide).
+
+La réponse se place dans le SQL de la vue, dans un filtre ou dans une formule :
+
+```yaml
+    sql: |
+      select * from trafic where jour = {{ PARAMETRE("Jour") }}
+        and zone in ({{ PARAMETRE("Zones") }})
+        and semaine = '{{ TEXTE(PARAMETRE("Jour"); "yyyyMMdd") }}'
+    filters:
+      - name: trafic
+        op: '>='
+        value: {formula: 'PARAMETRE("Seuil")'}
+```
+
+Le texte saisi par le lecteur est transmis à la base comme valeur, jamais collé dans la requête. Une vue qui contient
+`{{ … }}` ne s’ouvre que depuis un rapport qui pose les questions correspondantes. Les réponses restent dans l’adresse de la
+page (`?p.Jour=2026-07-26`) : un lien envoyé à un collègue ouvre les mêmes chiffres. Le classeur Excel les rappelle dans
+son sommaire.
