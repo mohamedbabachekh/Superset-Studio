@@ -131,6 +131,8 @@ s’écrivent dans le rapport :
 Autres réglages : `optional: true` (peut rester vide), `time: true` (la date se saisit avec l’heure), `hidden: true`
 (calculé par `default`, jamais demandé), `hint` (exemple affiché dans la case vide).
 
+Une recherche facultative (`op: '~'`, contient, ou `op: '^'`, commence par) laissée vide ne filtre rien.
+
 La réponse se place dans le SQL de la vue, dans un filtre ou dans une formule :
 
 ```yaml

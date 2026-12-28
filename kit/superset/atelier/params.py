@@ -369,6 +369,8 @@ class Given:
                 self.need(repr(f["value"]))
                 f = dict(f, value=settle(f["value"]))
                 if f["value"] in (None, "", []):           # left empty by the reader: never the same as no filter at all
+                    if f.get("op") in ("~", "^"):              # every text contains nothing: the reader is not searching
+                        continue
                     if f.get("op", "=") not in ("=", "!="):
                         raise Refused(f"Le filtre sur « {f.get('name')} » attend un paramètre laissé vide.", 422)
                     f = dict(f, op="null" if f.get("op", "=") == "=" else "notnull", value=None)

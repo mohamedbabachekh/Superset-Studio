@@ -2,7 +2,7 @@
 says so: keep that for a machine with a few GB free, it brought a laptop down (2026-12-28).
 
 Also: the days without a reading wear what the author's rule says of an empty cell, and a figure the source sends as
-text comes out as a number, on the page and in the workbook. Runs on the host, needs openpyxl:
+text comes out as a number, on the page and in the workbook. Runs on the host, needs openpyxl and pyyaml:
   DEVKIT_ADMIN_USER=… DEVKIT_ADMIN_PASSWORD=… python tools/atelier/grands.py
 """
 import http.cookiejar
@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 
 import openpyxl
+import yaml
 
 BASE, bad = "http://127.0.0.1:3002", 0
 web = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -89,6 +90,20 @@ try:
     ok("the page is told what an empty cell wears", [p[0] for p in r["paint"]["empty"].values()] == ["#eef2f7"], r["paint"]["empty"])
     few = api("POST", "run", dict(long, columns=[c for c in long["columns"] if not c.get("agg") or c["agg"] == "none"], pivot=None, group=None, limit=1000))
     ok("a lower limit still counts", len(few.get("rows", [])) == 1000 and few["truncated"] and few["cap"] == 1000, few.get("error") or few.get("cap"))
+    # a choice made in the database, and a search the reader may leave empty
+    doc = yaml.safe_load(api("GET", f"reports/{got[0]['slug']}/bundle"))
+    doc["reports"][0]["parameters"] = [
+        {"name": "Liens", "type": "text", "multi": True, "options": ["00001", "00002", "00010"], "default": ['"00001"', '"00010"']},
+        {"name": "Recherche", "type": "text", "optional": True}]
+    doc["reports"][0]["blocks"][0]["filters"] = [{"name": "lien", "op": "in", "value": {"formula": 'PARAMETRE("Liens")'}},
+                                                 {"name": "lien", "op": "~", "value": {"formula": 'PARAMETRE("Recherche")'}}]
+    api("POST", "reports/import", {"yaml": yaml.safe_dump(doc, allow_unicode=True), "replace": True})
+    chosen = api("GET", "reports/" + got[0]["slug"])["state"]["blocks"][0]
+    seen = lambda given: sorted({x[0] for x in api("POST", "run", dict(chosen, of=got[0]["slug"], given=given)).get("rows", [])})  # noqa: E731
+    ok("the usual choice, the search left empty", seen({}) == ["00001", "00010"], seen({}))
+    ok("other choices and a search", seen({"Liens": ["00001", "00002", "00010"], "Recherche": "010"}) == ["00010"], seen({"Recherche": "010"}))
+    back = api("POST", "reports/import", {"yaml": yaml.safe_dump(dict(doc, reports=[dict(doc["reports"][0], parameters=[], blocks=[dict(doc["reports"][0]["blocks"][0], filters=[])])]), allow_unicode=True), "replace": True})
+    ok("and without the questions, whole again", back.get("written") and not api("GET", "reports/" + got[0]["slug"])["state"].get("params"), back)
     if os.environ.get("GRANDS_TOUT"):
         cut = api("POST", "run", over)
         ok("past 50 000 it is cut, and says so", len(cut.get("rows", [])) == 50000 and cut["truncated"] and cut["cap"] == 50000, cut.get("error") or cut.get("cap"))

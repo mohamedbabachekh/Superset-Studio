@@ -15,8 +15,11 @@ Found by running « Taux_de_Charge_Liens_IP_J1 » on real data: right colours, b
 - **Figures the source sends as text** come out as numbers, in the page and in Excel, when the view calls the column a number and all of
   it is plain figures. Codes (0042), figures already written out (12.50) and the headings of a cross-table stay as they are.
 - Memory for one table: about 210 MB at 50,000 × 10, under 400 MB for the widest. Fine on a server, tight on a laptop.
-- **Not checked**: how many lines that report really has (the run stopped at 10,001), and anything against SSRS.
-- Tests: `check_rdl.py`, `grands.py`.
+- That report has 153,110 lines (counted on .119), still too many. It now asks its reader for the load categories (the three to
+  watch by default, 1,566 lines on 28 December) and, if wanted, a text the link contains. Both are applied by the database.
+- An optional « contains » or « starts with » filter left empty filters nothing; it was refused.
+- **Not checked**: that report with its choices on the client's Oracle, and anything against SSRS.
+- Tests: `check_rdl.py`, `check_params.py`, `grands.py`.
 
 ## Not in a bundle yet — colours that follow the figures (2026-12-28)
 

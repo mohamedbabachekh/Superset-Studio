@@ -171,5 +171,13 @@ try:
     ok("a mistake in a file is named", False)
 except store.ContractError as exc:
     ok("a mistake in a file is named", "un nom fait de" in str(exc), exc)
+find = params.read([{"name": "Lien", "optional": True}, {"name": "Seuil", "type": "number", "optional": True}])
+seek = lambda op, name="Lien": {"filters": [{"name": "l", "op": op, "value": {"formula": f'PARAMETRE("{name}")'}}]}  # noqa: E731
+ok("a search left empty filters nothing, a filled one does", params.Given(find).spec(seek("~"))["filters"] == [] and params.Given(find, {"Lien": "CAS"}).spec(seek("~"))["filters"] == [{"name": "l", "op": "~", "value": "CAS"}])
+try:
+    params.Given(find).spec(seek(">", "Seuil"))
+    ok("a threshold left empty is still refused", False)
+except Refused:
+    ok("a threshold left empty is still refused", True)
 print("ALL PASS" if not bad else f"{bad} FAILED")
 sys.exit(bool(bad))
