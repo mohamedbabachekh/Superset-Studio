@@ -388,6 +388,21 @@ try {
     } finally { if (!process.argv.includes("--keep")) { await js("window.__d=0;SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); } else console.log("  KEPT", slug); }
     ws.close(); chrome.kill(); process.exit(0);
   }
+  // « formes »: a pyramid, and an axis written by its label.
+  if (STEPS === "formes") {
+    const { readFileSync } = await import("node:fs");
+    const xml = readFileSync(new URL("./fixtures/formes.rdl", import.meta.url), "utf8"), pass = async (what, expr) => console.log(((await js(expr)) ? "  PASS " : "  FAIL ") + what);
+    await go(BASE + "/sharpsight/atelier/rapports/"); await until("document.querySelector('#list tbody tr')", "the reports");
+    await js("SSA.api('published').then(p=>SSA.api('rdl/import',{body:{files:[{path:'Contrôle/Essai formes.rdl',xml:" + JSON.stringify(xml) + "}],sources:{ESSAI_ECARTS:(p.views||p.published).find(v=>(v.view_id||v.id)==='rapports.v_qualite_region_jour').database_id}}})).then(j=>{window.__s=j.files[0]},e=>{window.__s={status:e.message}})");
+    await until("window.__s", "the import", 30000); const slug = await js("window.__s.slug"); if (!slug) throw new Error("not imported");
+    try {
+      await go(BASE + "/sharpsight/atelier/lire/" + slug); await until("document.querySelectorAll('#toc .dot.ok').length===2", "the two", 40000); await sleep(500);
+      await pass("two bands, the figures beside them", "document.querySelectorAll('#b0 svg[role=img] path').length===2&&/Débit utile/.test(document.querySelector('#b0 svg[role=img]').textContent)");
+      await pass("the days as SSRS writes them", "/24\\/07/.test(document.querySelector('#b1 svg[role=img]').textContent)");
+      await shot("99-shapes", false);
+    } finally { await js("window.__d=0;SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); }
+    ws.close(); chrome.kill(); process.exit(0);
+  }
   // « params »: what a report asks its reader. The bar is filled as a person fills it, the address keeps the answers.
   if (STEPS === "params") {
     const { readFileSync } = await import("node:fs");

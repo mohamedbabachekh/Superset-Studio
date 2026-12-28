@@ -26,7 +26,7 @@ AGGS = {"sum": "sum", "avg": "avg", "min": "min", "max": "max", "count": "count"
         "countdistinct": "count_distinct", "first": "none", "last": "none"}
 NUMBER = re.compile(r"Double|Decimal|Int\d|Single|Byte", re.I)
 BLOCK_LIMIT = 10000
-VERSION = 5       # raised when the reading changes, so files already imported are read again
+VERSION = 6       # raised when the reading changes, so files already imported are read again
 
 
 def _tag(e) -> str:
@@ -295,6 +295,14 @@ def _literal_sql(sql: str) -> str | None:
     return "".join(out) if out and pos >= len(body) else None
 
 
+def _one_where(sql: str) -> str:
+    """`WHERE WHERE x = 1`: a slip of the pen no database runs, and with one meaning only."""
+    kept = _scan("hive").sub(lambda m: re.sub(r"\S", "\0", m[0]), sql)            # words in quotes and comments are not looked at
+    for m in reversed(list(re.finditer(r"\bWHERE(\s+WHERE)\b", kept, re.I))):
+        sql = sql[:m.start(1)] + sql[m.end(1):]
+    return sql
+
+
 def tidy(sql: str) -> str:
     """The query without what follows it. `… ; -- old filter` is one statement to a parser, and a syntax
     error once wrapped in parentheses, which is how every definition runs. Only whole comment lines and
@@ -440,6 +448,22 @@ class _Maker:
         name = self.free(f"Recherche {spec['dataset']}")
         self.columns.append({"name": name, "agg": "none", "label": name, "lookup": spec, "hidden": True})
         return name
+
+    def heading(self, member, key: str) -> str:
+        """What a chart writes for one of its groups: its label when that says something else than the key."""
+        source, on = _text(member, "Label"), [g.strip().lower() for g in _group_of(member)[1]]
+        if len(on) != 1 or not source.startswith("=") or not FIELD.search(source) or source.strip().lower() == on[0]:
+            return key
+        words, held = self.get(key)["label"], self.local
+        got = self.cell(source, words, False)
+        if not got:
+            return key
+        try:                       # worked out from the key alone, it changes nothing to what the database groups
+            read = translate(source, self.names, self.made, self.scope, False, self.keys)
+            self.local = self.local if read.over or not set(read.refs) <= set(self.keys) else held
+        except Unsaid:
+            pass
+        return got
 
     def free(self, words: str) -> str:
         base = " ".join(re.sub(r"[\[\]]", " ", words).split())[:70] or "Calcul"
@@ -885,17 +909,19 @@ def _chart(item, dataset: dict, scope: dict) -> dict | None:
     def members(which: str) -> list:
         return [m for m in _all(_kid(item, which), "ChartMember") if _group_of(m)[1]]
     cats, sers = members("ChartCategoryHierarchy"), members("ChartSeriesHierarchy")
-    axis = [make.show({n: v for n, v in make.get(k).items() if n != "hidden"})
-            for m in cats for e in _group_of(m)[1] if (k := make.key(e))]
-    split = [k for m in sers for e in _group_of(m)[1] if (k := make.key(e)) and k not in axis]
-    for k in split:
-        make.show({n: v for n, v in make.get(k).items() if n != "hidden"})
+
+    def shown(k: str) -> str:
+        return make.show({n: v for n, v in make.get(k).items() if n != "hidden"})
+    on = [(m, k) for m in cats for e in _group_of(m)[1] if (k := make.key(e))]
+    over = [(m, k) for m in sers for e in _group_of(m)[1] if (k := make.key(e)) and k not in [x for _m, x in on]]
+    axis = [shown(make.heading(m, k)) for m, k in on]
+    split = [shown(make.heading(m, k)) for m, k in over]
     labels = [_text(m, "Label") for m in _all(_kid(item, "ChartSeriesHierarchy"), "ChartMember") if not _group_of(m)[0]]
 
     kinds, values, lines, stacked = [], [], [], False
     for n, s in enumerate(series):
         kind, sub = _text(s, "Type").lower() or "column", _text(s, "Subtype").lower()
-        kind = ("pie" if "pie" in sub or "doughnut" in sub or not sub else "bar") if kind == "shape" else _KINDS.get(kind)
+        kind = (sub if sub in ("pyramid", "funnel") else "pie") if kind == "shape" else _KINDS.get(kind)
         if kind is None:
             return None
         stacked |= "stacked" in sub
@@ -915,19 +941,73 @@ def _chart(item, dataset: dict, scope: dict) -> dict | None:
         for source, way in _sorts_of(m):
             make.order(source, way)
     if axis and not make.sort:
-        make.sort = [{"name": a, "dir": "asc"} for a in axis]
-    if any(_text(s, "Subtype") in ("Pyramid", "Funnel") for s in series):
-        make.notes.append("La pyramide de l’original est dessinée en barres.")
+        make.sort = [{"name": k, "dir": "asc"} for _m, k in on]
     points = set(kinds) == {"points"}
     kinds = ["line" if k == "points" else k for k in kinds]
     main = next((k for k in kinds if k != "line"), "line")
     lines = [v for v, k in zip(values, kinds) if k == "line"] if main != "line" else []
     pivot = {"rows": axis, "cols": split, "values": values} if split and axis else None
+    if pivot and split != [k for _m, k in over]:             # the headings read otherwise, and keep the order of their keys
+        pivot["by"] = [{"name": shown(k), "dir": "asc"} for _m, k in over]
+        pivot["cols_on"] = [k for _m, k in over]
+    if pivot and axis != [k for _m, k in on]:                # two keys may read the same: they stay two lines
+        pivot["rows_on"] = [shown(k) for _m, k in on]
     block = make.done(pivot)
     if not make.keys:
         block["group"] = []
     block["chart"] = {"type": main, "x": axis} | ({"stacked": True} if stacked else {}) | ({"points": True} if points else {}) | ({"lines": lines} if lines else {})
     return block
+
+
+def _words(box) -> list:
+    return [_text(r, "Value") for r in _all(box, "TextRun") if _text(r, "Value")]
+
+
+def _without_a_table(root, datasets: dict, reading: dict) -> tuple[list, str]:
+    """A report made of text boxes only. The figures they show, on one line; or, when they show none, what its
+    queries return. Answers the tables, and what the reader is told about them."""
+    boxes = [b for b in _all(root, "Textbox")]
+    names, found = {n.lower(): n for n in datasets}, {}
+    for box in boxes:
+        for source in _words(box):
+            if source.startswith("=") and FIELD.search(source):
+                said = next((names[w.lower()] for w in re.findall(r'"([^"]+)"', source) if w.lower() in names), next(iter(names.values())))
+                found.setdefault(said, []).append((box.get("Name") or "", source))
+    start = _shared([n for cells in found.values() for n, _s in cells])
+    big = max((b for b in boxes if (w := _words(b)) and not w[0].startswith("=")),
+              key=lambda b: max([_length(_text(r, "FontSize")) for r in b.iter()], default=0), default=None)
+    title, blocks = _words(big)[0] if big is not None else "", []
+    for ds, cells in found.items():
+        make = _Maker(datasets[ds], _scope_of(ds, datasets, reading))
+        make.row, make.local = False, True
+        for name, source in cells:
+            words = re.sub(r"[_\s]+", " ", re.sub(r"(?<=[a-zà-ü])(?=[A-Z])", " ", name[len(start):])).strip() or name
+            n = sum(c["label"].split(" ·")[0] == words for c in make.columns)
+            make.cell(source, f"{words} · {n + 1}" if n else words, False)
+        if make.columns:
+            blocks.append(make.done(None) | {"dataset": ds, "words": [title or ds]})
+    if blocks:
+        return blocks, ""
+    asked = {p[k]["dataset"] for p in reading["read"](datasets) for k in ("options", "default") if isinstance(p.get(k), dict)}
+    return [{"columns": [{"name": c["name"], "agg": "none", "label": c["name"]} for c in d["columns"]], "pivot": None, "filters": [],
+             "sort": [], "notes": [], "dataset": n, "words": [n.replace("_", " ")]} for n, d in datasets.items() if n not in asked and d["columns"]], EMPTY
+
+
+#: said under the title of a report whose original has queries and nothing on its page
+EMPTY = "Dans SSRS, ce rapport s’ouvre sur une page vide : aucun tableau n’y a été posé. Voici ce que renvoient ses requêtes."
+
+
+def _shared(names: list) -> str:
+    """The words every name starts with: `ProbeResult`, `ProbeStatus` → `Probe`."""
+    start = names[0] if len(set(names)) > 1 else ""
+    while start and not all(n.startswith(start) and n[len(start):len(start) + 1].isupper() for n in names):
+        start = start[:-1]
+    return start
+
+
+def _scope_of(ds: str, datasets: dict, reading: dict) -> dict:
+    return reading | {"dataset": ds, "datasets": {n.lower() for n in datasets},
+                      "others": {n.lower(): {"name": n, "names": x["names"], "made": x["made"]} for n, x in datasets.items()}}
 
 
 def _first_filters(dataset: dict, scope: dict) -> tuple[list, list]:
@@ -997,7 +1077,7 @@ def parse(data: bytes, path: str) -> dict:
             wanted = [(q.get("Name") or "", _text(q, "Value")) for q in _all(d, "QueryParameter")]
             if wanted:
                 sql = _bound(sql, wanted, reading)
-            sql = _one_select(sql)
+            sql = _one_where(_one_select(sql))
         except Unsaid as why:
             sql, problem = "", f"La requête est construite par une formule du rapport : {why}. Elle est à réécrire."
         if problem:
@@ -1021,8 +1101,7 @@ def parse(data: bytes, path: str) -> dict:
         if d is None:
             continue
         chart = _tag(t) == "Chart"
-        scope = reading | {"dataset": ds, "datasets": {n.lower() for n in datasets},
-                 "others": {n.lower(): {"name": n, "names": x["names"], "made": x["made"]} for n, x in datasets.items()}}
+        scope = _scope_of(ds, datasets, reading)
         block = None
         if d["columns"]:
             block = _chart(t, d, scope) if chart else _block(t, d, scope)
@@ -1050,6 +1129,10 @@ def parse(data: bytes, path: str) -> dict:
                                       "" if page.startswith("=") else page.strip()) if w]
         block["dataset"] = ds
         blocks.append(block)
+
+    about = ""
+    if not items and datasets and not any(_tag(e) in ("GaugePanel", "Map", "Subreport", "CustomReportItem") for e in root.iter()):
+        blocks, about = _without_a_table(root, datasets, reading | {"read": lambda ds: [_param(p, reading, ds)[0] for p in asked]})
 
     # One heading over three tables: the first keeps it, the others say what they show.
     given: dict[str, int] = {}
@@ -1087,7 +1170,7 @@ def parse(data: bytes, path: str) -> dict:
         if q["type"] == "date" and (re.search(r"\d\d?:\d\d|hh", q["label"], re.I)
                                     or re.search(rf'PARAMETRE\("{q["name"]}"\); \\*"[^"]*HH', reads)):
             q["time"] = True
-    return {"name": name, "params": [questions[p.get("Name")] for p in asked if p.get("Name") in questions], "folder": "/".join(parts[:-1]), "path": "/".join(parts), "blocks": blocks,
+    return {"name": name, "about": about, "params": [questions[p.get("Name")] for p in asked if p.get("Name") in questions], "folder": "/".join(parts[:-1]), "path": "/".join(parts), "blocks": blocks,
             "datasets": datasets, "notes": notes,
             "slug": "rdl" + hashlib.sha256("/".join(parts).encode()).hexdigest()[:14],
             "sha": hashlib.sha256(data).hexdigest()}

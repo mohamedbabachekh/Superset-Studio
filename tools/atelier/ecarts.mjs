@@ -48,4 +48,19 @@ try {
   if (process.argv[2]) writeFileSync(process.argv[2], r.b);
   ok("with its three charts drawn by Excel", ["1", "2", "3"].every(n => r.b.includes("xl/charts/chart" + n + ".xml")) && !r.b.includes("xl/charts/chart4.xml"));
 } finally { ok("the report is removed", (await A("DELETE", "reports/" + slug)).status === 200); }
+
+// A pyramid, an axis written by its label, lines of another query counted, a query with WHERE twice (fixtures/formes.rdl).
+r = await A("POST", "rdl/import", { files: [{ path: "Contrôle/Essai formes API.rdl", xml: readFileSync(new URL("./fixtures/formes.rdl", import.meta.url), "utf8") }], sources: { ESSAI_ECARTS: db } });
+const forms = r.j.files[0].slug; ok("the shapes come over with nothing missing", r.j.files[0].status === "ok", JSON.stringify(r.j));
+try {
+  const B = (await A("GET", "reports/" + forms)).j.state.blocks, R = await Promise.all(B.map(b => A("POST", "run", b)));
+  ok("a pyramid", B[0].chart.type === "pyramid" && R[0].status === 200 && near(R[0].j.rows[0].at(-1), sum(CITIES.flatMap(c => D.map(d => v(c, d))))), JSON.stringify(R[0].j));
+  const want = [["24/07", 2, 1], ["25/07", 0, 0], ["26/07", 0, 0], ["27/07", 0, 1], ["28/07", 0, 0], ["29/07", 0, 0], ["30/07", 1, 0]], C = R[1].j.columns, at = n => C.findIndex(c => c === n || c?.name === n);
+  ok("the alerts of each day are counted, under the day as SSRS writes it", R[1].j.rows?.length === 7 && want.every((w, i) => String(R[1].j.rows[i][0]).endsWith(w[0]) && R[1].j.rows[i][at("Saut")] === w[1] && R[1].j.rows[i][at("Trous")] === w[2]), JSON.stringify(R[1].j));
+  const y = (await A("GET", "reports/" + forms + "/bundle")).b.toString(), back = await A("POST", "reports/import", { yaml: y, replace: true });
+  const after = (await A("GET", "reports/" + forms)).j.state.blocks, again = await A("POST", "run", after[1]);
+  ok("a file out and back still counts", back.status === 200 && after[0].chart.type === "pyramid" && JSON.stringify(again.j.rows) === JSON.stringify(R[1].j.rows), JSON.stringify(back.j));
+  r = await A("POST", "export", new URLSearchParams({ format: "xlsx", state: JSON.stringify({ report: forms }) }));
+  ok("both are drawn in Excel", r.status === 200 && ["1", "2"].every(n => r.b.includes("xl/charts/chart" + n + ".xml")), JSON.stringify(r.j));
+} finally { ok("this report is removed", (await A("DELETE", "reports/" + forms)).status === 200); }
 console.log(failed ? failed + " FAILED" : "ALL PASS"); process.exit(failed ? 1 : 0);

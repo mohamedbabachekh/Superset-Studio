@@ -321,20 +321,21 @@ def put_imported_view(record: dict, username: str) -> None:
         "domaine": record.get("domaine"), "who": username})
 
 
-def put_imported_report(slug: str, name: str, who: str, state: dict, folder: str, origin: dict) -> None:
+def put_imported_report(slug: str, name: str, who: str, state: dict, folder: str, origin: dict, about: str = "") -> None:
     """File one imported report. Importing it again refreshes its content and keeps its author, title,
     folder, description, tags and sharing: those were decided here, not in the RDL."""
     session = _session()
     views = views_of_state(state)
     session.execute(text(f"""
-        insert into {REPORTS} (slug, name, owner, view_id, state_json, updated_by, multi, views_json, folder, origin_json)
-        values (:slug, :name, :who, :view, :state, :who, true, :views, :folder, :origin)
+        insert into {REPORTS} (slug, name, owner, view_id, state_json, updated_by, multi, views_json, folder, origin_json, description)
+        values (:slug, :name, :who, :view, :state, :who, true, :views, :folder, :origin, :about)
         on conflict (slug) do update set view_id = excluded.view_id, state_json = excluded.state_json,
             views_json = excluded.views_json, origin_json = excluded.origin_json,
+            description = coalesce(nullif({REPORTS}.description, ''), excluded.description),
             updated_by = excluded.updated_by, updated_at = now()"""), {
         "slug": slug, "name": name[:200], "who": who, "view": (views or [""])[0],
         "state": json.dumps(state, ensure_ascii=False), "views": json.dumps(views),
-        "folder": folder or None, "origin": json.dumps(origin, ensure_ascii=False)})
+        "folder": folder or None, "about": about or None, "origin": json.dumps(origin, ensure_ascii=False)})
     session.commit()
     note_history(slug, who, "importé", "RDL")
 
@@ -642,6 +643,11 @@ def _read_column(c: dict) -> dict:
         out["formula"] = str(c["formula"])
     elif isinstance(c.get("lookup"), dict):
         out["lookup"] = {k: str(c["lookup"][k]) for k in ("view", "key", "match", "value") if c["lookup"].get(k)}
+        if c["lookup"].get("count") is True:
+            out["lookup"]["count"] = True
+        if isinstance(c["lookup"].get("filters"), list) and c["lookup"]["filters"]:
+            out["lookup"]["filters"] = _plain([{k: f.get(k) for k in ("name", "op", "value")} for f in c["lookup"]["filters"]
+                                               if isinstance(f, dict) and f.get("name")])
     for key in ("total", "head"):
         if c.get(key):
             out[key] = str(c[key])
@@ -656,14 +662,15 @@ def _read_column(c: dict) -> dict:
 def _read_pivot(pivot: dict, names) -> dict:
     """The layout of a cross-table, on the columns the table still has."""
     out = {k: [str(n) for n in pivot.get(k) or [] if n in names] for k in ("rows", "cols", "values")}
+    on = {k: got for k in ("rows_on", "cols_on") if (got := [str(n) for n in pivot.get(k) or [] if n in names])}       # what tells two alike headings apart
     side = [str(n) for n in pivot.get("side") or [] if n in names]                    # after the crossed part, once per line
     by = [{"name": str(s["name"]), "dir": "desc" if s.get("dir") == "desc" else "asc"}   # the order of the headings
           for s in pivot.get("by") or [] if isinstance(s, dict) and s.get("name") in names]
     stack = {"stack": True, "head": str(pivot.get("head") or "")} if pivot.get("stack") else {}       # one figure per line
-    return out | ({"side": side} if side else {}) | ({"by": by} if by else {}) | stack
+    return out | on | ({"side": side} if side else {}) | ({"by": by} if by else {}) | stack
 
 
-CHARTS = ("line", "area", "column", "bar", "pie")
+CHARTS = ("line", "area", "column", "bar", "pie", "pyramid", "funnel")
 
 
 def _read_chart(chart, names) -> dict | None:

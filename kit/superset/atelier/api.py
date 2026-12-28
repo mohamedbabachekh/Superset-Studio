@@ -1581,7 +1581,7 @@ def install(app) -> None:  # noqa: ANN001
             bad = [b for b in blocks if b["problem"]]
             store.put_imported_report(r["slug"], r["name"], who, state, r["folder"], {
                 "from": "rdl", "path": r["path"], "stamp": stamp, "status": status, "notes": r["notes"],
-                "tables": len(blocks), "problems": len(bad), "sources": used})
+                "tables": len(blocks), "problems": len(bad), "sources": used}, r["about"])
             out.append({"path": path, "slug": r["slug"], "status": status,
                         "why": bad[0]["problem"] if bad else None})
         log.info("atelier: %s imported %d RDL file(s)", who, len(out))

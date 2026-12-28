@@ -32,6 +32,8 @@
   #ss-atelier .bn { padding: 8px 16px; border-top: 1px solid var(--line); font-size: 12px; color: var(--warn); }
   #ss-atelier .bn ul { margin: 0; padding-left: 18px; }
   #ss-atelier pre.sql { margin: 0; max-height: 50vh; overflow: auto; font: 400 12px/1.5 var(--mono); white-space: pre; }
+  #ss-atelier .about { margin: 0; padding: 8px 20px; border-bottom: 1px solid var(--line); background: var(--surface); color: var(--muted); font-size: 13px; flex: none; }
+  #ss-atelier .about[hidden] { display: none; }
   #ss-atelier .ask { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 14px; padding: 10px 20px; border-bottom: 1px solid var(--line); background: var(--surface); flex: none; margin: 0; }
   #ss-atelier .ask[hidden] { display: none; }
   #ss-atelier .ask .q { display: flex; flex-direction: column; gap: 4px; min-width: 150px; max-width: 320px; position: relative; }
@@ -56,6 +58,7 @@
     {% if may_define %}<a class="b ghost" id="yaml" href="/sharpsight/atelier/api/reports/{{ slug | urlencode }}/bundle" download><svg class="ic"><use href="#i-code"/></svg>Exporter en YAML</a>{% endif %}
     <button class="b tint" id="whole" title="Un classeur : un sommaire, puis une feuille par tableau"><svg class="ic"><use href="#i-sheet"/></svg>Exporter tout en Excel</button>
     <button class="b" id="again"><svg class="ic"><use href="#i-redo"/></svg>Actualiser</button></header>
+  <p class="about" id="about" hidden></p>
   <form class="ask" id="ask" aria-label="Paramètres du rapport" hidden></form>
   <div id="errbox"></div>
   <div class="read"><nav class="toc" id="toc" aria-label="Tableaux du rapport"></nav><div class="sheets" id="sheets"></div></div>
@@ -96,9 +99,9 @@
     var at={},lab={};C.forEach(function(c,n){at[c.name]=n;lab[c.name]=title(c,j);});
     var p=b.pivot,side=p.side||[],sorts=p.by||[],cols=[],seen={},lines=[],by={};
     j.rows.forEach(function(r,n){
-      var ck=p.cols.map(function(c){return r[at[c]];}),cs=JSON.stringify(ck);
+      var ck=p.cols.map(function(c){return r[at[c]];}),cs=JSON.stringify([ck,(p.cols_on||[]).map(function(c){return r[at[c]];})]);
       if(!seen[cs]){seen[cs]=1;cols.push({k:cs,v:ck,by:sorts.map(function(s){return r[at[s.name]];})});}
-      var rk=p.rows.map(function(c){return r[at[c]];}),rs=JSON.stringify(rk)+(p.stack&&!p.cols.length?n:'');
+      var rk=p.rows.map(function(c){return r[at[c]];}),rs=JSON.stringify([rk,(p.rows_on||[]).map(function(c){return r[at[c]];})])+(p.stack&&!p.cols.length?n:'');
       if(!by[rs]){by[rs]={head:rk,cell:{},end:side.map(function(c){return r[at[c]];})};lines.push(by[rs]);}
       if(!by[rs].cell[cs])by[rs].cell[cs]=p.values.map(function(c){return r[at[c]];});
     });
@@ -266,7 +269,7 @@
   });
   S.api('reports/'+encodeURIComponent(SLUG)).then(function(j){
     if(!j.multi){location.replace(S.ROOT+'/?rapport='+encodeURIComponent(SLUG));return;}
-    rep=j;blocks=j.state.blocks||[];$('name').textContent=j.name;document.title=j.name;
+    rep=j;blocks=j.state.blocks||[];$('name').textContent=j.name;document.title=j.name;$('about').textContent=j.description||'';$('about').hidden=!j.description;
     $('where').textContent=(j.folder||'').split('/').join(' › ');$('more').hidden=!j.may_change;
     if(!(j.state.params||[]).length){layout();return;}
     return settle();

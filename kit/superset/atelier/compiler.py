@@ -289,6 +289,22 @@ def relation_of(view: dict, engine) -> str:
 _SELECT_INTO = re.compile(r"(?is)\bselect\b(?:(?!\bfrom\b).)*?\binto\b")
 
 
+_PARTITIONED = re.compile(r"\bPARTITION\s+BY\s*\(\s*[A-Za-z][\w$#.]*(?:\s*,\s*[A-Za-z][\w$#.]*)*\s*\)(?=\s*(?:LEFT|RIGHT)\s+(?:OUTER\s+)?JOIN\b)", re.I)
+
+
+def _readable(sql: str, backend: str) -> str:
+    """Oracle's partitioned join, `t PARTITION BY (a, b) RIGHT OUTER JOIN …`, is one the parser does not know.
+    It reads a copy without those words; the query that runs keeps them. Only plain column names go, outside
+    quotes and comments, and each character leaves a space or its line break: nothing else can hide there."""
+    if backend != "oracle":
+        return sql
+    from .params import _scan
+    code = _scan(backend).sub(lambda m: "\0" * len(m[0]), sql)
+    for m in _PARTITIONED.finditer(code):
+        sql = sql[:m.start()] + re.sub(r"\S", " ", m[0]) + sql[m.end():]
+    return sql
+
+
 def check_definition(sql: str, backend: str = "postgresql", max_length: int = MAX_SQL) -> str:
     """Accept one read-only statement, or say why not.
 
@@ -303,7 +319,7 @@ def check_definition(sql: str, backend: str = "postgresql", max_length: int = MA
     if len(sql) > max_length:
         raise Refused(f"Cette requête est trop longue ({max_length:,} caractères au maximum).".replace(",", "\u202f"))
     from .params import sample
-    said, sql = sql, sample(sql, backend)              # the parser reads the query with its parameters answered
+    said, sql = sql, _readable(sample(sql, backend), backend)              # the parser reads the query with its parameters answered
     try:
         from superset.sql.parse import SQLScript
     except Exception as exc:  # noqa: BLE001

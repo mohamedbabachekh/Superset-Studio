@@ -79,12 +79,13 @@ du total. `LIGNE()` numérote les lignes. Texte et dates : `TEXTE([jour]; "dd/MM
       values: [trafic]              # dans les cases
       side: [evolution]             # une seule fois par ligne, à droite
     chart:
-      type: line                    # line, area, column, bar ou pie
+      type: line                    # line, area, column, bar, pie, pyramid ou funnel
       x: [jour]
 ```
 
 `chart` dessine le tableau sur la page du rapport et dans Excel. « Tableau » y affiche les chiffres. Un bloc `lookup`, posé par
-l’import d’un RDL, va chercher une valeur dans une autre requête du rapport : laissez-le tel quel.
+l’import d’un RDL, va chercher une valeur dans une autre requête du rapport, ou y compte des lignes (`count: true`) : laissez-le tel quel.
+`rows_on` et `cols_on`, dans `pivot`, gardent séparées deux lignes ou colonnes dont le titre est identique.
 
 ## Paramètres demandés au lecteur
 

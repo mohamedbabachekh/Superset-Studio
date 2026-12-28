@@ -10,8 +10,8 @@ import sys
 sys.path.insert(0, "/app/pythonpath")
 from sqlalchemy import create_engine, text  # noqa: E402
 
-from atelier import calc, exporters, rdl  # noqa: E402
-from atelier.compiler import Refused, compile_query  # noqa: E402
+from atelier import calc, exporters, rdl, store  # noqa: E402
+from atelier.compiler import Refused, _readable, compile_query  # noqa: E402
 
 #        city     zone     day           rate  prev  rn  week  grp
 DATA = [("Casa",  "Nord", "2026-01-01", 90.0, 80.0, 2, 1, "HW"),
@@ -85,7 +85,7 @@ def f(name):
     return f"=Fields!{name}.Value"
 
 
-def show(item, view=(NAMES, "select * from t")):
+def show(item, view=(NAMES, "select * from t"), code=""):
     """The block of one item, and what it shows: headings, lines, totals."""
     fields = "".join(f"<Field Name='{n}'><DataField>{n}</DataField><TypeName>System.{'Double' if n in ('rate', 'prev') else 'Int32' if n in ('rn', 'week') else 'String'}</TypeName></Field>" for n in NAMES)
     fields += "<Field Name='twice'><Value>=Fields!rate.Value * 2</Value></Field>"
@@ -93,7 +93,7 @@ def show(item, view=(NAMES, "select * from t")):
            f"<DataSet Name='D'><Query><DataSourceName>S</DataSourceName><CommandText>select * from t</CommandText></Query><Fields>{fields}</Fields></DataSet>"
            "<DataSet Name='O'><Query><DataSourceName>S</DataSourceName><CommandText>select * from o</CommandText></Query><Fields>"
            "<Field Name='town'><DataField>town</DataField><TypeName>System.String</TypeName></Field><Field Name='cap'><DataField>cap</DataField><TypeName>System.Double</TypeName></Field></Fields></DataSet>"
-           f"</DataSets><Body><ReportItems>{item}</ReportItems></Body></Report>")
+           f"</DataSets><Body><ReportItems>{item}</ReportItems></Body><Code>{code}</Code></Report>")
     r = rdl.parse(src.encode(), "x.rdl")
     b, views = r["blocks"][0], {n: {"view_id": f"rdl.q_{n}", "columns": d["columns"], "definition_sql": d["sql"], "max_rows": 10000}
                                 for n, d in r["datasets"].items()}
@@ -195,6 +195,54 @@ ok("a chart: its axis, its series, its points", b["chart"] == {"type": "line", "
 
 b = show(tablix([["=Code.Show(Fields!rate.Value)", f("city"), "=Parameters!P.Value & Fields!city.Value"]], member(detail=True), STATIC * 3))
 ok("what cannot be said is said to be missing", len(b["notes"]) == 2 and "code VB" in b["notes"][0] and "ne demande pas" in b["notes"][1], b["notes"])
+
+
+def chart_of(on, label, y, series="", kind="<Type>Column</Type>", names=("",)):
+    cat = f"<ChartMember><Group Name='c'><GroupExpressions><GroupExpression>{esc(on)}</GroupExpression></GroupExpressions></Group><Label>{esc(label)}</Label></ChartMember>" if on else "<ChartMember><Label/></ChartMember>"
+    ser = series or "".join(f"<ChartMember><Label>{n}</Label></ChartMember>" for n in names)
+    return (f"<Chart Name='C'><ChartCategoryHierarchy><ChartMembers>{cat}</ChartMembers></ChartCategoryHierarchy><ChartSeriesHierarchy><ChartMembers>{ser}</ChartMembers></ChartSeriesHierarchy><ChartData><ChartSeriesCollection>"
+            + "".join(f"<ChartSeries Name='r'><ChartDataPoints><ChartDataPoint><ChartDataPointValues><Y>{esc(v)}</Y></ChartDataPointValues></ChartDataPoint></ChartDataPoints>{kind}</ChartSeries>" for v in y)
+            + "</ChartSeriesCollection></ChartData><DataSetName>D</DataSetName></Chart>")
+
+
+NB = "Public Function Nb(ByVal items As Object()) As Integer\nIf items Is Nothing Then Return 0\nReturn items.Length\nEnd Function"
+SET = '=Code.Nb(LookupSet(Fields!city.Value, Fields!town.Value, Fields!cap.Value, "O"))'
+b = show(chart_of(f("city"), f("city"), [SET]), code=NB)          # O holds Casa twice, Fes once
+ok("the lines found in another query are counted, none is 0", b["rows"] == [["Agadir", 0], ["Casa", 2], ["Fes", 1], ["Rabat", 0]] and not b["notes"], (b["rows"], b["notes"]))
+look = next(c for c in b["columns"] if c.get("lookup"))
+look["lookup"]["filters"] = [{"name": "cap", "op": ">", "value": "5"}]
+ok("a count and its filters survive the builder and the file", store._read_column(look)["lookup"] == look["lookup"], store._read_column(look))
+b = show(chart_of(f("city"), f("city"), [SET]), code=NB.replace("items.Length", "items.Length + 1"))
+ok("another function than a count is not taken for one", bool(b["notes"]), b["notes"])
+
+b = show(chart_of(f("day"), '=Format(CDate(Fields!day.Value), "dd/MM")', ["=Sum(Fields!rate.Value)"]))
+ok("the axis reads as the label says, in the order of the days, and the database still groups", b["rows"] == [["01/01", 210], ["02/01", 199]] and "group" not in b, (b["rows"], b.get("group")))
+zone = f"<ChartMember><Group Name='s'><GroupExpressions><GroupExpression>{f('zone')}</GroupExpression></GroupExpressions></Group><Label>=First(Fields!grp.Value)</Label></ChartMember>"
+b = show(chart_of(f("day"), '=Left(Fields!day.Value, 7)', ["=Sum(Fields!rate.Value)"], zone))
+# both days read 2026-01, both zones start with HW: 4 different sums, none may hide another
+ok("two groups that read the same stay two", b["heads"][1:] == ["HW", "HW"] and b["rows"] == [["2026-01", 140, 70], ["2026-01", 139, 60]], (b["heads"], b["rows"]))
+ok("and so in a saved report", store._read_pivot(b["pivot"], [c["name"] for c in b["columns"]]) == b["pivot"], b["pivot"])
+
+b = show(chart_of("", "", ["=Sum(Fields!rate.Value)", "=Sum(Fields!prev.Value)"], kind="<Type>Shape</Type><Subtype>Pyramid</Subtype>", names=("Taux", "Avant")))
+ok("a pyramid is a pyramid", b["chart"]["type"] == "pyramid" and b["rows"] == [[409, 450]] and not b["notes"], (b["chart"], b["rows"]))
+
+words = ("<Textbox Name='CardTitle'><Paragraphs><Paragraph><TextRuns><TextRun><Value>Contrôle</Value><Style><FontSize>20pt</FontSize></Style></TextRun></TextRuns></Paragraph></Paragraphs></Textbox>"
+         "<Textbox Name='CardResult'><Paragraphs>" + "".join(f"<Paragraph><TextRuns><TextRun><Value>{esc(v)}</Value></TextRun></TextRuns></Paragraph>" for v in
+         ('=IIF(First(Fields!rn.Value, "D") = 2, "bon", "mauvais")', '=First(Fields!city.Value, "D")')) + "</Paragraphs></Textbox>")
+b = show(words)
+ok("a report of text boxes shows what they show, on one line", b["rows"] == [["bon", "Casa"]] and b["title"] == "Contrôle", (b["title"], b["rows"], b["notes"]))
+b = show("<Textbox Name='T'><Paragraphs/></Textbox>")
+ok("a report with an empty page shows what its queries return", b["title"] == "D" and len(b["rows"]) == 7 and len(b["heads"]) == 8, (b["title"], b["heads"]))
+
+ok("WHERE written twice is once, and not in a text or a comment", rdl._one_where("select 'where where' -- where where\nfrom t WHERE  where a = 1") == "select 'where where' -- where where\nfrom t WHERE a = 1")
+J = "select * from t c PARTITION BY (c.a, c.b)\nRIGHT OUTER JOIN g ON c.a = g.a"
+ok("the check reads an Oracle partitioned join without its words", _readable(J, "oracle").split() == J.replace("PARTITION BY (c.a, c.b)", "").split() and len(_readable(J, "oracle")) == len(J))
+for what, sql in (("a function", "t PARTITION BY (f(a)) RIGHT JOIN g"), ("a query", "t PARTITION BY (select 1) LEFT JOIN g"), ("a text", "'PARTITION BY (a) LEFT JOIN'"),
+                  ("a window", "sum(x) over (PARTITION BY (a))"), ("a comment", "-- PARTITION BY (a) LEFT JOIN\n")):
+    ok(f"{what} in its place is left for the check to judge", _readable(sql, "oracle") == sql)
+kept = _readable("-- x\nt PARTITION BY (a\n) LEFT JOIN g", "oracle")
+ok("no line break goes, so nothing slides into a comment", kept.count("\n") == 2, kept)
+ok("elsewhere than Oracle nothing changes", _readable(J, "hive") == J)
 
 view = {"view_id": "rdl.q_x", "columns": [{"name": "a", "type": "number", "aggs": ["sum"]}, {"name": "k", "type": "string", "aggs": []}], "max_rows": 10000}
 t = calc.Table(view, [{"name": "k"}, {"name": "a", "agg": "sum"}], group=["k"])

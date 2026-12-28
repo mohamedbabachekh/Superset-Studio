@@ -299,7 +299,7 @@ class _Vb:
         if low.startswith(("globals!", "user!", "reportitems!", "variables!")):
             raise Unsaid(f"lit « {word} », qui n’existe que dans SSRS")
         if low.startswith("code."):
-            return self.written_out(low[5:])
+            return self.counted(low[5:]) or self.written_out(low[5:])
         if low in _LINES:
             return '" "', ATOM
         if low == "nothing":
@@ -392,6 +392,20 @@ class _Vb:
             return say({"day": "JOUR", "month": "MOIS", "year": "ANNEE"}[low], t[0])
         raise Unsaid(f"la fonction « {word} » n’a pas d’équivalent")
 
+    def counted(self, name: str):
+        """`Code.Nb(LookupSet(…))`, where Nb answers how many there are and 0 for none."""
+        names, lines = self.scope.get("code", {}).get(name, ([], []))
+        ahead = [m.group("op") or m.group("word") or "" for m in self.items[self.at:self.at + 3]]
+        if len(names) != 1 or [w.lower() for w in ahead] != ["(", "lookupset", "("]:
+            return None
+        x = re.escape(names[0])
+        if not re.fullmatch(rf"(?:If (?:{x} Is Nothing|IsNothing\({x}\)) Then Return 0\n)?Return {x}\.Length", "\n".join(lines), re.I):
+            return None
+        self.at += 3
+        out = self.looked_up(count=True)
+        self.need(")")
+        return out
+
     def written_out(self, name: str):
         """A function of the report's own VB, when it is only conditions and values: `If … Then Return …`,
         `Dim x As String = …`, `Return …`. Its formula takes the place of the call."""
@@ -448,7 +462,7 @@ class _Vb:
             raise Unsaid("la requête à lire n’est pas nommée")
         return name[1:-1]
 
-    def looked_up(self):
+    def looked_up(self, count: bool = False):
         """`Lookup(here, there, value, "DataSet")`: a column of its own, which the formula then reads."""
         dataset = self.ahead()
         key = self.either()[0]
@@ -462,7 +476,7 @@ class _Vb:
         self.need(",")
         self.at += 1
         self.need(")")
-        return self.brought({"dataset": name, "key": key, "match": match, "value": value})
+        return self.brought({"dataset": name, "key": key, "match": match, "value": value} | ({"count": True} if count else {}))
 
     def brought(self, spec: dict):
         name = self.scope["bring"](spec, list(self.refs))

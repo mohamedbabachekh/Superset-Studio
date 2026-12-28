@@ -3,6 +3,23 @@
 Versions are the date a bundle was built (`sharpsight-superset-devkit-<version>.tar.gz`). Everything below was
 built and verified on a running kit before it was written down.
 
+## Not in a bundle yet — the last six SSRS reports (2026-12-28)
+
+- **SSRS reports with a known gap: 6 → 0** of 682.
+  « Attaches_Global_Controle »: lines found in another query are counted (`lookup` with `count`).
+  « EMAIL »: `pyramid` and `funnel` charts; Excel, which has none a file can carry, draws bars.
+  « Distributions CPE FTTH »: the read-only check reads Oracle's `PARTITION BY (…) RIGHT OUTER JOIN` from a copy without those
+  words (plain column names only); the query that runs is the author's.
+  « QoE par RAT(30jrs) »: `WHERE WHERE`, which no database runs, is read as `WHERE`. The original file still has the slip.
+  « Probe_CEM »: a report made of text boxes shows their values on one line.
+  « Disponibilité Oujda »: its SSRS page is empty; the results of its queries are shown, and the page says so.
+- **Corrected without having been announced as a gap**: in 13 reports a chart's axis or legend showed the raw key (a day
+  number, a full timestamp) where SSRS writes a label. The label is shown, the order stays that of the key, and two
+  keys with the same label stay two points. The filters of a looked-up query no longer vanish when a table is saved.
+- A report's description is shown under its title.
+- **Not checked**: these queries on the client's databases, the figures and the pyramid's order against SSRS.
+- Tests: `check_rdl.py`, `ecarts.mjs`, `shot.mjs formes`, `fixtures/formes.rdl`.
+
 ## Not in a bundle yet — reports that ask their reader (2026-12-28)
 
 - **Parameters at the top of a report**: a day, an hour, a list of zones, a threshold, a name. « Afficher » runs the tables,
@@ -11,7 +28,7 @@ built and verified on a running kit before it was written down.
 - **SSRS reports with gaps or « à reprendre »: 71 → 6** of 682. Queries with parameters (`:JOUR`, `@Year`, `?`), queries
   written by a formula of the report, and filters set on a query are carried over. SQL Server queries that set a few
   values first (`DECLARE @x date = …`, `SET DATEFIRST` when nothing depends on it) become the one SELECT they amount to.
-- The 6 left: « Disponibilité Oujda » and « Probe_CEM » hold no table; « QoE par RAT(30jrs) » has `WHERE WHERE` in its original
+- The 6 left (done since, see above): « Disponibilité Oujda » and « Probe_CEM » hold no table; « QoE par RAT(30jrs) » has `WHERE WHERE` in its original
   query; « Distributions CPE FTTH » uses an Oracle join (`PARTITION BY … RIGHT OUTER JOIN`) the read-only check cannot read;
   « Attaches_Global_Controle » misses one chart counted by its own VB code; « EMAIL » draws its pyramid as bars.
 - **Not checked**: these queries on the client's Oracle, SQL Server and CEM, which this machine cannot reach. All 2,619

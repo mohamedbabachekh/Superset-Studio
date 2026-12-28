@@ -59,7 +59,20 @@
     series.forEach(function(s){s.c=most.indexOf(s)>=0?'var(--s'+(++k)+')':null;
       s.line=how.type==='line'||how.type==='area'||(how.lines||[]).indexOf(s.col.name)>=0;});
     var rest=series.filter(function(s){return !s.c;}).length,pct=series.every(function(s){return s.col.pct;}),svg='',N=rows.length;
-    if(how.type==='pie'||how.type==='bar'){bars();}else{plot();}
+    if((how.type==='pyramid'||how.type==='funnel')&&N<9&&series[0].v.every(function(v){return v==null||v>=0;})&&series[0].v.some(function(v){return v>0;})){shape();}
+    else if(how.type==='pie'||how.type==='bar'||how.type==='pyramid'||how.type==='funnel'){bars();}else{plot();}
+
+    // A pyramid or a funnel: one band per line, as high as its share, in the order of the lines, its figure beside it.
+    function shape(){
+      var s=series[0],up=how.type==='pyramid',sum=s.v.reduce(function(a,v){return a+(v||0);},0),h=H-40,w=300,cx=W/2-170,y=20,last=0;
+      function half(at){var p=(at-20)/h;return w/2*(up?p:1-p);}
+      s.v.forEach(function(v,i){if(v==null)return;
+        var b=y+h*v/sum,g=v>0&&y>20?2:0,m=Math.max((y+b)/2,last+20),x=cx+half((y+b)/2);last=m;
+        svg+='<path d="M'+(cx-half(y+g))+' '+(y+g)+'H'+(cx+half(y+g))+'L'+(cx+half(b))+' '+b+'H'+(cx-half(b))+'z" fill="var(--s'+(i+1)+')"/>'
+          +'<line class="grid" x1="'+(x+4)+'" y1="'+(y+b)/2+'" x2="'+(cx+w/2+22)+'" y2="'+m+'"/><text x="'+(cx+w/2+30)+'" y="'+(m+4)+'" style="font-size:13px"><tspan style="fill:var(--ink)">'
+          +esc(fmt(v,s.col))+'</tspan>  '+esc(label[i])+'</text>';y=b;});
+      box.innerHTML='<svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="'+esc((up?'Pyramide':'Entonnoir')+' de '+N+' valeurs, le détail est dans le tableau')+'">'+svg+'</svg>';
+    }
 
     function legend(list){
       if(list.length<2)return '';

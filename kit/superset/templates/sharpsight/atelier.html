@@ -229,7 +229,7 @@
     h='<div class="top"><h2 class="grow">'+esc(lab(c.name))+'</h2><button class="b ghost small icon" data-close aria-label="Fermer">'+ic('x')+'</button></div><div class="body">';
     if(d.note)h+='<p class="muted">'+esc(d.note)+'</p>';
     h+='<div><label class="lab" for="p-label">Titre</label><input class="in" id="p-label" maxlength="200" value="'+esc(lab(c.name))+'"></div>';
-    if(c.lookup)h+='<div><span class="lab">Recherche dans une autre requête</span><p class="calc">'+esc((c.lookup.key?said(c.lookup.key)+' = '+c.lookup.match+' → ':'')+c.lookup.value)+'</p></div>';
+    if(c.lookup)h+='<div><span class="lab">Recherche dans une autre requête</span><p class="calc">'+esc((c.lookup.key?said(c.lookup.key)+' = '+c.lookup.match+' → ':'')+(c.lookup.count?'nombre de lignes trouvées':c.lookup.value))+'</p></div>';
     if(c.formula)h+='<div><span class="lab">Formule</span><p class="calc">'+esc(said(c.formula))+'</p><button class="b" data-calcedit="'+st.sel+'">'+ic('cog')+'Modifier la formule</button></div>';
     if((d.aggs||[]).length)h+='<div><label class="lab" for="p-agg">Calcul</label><select class="in" id="p-agg">'
       +d.aggs.concat(['none']).map(function(a){return '<option value="'+a+'"'+((c.agg||'none')===a?' selected':'')+'>'+(a==='none'?(st.group?'Première valeur du groupe':'Aucun (valeurs détaillées)'):AGG[a])+'</option>';}).join('')+'</select></div>';

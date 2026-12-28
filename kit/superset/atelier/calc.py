@@ -516,11 +516,12 @@ def worked(c: dict) -> bool:
 
 class Other:
     """What a table looks up in another view: `match` finds the line there, `value` is what to bring back.
-    Without `match`, `value` is one figure over that whole view."""
+    Without `match`, `value` is one figure over that whole view. With `count`, how many lines match."""
 
     def __init__(self, spec: dict, longest: int, given=None):
         self.view, self.found, self.one = str(spec.get("view") or ""), {}, None
         match = str(spec.get("match") or "")
+        self.count = bool(match) and spec.get("count") is True
         self.match, self.value = _Reader(match, longest=longest, given=given) if match else None, _Reader(str(spec.get("value") or ""), longest=longest, given=given)
         self._match, self._value = self.match.whole() if match else None, self.value.whole()
         names = dict.fromkeys((self.match.refs if match else []) + self.value.refs)
@@ -539,11 +540,13 @@ class Other:
             return
         for r in every:
             key = self._match(r)
-            if key is not None:
+            if key is not None and self.count:
+                self.found[_rank(key)] = self.found.get(_rank(key), 0) + 1
+            elif key is not None:
                 self.found.setdefault(_rank(key), self._value(r))              # the first one that matches, as SSRS does
 
     def find(self, key):
-        return self.one if self._match is None else None if key is None else self.found.get(_rank(key))
+        return self.one if self._match is None else None if key is None else self.found.get(_rank(key), 0 if self.count else None)
 
 
 def _plain_line(values: dict) -> _Line:
@@ -665,7 +668,7 @@ class Table:
             self.keys, self.sort, self.limit, self.late = list(group), [], HARD_MAX_ROWS, True
             # in a cross-table, the headings and the fixed columns are worked out over the whole line
             pivot = pivot if isinstance(pivot, dict) else {}
-            over = set(pivot.get("cols") or [])
+            over = set(pivot.get("cols") or []) | set(pivot.get("cols_on") or [])
             wide = (set(pivot.get("rows") or []) | set(pivot.get("side") or [])) - set(self.keys)
             self.wide, self.side_keys = wide if over else set(), [k for k in self.keys if k not in over]
         elif self.late or self.tests or self.tops or self.tout:

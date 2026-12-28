@@ -238,7 +238,8 @@ def cross(columns: list, rows: list, pivot: dict) -> tuple[list, list, list]:
     side, by = pivot.get("side") or [], pivot.get("by") or []
     heads, lines, ends = {}, {}, {}
     for r in rows:
-        over, start = tuple(r[at[c]] for c in pivot["cols"]), tuple(r[at[c]] for c in pivot["rows"])
+        over = tuple(r[at[c]] for c in pivot["cols"] + (pivot.get("cols_on") or []))
+        start = tuple(r[at[c]] for c in pivot["rows"] + (pivot.get("rows_on") or []))
         heads.setdefault(over, [r[at[s["name"]]] for s in by])
         ends.setdefault(start, [r[at[c]] for c in side])
         lines.setdefault(start, {}).setdefault(over, [r[at[c]] for c in pivot["values"]])
@@ -247,10 +248,10 @@ def cross(columns: list, rows: list, pivot: dict) -> tuple[list, list, list]:
         over.sort(key=lambda k: _order(heads[k][n]), reverse=by[n].get("dir") == "desc")
     many = len(pivot["values"]) > 1
     titles = [label[c] for c in pivot["rows"]] + [
-        " · ".join(map(_said, k)) + (f" · {label[v]}" if many else "") for k in over for v in pivot["values"]] + [label[c] for c in side]
+        " · ".join(map(_said, k[:len(pivot["cols"])])) + (f" · {label[v]}" if many else "") for k in over for v in pivot["values"]] + [label[c] for c in side]
     source = [at[c] for c in pivot["rows"]] + [at[v] for _k in over for v in pivot["values"]] + [at[c] for c in side]
     gap = [None] * len(pivot["values"])
-    return titles, [list(start) + [v for k in over for v in cells.get(k, gap)] + ends[start]
+    return titles, [list(start[:len(pivot["rows"])]) + [v for k in over for v in cells.get(k, gap)] + ends[start]
                     for start, cells in lines.items()], source
 
 
@@ -365,7 +366,9 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
 
 def _draw(book, sheet, name: str, t: dict, titles: list, rows: list, source) -> None:
     """The chart of a table, drawn by Excel from the cells beside it, so it follows them when they change."""
-    chart, axis = t["chart"], len((t.get("pivot") or {}).get("rows") or t["chart"].get("x") or [])
+    # Excel has no pyramid a file can carry: its segments are drawn as bars, in the same order
+    chart = dict(t["chart"], type="bar") if t["chart"]["type"] in ("pyramid", "funnel") else t["chart"]
+    axis = len((t.get("pivot") or {}).get("rows") or t["chart"].get("x") or [])
     lines = {i for i, c in enumerate(t["columns"]) if c["name"] in (chart.get("lines") or [])}
     figures = [c for c in range(axis, len(titles)) if any(isinstance(r[c], (int, float)) for r in rows)][:60]
     if not figures:
