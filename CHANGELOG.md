@@ -5,14 +5,13 @@ built and verified on a running kit before it was written down.
 
 ## Not in a bundle yet — the reports' cache, the data picker, leaving a report (2026-12-28)
 
-- **What a source answered is kept in Redis** until the next morning run (07:00) and half a day past it (`atelier/cache.py`), under the
-  dashboards' rules and settings: opening a report does not query Oracle or the CEM for an ordinary reader, who is told when the table
-  will be filled; PostgreSQL and SQL Server are read at once; an administrator named in `DEVKIT_FORCE_USERS` reads what is missing and has
-  « Relire les sources ». `SHARPSIGHT_ATELIER_MISS=source` lets readers fill what is missing. Editing a table still goes to the source.
+- **What a source answered is kept in Redis for the day** (`atelier/cache.py`). Whoever may open a report opens it at any time: the first
+  opening of the day reads the source, Oracle and the CEM included, the others get that answer, and « Actualiser les données » (every
+  reader, and the arrow of the editor) reads it again. The next day's first opening reads again; there is no scheduled run. This is not
+  the dashboards' rule, which stays as it is: decided on 2026-12-28.
+- The CEM gets three questions at a time from the reports, over all workers; the others wait. A report may take 15 minutes to read.
 - The page and the workbooks say when the data was read. If a fresh reading fails, the one before stays, and the page says so.
 - One query for a hundred simultaneous readers. 16 MB for one answer, 256 MB for all (`SHARPSIGHT_ATELIER_CACHE_ENTRY_MB`, `_CACHE_MB`).
-- **The morning run** (`atelier/refresh.py`): what readers opened in the last seven days, asked again as they asked it, « hier » worked out
-  anew; the CEM three at a time, 900 s, three tries, nothing after 12:00. **Nothing starts it yet**: it has to follow the dashboards' own run.
 - **Choosing the data of a new report** is a box with a search and filters. It holds the queries that came from SSRS; the menu it replaces
   did not, and was empty where nothing else was published. A query that waits for its report's parameters is shown, not selectable.
 - **Leaving with changes not saved** opens our own box (stay, leave, save), and only if something differs from what was saved. Closing the tab,
@@ -21,7 +20,7 @@ built and verified on a running kit before it was written down.
   Both pages now write a whole column one way (day, minutes or seconds), and the Excel files hold real dates with their hour.
 - **Filters on a time column** take an optional hour; a day given alone means the whole day. « après » and « avant » are new for dates.
   Checked on PostgreSQL only: such a filter has not been run on Oracle, SQL Server or the CEM.
-- **Not checked**: the morning run against the real Oracle and CEM.
+- **Not checked**: many readers at once on the real Oracle and CEM.
 
 ## Not in a bundle yet — long SSRS tables (2026-12-28)
 

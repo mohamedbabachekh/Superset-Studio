@@ -78,7 +78,7 @@
             <label class="chk"><input type="checkbox" id="tight">Lignes compactes</label>
           </div></div>
         </div>
-        <button class="b ghost small icon" id="btn-run" aria-label="Actualiser" title="Actualiser"><svg class="ic"><use href="#i-redo"/></svg></button>
+        <button class="b ghost small icon" id="btn-run" aria-label="Actualiser les données" title="Actualiser les données : relire la base maintenant"><svg class="ic"><use href="#i-redo"/></svg></button>
       </div>
       <div class="paper"><h1 id="p-title"></h1><p class="muted" id="p-sub"></p></div>
       <div class="res" id="res" tabindex="-1"></div>
@@ -537,7 +537,7 @@
       +'<button class="b small icon" data-page="-1" aria-label="Page précédente"'+(st.page?'':' disabled')+'>'+ic('left')+'</button>'
       +'<button class="b small icon" data-page="1" aria-label="Page suivante"'+(st.page<pages-1?'':' disabled')+'>'+ic('right')+'</button>';
   }
-  function run(){
+  function run(again){                               // `again`: the reader asked for a fresh reading, not for today's answer
     var mine=++seq;                                  // only the latest question may draw its answer
     if(!vis().length){
       st.last=null;S.note('');render();$('res').classList.remove('busy');
@@ -546,7 +546,7 @@
       return;
     }
     $('res').classList.add('busy');if(!st.last)blank('Chargement…','',null,null);
-    S.api('run',{body:state()})
+    S.api('run',{body:again?Object.assign(state(),{fresh:0}):state()})
       .then(function(j){if(mine!==seq)return;$('res').classList.remove('busy');S.note('',st.hint||'');st.last=j;st.ranAt=new Date();st.page=0;render();$('res').scrollTop=0;})
       .catch(function(e){if(mine!==seq)return;$('res').classList.remove('busy');st.last=null;render();
         blank('Le tableau n\u2019a pas pu être calculé',e.message,'<button class="b" data-do="run">'+ic('redo')+'Réessayer</button>','warn');});
@@ -710,7 +710,7 @@
     if((a=hit('data-th'))!==null){sort(st.cols[+a].name,null,e.shiftKey);return;}
     if((a=hit('data-page'))!==null){st.page+= +a;render();$('res').scrollTop=0;return;}
     if(t.closest('#btn-data')||t.closest('[data-pick]')){pickData();return;}
-    if(t.closest('#btn-run')){run();return;}
+    if(t.closest('#btn-run')){run(true);return;}
     if(t.closest('#btn-save')){save();}
   });
   root.addEventListener('change',function(e){

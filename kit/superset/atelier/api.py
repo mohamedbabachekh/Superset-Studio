@@ -51,6 +51,9 @@ UNREACHABLE = "La base de données ne répond pas : elle est arrêtée ou injoig
 #: from 2 s to 8 s). So a failure to connect is remembered for a moment and the next tables are told at once.
 DOWN_FOR = 20
 
+#: Opening a report may take as long as its query needs, up to 15 minutes; building a table keeps the short HARD_TIMEOUT_MS.
+READ_WITHIN_MS = 900_000
+
 #: A whole report is exported within the web server's own limit (300 s here), three tables at a time.
 #: What is not back by then is named in the file as missing.
 EXPORT_WITHIN, EXPORT_AT_ONCE = 240, 3
@@ -75,8 +78,8 @@ _DB_REASONS = (
     ("undefined table", "Ces données n’existent plus dans la source. Contactez votre administrateur."),
     ("undefined column", "Une colonne n’existe plus dans la source. "
                          "Contactez votre administrateur."),
-    ("timeout", "La requête a dépassé 30 secondes. Ajoutez un filtre ou retirez des colonnes."),
-    ("canceling statement", "La requête a dépassé 30 secondes. Ajoutez un filtre ou retirez des colonnes."),
+    ("timeout", "La requête a pris trop de temps. Ajoutez un filtre ou retirez des colonnes."),
+    ("canceling statement", "La requête a pris trop de temps. Ajoutez un filtre ou retirez des colonnes."),
     ("could not connect", UNREACHABLE),
     ("connection refused", UNREACHABLE),
     ("authentication failed", "La source refuse les identifiants enregistrés pour cette connexion."),
@@ -292,7 +295,7 @@ def install(app) -> None:  # noqa: ANN001
         if not may_read():
             return render_template("sharpsight/atelier_closed.html", **spa_context()), 403
         return render_template("sharpsight/atelier_lire.html", **spa_context(), slug=slug,
-                               may_define=may_define(), may_force=may_force())
+                               may_define=may_define())
 
     @bp.route("/rapports/")
     def page_reports():
@@ -351,24 +354,16 @@ def install(app) -> None:  # noqa: ANN001
         } for v in store.offered(may_define()) if may_see_view(v)]})
 
     # ── what was already read (see cache.py) ──
-    def may_force() -> bool:
-        """Who may make a source answer again: the dashboards' rule, an administrator named in DEVKIT_FORCE_USERS."""
-        return (signed_in() and any(r.name == "Admin" for r in getattr(current_user, "roles", []))
-                and (not cache.FORCE_USERS or current_user.username in cache.FORCE_USERS))
-
     def _how(body: dict, reader: bool | None = None) -> cache.How:
         """`chosen` comes from the page of a report: that person reads. Without it somebody is building a table.
         `fresh` is how many seconds ago they asked for a fresh reading, so that one click reads each query once."""
         who = getattr(current_user, "username", "") or ""
         reader = isinstance(body.get("chosen"), list) if reader is None else reader
         try:
-            if who == cache.ROBOT and request.headers.get("X-Devkit-Refresh"):
-                return cache.How(who, float(body.get("since") or 0), robot=True)
-            force = may_force()
-            since = time.time() - min(3600.0, max(0.0, float(body["fresh"]))) if force and body.get("fresh") is not None else 0
+            since = time.time() - min(3600.0, max(0.0, float(body["fresh"]))) if body.get("fresh") is not None else 0
         except (TypeError, ValueError):
             raise Refused("Requête illisible.") from None
-        return cache.How(who, since, may=force or not reader)
+        return cache.How(who, since, reader)
 
     def _read(view, engine, compiled, how: cache.How, keep: int | None = None):
         """`_execute`, unless the answer is already here. Only what a person reads comes this way: the checks made
@@ -376,18 +371,8 @@ def install(app) -> None:  # noqa: ANN001
         def ask():
             if _down.get(view["database_id"], 0) > time.time():
                 raise Refused(UNREACHABLE, 503)
-            return _execute(engine, compiled)
+            return _execute(engine, compiled, READ_WITHIN_MS if how.reader else HARD_TIMEOUT_MS)
         return kept.read(sources.get_database(view["database_id"]), compiled, how, ask, keep)
-
-    def _note(path: str, body: dict, view_ids: list) -> None:
-        """For the next run: the question, with only the answers the reader chose. Defaults are worked out again."""
-        if getattr(current_user, "username", "") == cache.ROBOT:
-            return
-        homes = [sources.get_database(v["database_id"]) for v in map(store.get_view, view_ids) if v and v.get("database_id")]
-        homes = [d for d in homes if d]
-        slow = next((d for d in homes if not kept.is_live(d)), None)
-        home = slow or (homes[0] if homes else None)
-        kept.note(path, body, (home.database_name or "") if home else "", slow is None)
 
     def _open(view):
         """The view's source, as an engine, or a Refused with a reason the client can read."""
@@ -396,28 +381,28 @@ def install(app) -> None:  # noqa: ANN001
             raise Refused("La connexion de cette vue n’existe plus.", 400)
         return sources.engine_for(database)
 
-    def _cap_time(conn, dialect: str) -> bool:
-        """Ask the source to give up after HARD_TIMEOUT_MS. True when it was asked.
+    def _cap_time(conn, dialect: str, limit: int = HARD_TIMEOUT_MS) -> bool:
+        """Ask the source to give up after `limit` milliseconds. True when it was asked.
 
         Every tick of a checkbox runs a query, so a client clicking around a slow source would otherwise
         hold a worker until the web timeout. Each engine spells this differently and there is no portable
         form; what we cannot set, we report, so `run_meta` can say the query was not bounded rather than
         let the caller assume it was.
         """
-        secs = max(1, HARD_TIMEOUT_MS // 1000)
+        secs = max(1, limit // 1000)
         try:
             if dialect == "postgresql":
                 # LOCAL: it ends with this transaction, so a pooled connection is handed back unchanged.
-                conn.execute(text(f"set local statement_timeout = {HARD_TIMEOUT_MS}"))
+                conn.execute(text(f"set local statement_timeout = {limit}"))
             elif dialect == "mssql":
                 # NOT a query timeout: `set lock_timeout` bounds how long a statement waits for a LOCK,
                 # and a slow scan takes none. SQL Server has no server-side statement timeout — the real
                 # one lives in the driver's connect arguments — so this is set because a lock wait is
                 # worth bounding, and the call still reports the query as unbounded.
-                conn.execute(text(f"set lock_timeout {HARD_TIMEOUT_MS}"))
+                conn.execute(text(f"set lock_timeout {limit}"))
                 return False
             elif dialect in ("mysql", "mariadb"):
-                conn.execute(text(f"set max_execution_time = {HARD_TIMEOUT_MS}"))
+                conn.execute(text(f"set max_execution_time = {limit}"))
             elif dialect in ("hive", "sparksql", "yacht"):
                 conn.execute(text(f"set hive.query.timeout.seconds = {secs}"))
             else:
@@ -475,11 +460,11 @@ def install(app) -> None:  # noqa: ANN001
             out[src["view_id"]] = src
         return out
 
-    def _execute(engine, compiled):
+    def _execute(engine, compiled, limit: int = HARD_TIMEOUT_MS):
         started = time.time()
         with engine.connect() as conn, conn.begin():
             _read_only(conn, engine.dialect.name)
-            bounded = _cap_time(conn, engine.dialect.name)
+            bounded = _cap_time(conn, engine.dialect.name, limit)
             result = conn.execute(compiled.statement(), compiled.params)
             names = list(result.keys())
             rows = [tuple(map(_python, r)) for r in result.fetchall()]
@@ -556,11 +541,6 @@ def install(app) -> None:  # noqa: ANN001
         try:
             how = _how(body)
             given = _given(body, how)
-            if isinstance(body.get("chosen"), list) and body.get("of"):
-                again = {k: body[k] for k in ("view", "columns", "filters", "sort", "limit", "group", "pivot", "totals", "of") if k in body}
-                mine = {str(n) for n in body["chosen"]}
-                again.update(chosen=sorted(mine), given={k: v for k, v in (body.get("given") or {}).items() if k in mine})
-                _note("run", again, [p["view"] for p in view["compose"]["parts"]] if compose.is_composed(view) else [view["view_id"]])
             table = calc.of(view, given.spec(body))
         except Refused as exc:
             return jsonify({"error": exc.message}), exc.status
@@ -612,7 +592,7 @@ def install(app) -> None:  # noqa: ANN001
                     except Exception as exc:  # noqa: BLE001
                         log.warning("atelier: totals failed on %s: %s", view["view_id"], exc)
         except Refused as exc:
-            return jsonify({"error": exc.message, "wait": isinstance(exc, cache.NotYet)}), exc.status
+            return jsonify({"error": exc.message}), exc.status
         except Exception as exc:  # noqa: BLE001 — never a stack trace in the browser
             log.warning("atelier: run failed on %s: %s", view["view_id"], exc)
             why = explain(exc)
@@ -1074,9 +1054,6 @@ def install(app) -> None:  # noqa: ANN001
             given = params.Given(asks, body.get("given"), _asker(_how(body)), choices=True)
         except Refused as exc:
             return deny(exc.message, exc.status)
-        reads = [w["view"] for p in asks for w in (p.get("options"), p.get("default")) if isinstance(w, dict)]
-        if reads and isinstance(body.get("chosen"), list):
-            _note(f"reports/{slug}/params", {"given": body.get("given") or {}, "chosen": sorted(map(str, body["chosen"]))}, reads)
         return jsonify({"params": given.asked(), "missing": [p["name"] for p in given.missing if not p.get("hidden")]})
 
     @bp.route("/api/reports/<slug>", methods=["GET", "DELETE"])

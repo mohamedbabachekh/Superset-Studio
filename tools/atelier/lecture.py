@@ -1,6 +1,6 @@
 """The reports' cache, end to end, on a report whose query answers something new each time it really runs.
 
-Read twice, read by somebody else, asked again by an administrator, exported, asked by the morning run. Host, needs openpyxl
+Read twice, read by somebody else, asked again by them, exported, and read again the next day. Host, needs openpyxl
 and pyyaml:  DEVKIT_ADMIN_USER=… DEVKIT_ADMIN_PASSWORD=… python tools/atelier/lecture.py
 """
 import http.cookiejar
@@ -27,6 +27,12 @@ def ok(what, cond, extra=""):
     print(("PASS " if cond else "FAIL ") + what + ("" if cond else f"  — {str(extra)[:600]}"), flush=True)
 
 
+def box(code):
+    out = subprocess.run(["docker", "exec", BOX, "/app/.venv/bin/python", "-c", code], capture_output=True, text=True, encoding="utf8", timeout=60)
+    if out.returncode:
+        raise RuntimeError(out.stderr[-600:])
+
+
 class Person:
     def __init__(self, name, word):
         self.web = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -50,21 +56,6 @@ class Person:
             return json.loads(raw)
         except ValueError:
             return raw
-
-
-def night(slug):
-    """The morning run, for this report alone, as the kit's own account."""
-    code = f"""
-import sys; sys.path.insert(0, '/app/pythonpath')
-from atelier import cache, refresh
-real = cache.Cache().store
-class Only:
-    def hgetall(self, k): return {{f: v for f, v in real.hgetall(k).items() if b'{slug}' in v}}
-    def __getattr__(self, n): return getattr(real, n)
-print('DID', refresh.run(Only(), now_only=True))
-"""
-    out = subprocess.run(["docker", "exec", "-i", BOX, "/app/.venv/bin/python", "-"], input=code, capture_output=True, text=True, encoding="utf8", timeout=90)
-    return out.stdout + out.stderr[-800:]
 
 
 admin, team = Person(os.environ["DEVKIT_ADMIN_USER"], os.environ["DEVKIT_ADMIN_PASSWORD"]), Person("analyste", "Analyste2026")
@@ -94,10 +85,10 @@ try:
     ok("a first reading, with its date", len(first.get("rows", [])) == 4 and abs(first["read_at"] - time.time()) < 60, (put, first))
     ok("a second one asks nothing of the base", stamp(admin("POST", "run", q)) == stamp(first))
     ok("a colleague is served the same", stamp(team("POST", "run", dict(q))) == stamp(first), team("POST", "run", q))
-    ok("a fresh reading is not theirs to ask", stamp(team("POST", "run", dict(q, fresh=0))) == stamp(first))
-    ok("and the page does not offer it", 'id="fresh"' in admin.page("/sharpsight/atelier/lire/" + slug) and 'id="fresh"' not in team.page("/sharpsight/atelier/lire/" + slug))
-    again = admin("POST", "run", dict(q, fresh=0))
-    ok("an administrator's is", stamp(again) != stamp(first) and again["read_at"] >= first["read_at"])
+    again = team("POST", "run", dict(q, fresh=0))
+    ok("a fresh reading is theirs to ask", stamp(again) != stamp(first) and again["read_at"] >= first["read_at"], again)
+    ok("and everybody gets it", stamp(admin("POST", "run", q)) == stamp(again))
+    ok("the page offers it to both", all('id="fresh"' in who.page("/sharpsight/atelier/lire/" + slug) for who in (admin, team)))
     book = openpyxl.load_workbook(io.BytesIO(admin("POST", "export", {"format": "xlsx", "state": json.dumps({"report": slug, "given": {"Jour": today}, "chosen": []})}, form=True)))
     state = " ".join(str(c) for r in book.worksheets[0].iter_rows(values_only=True) for c in r if c)
     ok("the workbook has what the screen shows, and when it was read", book.worksheets[1]["B2"].value == stamp(again) and "Données lues le" in state, (book.worksheets[1]["B2"].value, state))
@@ -105,25 +96,13 @@ try:
     ok("so has the table alone", stamp(again) in alone and "Données lues le" in alone, alone[:400])
     other = admin("POST", "run", dict(q, given={"Jour": time.strftime("%Y-%m-%dT00:00:00", time.localtime(time.time() - 86400))}, chosen=["Jour"]))
     ok("another day is another question", len(other.get("rows", [])) == 3, other)
-    said = night(slug)
-    ok("the morning run signs in and asks both again", "'ok': 2" in said, said)
-    after = admin("POST", "run", q)
-    ok("the reader finds the morning's answer", stamp(after) != stamp(again) and after["read_at"] >= again["read_at"], (after, again))
-    kept = subprocess.run(["docker", "exec", BOX, "/app/.venv/bin/python", "-c", "import os,redis;r=redis.from_url(os.environ['SUPERSET_REDIS_URL']);"
-                           f"[print(v.decode()) for v in r.hgetall('atelier_cache:requests').values() if b'{slug}' in v]"], capture_output=True, text=True, encoding="utf8").stdout
-    kept = [json.loads(x) for x in kept.splitlines()]
-    ok("a usual answer is not written down, a chosen one is", sorted(len(e["body"]["given"]) for e in kept) == [0, 1], kept)
-    # an Oracle view, read as the page of a report reads it: refused before any connection
-    far = next((v for v in team("GET", "catalogue")["views"] if "oracle" in str(v["kind"]).lower() and not v["asks"]), None)
-    if far:
-        began = time.time()
-        r = team("POST", "run", {"view": far["id"], "columns": [{"name": team("GET", "views?seule=" + far["id"])["views"][0]["columns"][0]["name"], "agg": "none"}], "limit": 5, "chosen": []})
-        ok("Oracle is not asked because somebody opened a report", r.get("wait") and "pas encore en cache" in r["error"] and time.time() - began < 5, r)
-    else:
-        print("SKIP  no Oracle view this account may read")
+    box(f"import sys,time; sys.path.insert(0,'/app/pythonpath'); from atelier import cache; c=cache.Cache(); s=c.store\n"
+        f"for k in list(s.scan_iter(cache.DATA+'*')):\n e=cache.unpack(s.get(k))\n"
+        f" if abs(e[4]-{again['read_at']})<2: e[4]-=86400; s.set(k,cache.pack(*e),ex=3600)")
+    after = team("POST", "run", q)
+    ok("the first opening of the next day reads the source again", stamp(after) != stamp(again) and time.time() - after["read_at"] < 60, (after, again))
+    ok("the second does not", stamp(admin("POST", "run", q)) == stamp(after))
 finally:
     admin("DELETE", "reports/" + slug)
-    subprocess.run(["docker", "exec", BOX, "/app/.venv/bin/python", "-c", "import os,redis;r=redis.from_url(os.environ['SUPERSET_REDIS_URL']);"
-                    f"[r.hdel('atelier_cache:requests',k) for k,v in r.hgetall('atelier_cache:requests').items() if b'{slug}' in v]"], capture_output=True)
 print("ALL PASS" if not bad else f"{bad} FAILED")
 sys.exit(bool(bad))

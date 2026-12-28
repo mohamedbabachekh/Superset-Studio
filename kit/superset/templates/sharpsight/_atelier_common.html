@@ -32,7 +32,7 @@ window.SSA=(function(){
         throw new Error(r.status>=500?'Le serveur ne r\u00e9pond pas. R\u00e9essayez dans un instant.'
                                      :'Votre session a expir\u00e9. Rechargez la page pour vous reconnecter.');
       return r.json().then(function(j){
-        if(!r.ok){var e=new Error(j.error||j.message||'La demande a \u00e9chou\u00e9.');e.wait=j.wait;throw e;}return j;});
+        if(!r.ok){var e=new Error(j.error||j.message||'La demande a \u00e9chou\u00e9.');throw e;}return j;});
     },function(){throw new Error('Connexion au serveur impossible. V\u00e9rifiez votre r\u00e9seau.');});
   }
   // What the reader of a report answered travels in the address, `p.Jour=2026-12-27`: a link or a reload asks the same thing.

@@ -93,7 +93,8 @@ ou moins si le tableau est très large. Une valeur plus basse est respectée par
 
 ## Date des données
 
-La réponse d’une base est gardée jusqu’au passage suivant (07:00). La page et le classeur Excel disent quand elle a été lue. Changer une
+La première ouverture de la journée lit la base ; les suivantes reçoivent la même réponse jusqu’à minuit, sauf si quelqu’un clique
+sur « Actualiser les données ». Le lendemain, la première ouverture relit la base. La page et le classeur Excel disent quand elle a été lue. Changer une
 formule ou une couleur ne relit pas la base ; changer la requête, un filtre ou un paramètre pose une nouvelle question.
 
 ## Tableau croisé, graphique

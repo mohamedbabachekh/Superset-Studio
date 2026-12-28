@@ -58,7 +58,7 @@
     {% if may_define %}<a class="b ghost" id="yaml" href="/sharpsight/atelier/api/reports/{{ slug | urlencode }}/bundle" download><svg class="ic"><use href="#i-code"/></svg>Exporter en YAML</a>{% endif %}
     <button class="b tint" id="whole" title="Un classeur : un sommaire, puis une feuille par tableau"><svg class="ic"><use href="#i-sheet"/></svg>Exporter tout en Excel</button>
     <button class="b" id="again"><svg class="ic"><use href="#i-redo"/></svg>Actualiser</button>
-    {% if may_force %}<button class="b ghost" id="fresh" title="Interroger les bases maintenant, au lieu d’attendre le prochain passage du matin">Relire les sources</button>{% endif %}</header>
+    <button class="b ghost" id="fresh" title="Relire les bases maintenant. Sinon, les données lues aujourd’hui servent jusqu’à demain.">Actualiser les données</button></header>
   <p class="about" id="about" hidden></p>
   <form class="ask" id="ask" aria-label="Paramètres du rapport" hidden></form>
   <div id="errbox"></div>
@@ -90,7 +90,6 @@
       got[i]={j:j,shown:PAGE};dot(i,'ok');
       meta(i,count(j));draw(i);
     }).catch(function(e){if(mine!==round)return;delete answers[key];got[i]={err:1};dot(i,'bad');meta(i,'');
-      if(e.wait){dot(i,'');body(i).innerHTML='<div class="msg" role="status">'+esc(e.message)+'</div>';return;}
       body(i).innerHTML='<div class="msg bad" role="alert">'+esc(e.message)+'<br><br><button class="b small" data-retry="'+i+'">Réessayer</button></div>';
     }).then(function(){if(mine===round)busy--;next();});
   }
