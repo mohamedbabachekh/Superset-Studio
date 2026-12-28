@@ -3,6 +3,19 @@
 Versions are the date a bundle was built (`sharpsight-superset-devkit-<version>.tar.gz`). Everything below was
 built and verified on a running kit before it was written down.
 
+## Not in a bundle yet — colours that follow the figures (2026-12-28)
+
+- **Colour rules on table cells**, background and text: on the page, in the builder, in Excel, in the YAML files (`fill`, `ink`).
+  « Colorer selon une valeur » builds them from lists; any other rule is edited as a formula.
+- **SSRS reports**: the previous entry said « known gap: 0 » and was wrong, 77 reports lost colour rules without a word. They
+  are now carried over in all 77, on 462 tables. Two reports keep a note: « Attaches_Global_Controle » (a coloured heading) and « Nbr de Client
+  Rattachés à un Site » (a shade set by the total of another group).
+- Left to Superset's style on purpose: fixed backgrounds, and one line in two.
+- A colour never changes the figures: rules are worked out last, and what they read is asked beside the table's own columns. When
+  the right colour cannot be known (lines cut, several « first » values), there is none and the page names the column.
+- **Not checked**: the colours against SSRS, and these rules on the client's databases.
+- Tests: `check_rdl.py`, `couleurs.py`, `shot.mjs couleurs`, `fixtures/couleurs.rdl`.
+
 ## Not in a bundle yet — the last six SSRS reports (2026-12-28)
 
 - **SSRS reports with a known gap: 6 → 0** of 682.

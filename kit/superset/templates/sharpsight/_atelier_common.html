@@ -112,7 +112,17 @@ window.SSA=(function(){
     history[n]=function(){var r=o.apply(this,arguments);leave();return r;};});
   window.addEventListener('popstate',leave);
 
-  return {ROOT:ROOT,CSRF:CSRF,$:$,esc:esc,ic:ic,fmt:fmt,nice:nice,api:api,given:given,answers:answers,note:note,toast:toast,ask:ask,askRich:askRich,download:download,
+  // The colour of a cell. The server only sends #rrggbb; anything else would be ignored here too.
+  function worn(p,row,col){
+    var line=p&&p.cols&&p.cols[col],n=line&&row!=null?line[row]:null,one=n==null?null:p.pairs[n],hex=/^#[0-9a-f]{6}$/;
+    if(!one)return '';
+    var fill=hex.test(one[0]||'')?one[0]:'',ink=hex.test(one[1]||'')?one[1]:'';
+    return fill?'background-color:'+fill+';color:'+(ink||'#1b2733')+';--wash:color-mix(in srgb,'+(ink||'#1b2733')+' 16%,transparent)'
+      :ink?'color:color-mix(in srgb,'+ink+' 72%,var(--ink))':'';
+  }
+  function plain(p){return p&&p.lost&&p.lost.length?'<div class="msg">Couleurs non calculées pour '+p.lost.map(function(x){return '« '+esc(x)+' »';}).join(', ')+'.</div>':'';}
+
+  return {worn:worn,plain:plain,ROOT:ROOT,CSRF:CSRF,$:$,esc:esc,ic:ic,fmt:fmt,nice:nice,api:api,given:given,answers:answers,note:note,toast:toast,ask:ask,askRich:askRich,download:download,
           closeMenus:closeMenus,toggleMenu:toggleMenu};
 })();
 </script>

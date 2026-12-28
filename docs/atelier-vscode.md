@@ -69,6 +69,21 @@ du total. `LIGNE()` numérote les lignes. Texte et dates : `TEXTE([jour]; "dd/MM
     hidden: true           # la colonne sert aux calculs, aux filtres et au tri sans être affichée
 ```
 
+## Couleurs d’une colonne
+
+```yaml
+  - name: taux
+    label: Taux
+    fill: 'SI([taux] < 95; "Red"; SI([taux] < 98; "Gold"; "Lime"))'     # le fond de la case
+    ink: 'SI([rang] = 1; "#1E40AF")'                                    # le texte
+```
+
+La formule répond un nom de couleur (`Red`, `Gold`, `Lime`…) ou un code `#FFC7CE`. Toute autre réponse, `White` et
+`Transparent` laissent la case sans couleur. Le texte passe en foncé ou en blanc quand il serait illisible sur le fond.
+Une case vide compte pour 0, comme dans SSRS : écrivez `SI(ET(NON(VIDE([taux])); [taux] < 95); "Red")` pour l’écarter.
+Dans un rapport importé, la règle peut lire une colonne de la requête que le tableau n’affiche pas. Les couleurs vont aussi
+dans Excel, pas dans le CSV. À l’écran : une colonne, puis « Colorer selon une valeur ».
+
 ## Tableau croisé, graphique
 
 ```yaml

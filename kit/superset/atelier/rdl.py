@@ -26,7 +26,7 @@ AGGS = {"sum": "sum", "avg": "avg", "min": "min", "max": "max", "count": "count"
         "countdistinct": "count_distinct", "first": "none", "last": "none"}
 NUMBER = re.compile(r"Double|Decimal|Int\d|Single|Byte", re.I)
 BLOCK_LIMIT = 10000
-VERSION = 6       # raised when the reading changes, so files already imported are read again
+VERSION = 7       # raised when the reading changes, so files already imported are read again
 
 
 def _tag(e) -> str:
@@ -409,6 +409,24 @@ _OPS = {"Equal": "=", "NotEqual": "!=", "GreaterThan": ">", "GreaterThanOrEqual"
 _SAME_AS = re.compile(r"\s*=\s*IIF\(\s*Fields!(\w+)\.Value\s*=\s*Fields!(\w+)\.Value\s*,\s*1\s*,\s*0\s*\)\s*", re.I)
 
 
+def _rules(box) -> list[tuple]:
+    """The colour rules of a cell: `fill` for its background, `ink` for its text. A fixed colour is not one."""
+    found = []
+    for style in _all(box, "Style"):
+        for tag, what in (("BackgroundColor", "fill"), ("Color", "ink")):
+            source = _text(style, tag)
+            if source.startswith("="):
+                found.append((what, source, style))
+    return found
+
+
+def _stripe(source: str) -> bool:
+    """One line in two, whatever the data: the table has its own way of telling lines apart."""
+    if re.fullmatch(r'=\s*IIf\([^,?]*\bMod\s+2\)?\s*(=|<>)\s*[01]\s*,\s*"[^"]*"\s*,\s*"[^"]*"\s*\)\s*', source, re.I):
+        return True
+    return not FIELD.search(source) and bool(re.search(r"\b(RowNumber|RunningValue)\s*\(", source, re.I))
+
+
 class _Maker:
     """The columns of one table, gathered as its cells, filters and sorts are read."""
 
@@ -417,6 +435,8 @@ class _Maker:
         self.known = {c["name"]: c for c in dataset["columns"]}
         self.columns, self.notes, self.filters, self.sort = [], [], [], []
         self.row, self.keys, self.local = True, [], False
+        self.read = []                     # the colour rules dealt with, carried or said not to be
+        self.boxes = []                    # the cells of the original, and the column each one became
         self.taken = {c["name"].casefold() for c in dataset["columns"]} | set(dataset["made"])
 
     def get(self, name: str) -> dict | None:
@@ -639,6 +659,30 @@ class _Maker:
             self.keys.append(name)
         return name
 
+    def colour(self, pivot: dict | None) -> None:
+        """The colour rules, once the table is settled. They say what they read; `calc.Table` fetches it beside
+        the figures, so a colour adds no column here and never changes how a table is asked or grouped."""
+        ours = not self.row and not self.local
+        for box, name in self.boxes:
+            column = self.get(name)
+            for what, source, style in _rules(box):
+                if column is None or _stripe(source):
+                    continue
+                self.read.append((what, style))
+                try:
+                    said = translate(source, self.names, self.made, self.scope, self.row, self.keys)
+                    looked = [r for r in said.refs if (self.get(r) or {}).get("lookup")]
+                    if ours and (said.tout or looked):
+                        raise Unsaid("elle lit plus que les lignes de son groupe")
+                    if ours and pivot and pivot["cols"] and name in pivot["rows"] and set(said.refs) - set(pivot["rows"]):
+                        raise Unsaid("elle lit toute la ligne d’un tableau croisé")
+                    if column.get(what, said.text) != said.text:
+                        raise Unsaid("deux cellules de l’original la colorent autrement")
+                except Unsaid as why:
+                    self.notes.append(f"La couleur de « {column['label']} » n’est pas reprise : {why}.")
+                    continue
+                column[what] = said.text
+
     def done(self, pivot: dict | None) -> dict:
         """The block. A table the database can group by itself stays one; the others group their own lines."""
         if self.tout:              # a figure of the whole query reads the lines the filters leave out
@@ -652,6 +696,7 @@ class _Maker:
                 self.filters[at] = {"name": made, "op": "=" if other else f["op"], "value": "Oui" if other else value}
         if not self.row and any(c.get("total") or c.get("head") for c in self.columns):
             self.local = True                      # they read the lines themselves, not the sums of the groups
+        self.colour(pivot)
         block = {"columns": self.columns, "pivot": pivot, "filters": self.filters, "sort": self.sort, "notes": self.notes}
         if not self.row and self.local:
             block["group"] = self.keys
@@ -770,6 +815,7 @@ def _block(tablix, dataset: dict, scope: dict) -> dict:
         if source.startswith("=") and not _hidden(m):
             got = make.cell(source, " ".join(("" if words.startswith("=") else words).split())[:120], make.row, **_format(head))
             sides += [got] if got and got not in sides else []
+            make.boxes += [(head, got)] if got else []
         elif not source and _group_of(m)[1] and (k := make.key(_group_of(m)[1][0])) and not make.row:
             sides += [make.show({"name": k, "agg": "none", "label": make.get(k)["label"]})] if k not in sides else []
     if not sides and crossing and row_keys:             # a cross-table without a heading column: its groups say which line is which
@@ -793,6 +839,8 @@ def _block(tablix, dataset: dict, scope: dict) -> dict:
                 got = make.formula(source, heading(i), False, again=True, **_format(rows[data][i]))
             except Unsaid:
                 got = None
+        if got:
+            make.boxes.append((rows[data][i], got))
         if not got or got in picked:
             continue
         picked.append(got)
@@ -832,6 +880,8 @@ def _block(tablix, dataset: dict, scope: dict) -> dict:
                  and (w := _cell_value(_kid(m, "TablixHeader"))) and not w.startswith("=")), "")
             n = next(n for n, c in enumerate(said[i]) if c.startswith("="))
             got = make.cell(said[i][n], " ".join(words.split())[:120], make.row, **_format(rows[i][n]))
+            if got:
+                make.boxes.append((rows[i][n], got))
             if got and got not in values and got not in sides + col_keys:
                 values.append(got)
         picked = sides + values
@@ -892,7 +942,11 @@ def _block(tablix, dataset: dict, scope: dict) -> dict:
     elif col_keys:
         for k in col_keys:
             make.show({n: v for n, v in make.get(k).items() if n != "hidden"})
-    return make.done(pivot)
+    block = make.done(pivot)
+    dealt = {(what, id(style)) for what, style in make.read}
+    if any((what, id(style)) not in dealt and not _stripe(source) for what, source, style in _rules(tablix)):
+        block["notes"].append("L’original colore aussi un en-tête ou un total : cette couleur n’est pas reprise.")
+    return block
 
 
 _KINDS = {"line": "line", "column": "column", "bar": "bar", "area": "area", "range": None, "scatter": "points", "polar": None}

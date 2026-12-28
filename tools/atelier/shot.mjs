@@ -388,6 +388,40 @@ try {
     } finally { if (!process.argv.includes("--keep")) { await js("window.__d=0;SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); } else console.log("  KEPT", slug); }
     ws.close(); chrome.kill(); process.exit(0);
   }
+  // « couleurs »: coloured cells on the page and in the builder, and a rule written from the lists.
+  if (STEPS === "couleurs") {
+    const { readFileSync } = await import("node:fs");
+    const xml = readFileSync(new URL("./fixtures/couleurs.rdl", import.meta.url), "utf8"), pass = async (what, expr) => console.log(((await js(expr)) ? "  PASS " : "  FAIL ") + what);
+    await go(BASE + "/sharpsight/atelier/rapports/"); await until("document.querySelector('#list tbody tr')", "the reports");
+    await js("SSA.api('published').then(p=>SSA.api('rdl/import',{body:{files:[{path:'Contrôle/Essai couleurs écran.rdl',xml:" + JSON.stringify(xml) + "}],sources:{ESSAI_ECARTS:(p.views||p.published).find(v=>(v.view_id||v.id)==='rapports.v_qualite_region_jour').database_id}}})).then(j=>{window.__s=j.files[0]},e=>{window.__s={status:e.message}})");
+    await until("window.__s", "the import", 30000); const slug = await js("window.__s.slug"); if (!slug) throw new Error("not imported");
+    const all = "document.querySelectorAll('#toc .dot.ok').length===5";
+    const help = "window.__n=c=>parseFloat(c.innerText.replace(/[\\s\\u202f\\u00a0]/g,'').replace(',','.'));window.__b=c=>{const s=c.style.backgroundColor;return s||'none'};window.__own=v=>v<300?'rgb(255, 215, 0)':v>800?'rgb(0, 255, 0)':'none';1";
+    try {
+      await go(BASE + "/sharpsight/atelier/lire/" + slug); await until(all, "the five", 60000); await sleep(500); await js(help);
+      await pass("each reading by its own value", "(r=>r.length===200&&r.every(x=>__b(x.cells[2])===__own(__n(x.cells[2]))))([...document.querySelectorAll('#b0 tbody tr')])");
+      await js("document.querySelector('#b0 [data-more]').click()"); await sleep(400);
+      await pass("and past the first 200 lines", "(r=>r.length===296&&r.every(x=>__b(x.cells[2])===__own(__n(x.cells[2]))))([...document.querySelectorAll('#b0 tbody tr')])");
+      await pass("the total line has no colour", "(r=>r&&[...r.cells].every(c=>__b(c)==='none'))(document.querySelector('#b2 tfoot tr'))");
+      await pass("crossed: each day, the whole week, the towns of the south", "(r=>r.length===8&&r.every(x=>{const c=[...x.cells];return c.slice(1,8).every(d=>__b(d)===__own(__n(d)))&&__b(c[8])===(__n(c[8])<2000?'rgb(255, 199, 206)':'rgb(198, 239, 206)')&&__b(c[0])===(/Agadir|Marrakech/.test(c[0].innerText)?'rgb(135, 206, 235)':'none')}))([...document.querySelectorAll('#b3 tbody tr')])");
+      await pass("one figure per line", "(r=>r.length===2&&[...r[0].cells].slice(1).every(c=>__b(c)===(__n(c)<3300?'rgb(255, 215, 0)':'rgb(0, 255, 0)'))&&[...r[1].cells].slice(1).every(c=>__b(c)===(__n(c)<3300?'rgb(255, 0, 0)':'none')))([...document.querySelectorAll('#b4 tbody tr')])");
+      await js("document.querySelector('#b3').scrollIntoView({block:'start'})"); await sleep(300); await shot("A0-colours", false);
+      await js("document.querySelector('#b0 a.tint').click()"); await until("location.search.includes('tableau=0')&&document.querySelector('table.r tbody tr')", "the builder", 40000); await sleep(900); await js(help);
+      const own = "(r=>r.length>10&&r.every(x=>x.cells[2].style.backgroundColor===''||__b(x.cells[2])===__own(__n(x.cells[2])))&&r.some(x=>__b(x.cells[2])!=='none')&&r.every(x=>__b(x.cells[2])===__own(__n(x.cells[2]))))([...document.querySelectorAll('table.r tbody tr')])";
+      await pass("the builder shows the same", own); await js("document.querySelector('[data-page=\"1\"]').click()"); await sleep(400); await pass("on its second page too", own);
+      await js("[...document.querySelectorAll('[data-col]')].find(b=>/Trafic/.test(b.innerText)).click()"); await sleep(300); await js("document.querySelector('[data-paint]').click()"); await sleep(400);
+      await pass("the SSRS rule is read back into lists", "(c=>c.length===2&&c[0].querySelector('[data-k=val]').value==='300'&&c[1].querySelector('[data-k=op]').value==='>'&&c[0].querySelector('[type=color]').value==='#ffd700')([...document.querySelectorAll('.cond')])");
+      await shot("A1-rules", false);
+      await js("var v=document.querySelectorAll('.cond [data-k=val]')[0];v.value='abc';document.querySelector('[data-kyes]').click()"); await sleep(300);
+      await pass("a value that is no number is said", "/n’est pas un nombre/.test(document.getElementById('k-err').textContent)");
+      await js("var v=document.querySelectorAll('.cond [data-k=val]')[0];v.value='500';var c=document.querySelectorAll('.cond [type=color]')[0];c.value='#ddebf7';document.querySelector('[data-kyes]').click()"); await until("!document.getElementById('dlg').open", "the dialog", 20000); await sleep(1200);
+      await pass("the new rule shows", "[...document.querySelectorAll('table.r tbody tr')].every(x=>{const v=__n(x.cells[2]);return __b(x.cells[2])===(v<500?'rgb(221, 235, 247)':v>800?'rgb(0, 255, 0)':'none')})");
+      await js("var b=document.getElementById('p-bar');b.click()"); await sleep(500); await pass("a comparison bar and a colour on the same cell", "(c=>c&&c.style.getPropertyValue('--w')&&c.style.backgroundColor)([...document.querySelectorAll('table.r td.gauge')].find(c=>c.style.backgroundColor))"); await shot("A2-builder", false);
+      await js("document.getElementById('btn-save').click()"); await until("location.pathname.includes('/lire/')&&" + all, "the report again", 60000); await sleep(400); await js(help);
+      await pass("saved, the page follows", "[...document.querySelectorAll('#b0 tbody tr')].every(x=>{const v=__n(x.cells[2]);return __b(x.cells[2])===(v<500?'rgb(221, 235, 247)':v>800?'rgb(0, 255, 0)':'none')})");
+    } finally { await js("window.__d=0;SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); }
+    ws.close(); chrome.kill(); process.exit(0);
+  }
   // « formes »: a pyramid, and an axis written by its label.
   if (STEPS === "formes") {
     const { readFileSync } = await import("node:fs");

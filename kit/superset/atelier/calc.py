@@ -25,6 +25,7 @@ import decimal
 import math
 import re
 
+from .colours import RULES, Paint, pair
 from .compiler import HARD_MAX_ROWS, IMPORTED_MAX_COLUMNS, MAX_COLUMNS, Refused, is_imported
 
 MAX_FORMULA = 1000
@@ -305,7 +306,7 @@ class _Lines(list):
 
 class _Line(dict):
     """One line. `mine` are the lines it stands for (itself, or its group), `all` the lines of the table."""
-    __slots__ = ("mine", "all", "raw", "at", "read")
+    __slots__ = ("mine", "all", "raw", "at", "read", "wide")
 
 
 # ── reading a formula ────────────────────────────────────────────────────────────────────────────────
@@ -634,6 +635,20 @@ class Table:
                         raise Refused(f"Colonne « {self.said[c['name']]} » : son total lit une colonne absente du tableau.")
                     self.whole.append((c["name"], what, work))
         self.active = self.active or bool(self.whole)
+        # Colours are worked out last, on the lines shown: a rule changes nothing to what is asked, grouped or cut,
+        # and one that cannot be read leaves its column plain.
+        self.rules, self.paint, self.lost, self.beside = [], None, [], []
+        self.why = ""
+        for at, c in enumerate(self.shown):
+            for what in RULES:
+                if c.get(what):
+                    try:
+                        self._rule(at, what, str(c[what]), view, known, pivot, longest, given)
+                    except Refused as exc:
+                        self.lost.append(self.said[c["name"]])
+                        self.why = f"Couleur de « {self.said[c['name']]} » : {exc.message}"
+        self.active = self.active or bool(self.rules or self.lost)
+        self.base = self.base + self.beside
 
         asked, self.filters = self.filters, []
         for f in asked:
@@ -671,10 +686,50 @@ class Table:
             over = set(pivot.get("cols") or []) | set(pivot.get("cols_on") or [])
             wide = (set(pivot.get("rows") or []) | set(pivot.get("side") or [])) - set(self.keys)
             self.wide, self.side_keys = wide if over else set(), [k for k in self.keys if k not in over]
+            self.aside = {n for n, c in enumerate(self.shown) if c["name"] in wide | set(self.side_keys)} if over else set()
         elif self.late or self.tests or self.tops or self.tout:
             # the right first lines are only known once every line is worked out
             self.sort = [s for s in self.sorts if s.get("name") not in made]
             self.limit, self.late = HARD_MAX_ROWS, self.late or bool(self.tests or self.tops or self.tout)
+
+    def _rule(self, at: int, what: str, text: str, view: dict, known: set, pivot, longest: int, given) -> None:
+        """One colour rule, and what it reads that the table does not show: asked beside the figures, never shown."""
+        kinds, alike = {c["name"]: c for c in view.get("columns") or []}, []
+        shows = {c.get("name"): c.get("agg") or "none" for c in self.base}
+        extra = {c["name"]: c for c in self.beside}
+        ours = not self.grouping and any(agg != "none" for agg in shows.values())       # the database groups the lines
+
+        def beside(real: str, agg: str) -> str:
+            if agg not in (kinds.get(real) or {}).get("aggs", ()) or not is_imported(view):
+                raise Refused("Cette couleur lit une valeur que la vue ne donne pas.")
+            name = f"ss_{agg}_{list(kinds).index(real)}"
+            extra.setdefault(name, {"name": name, "of": real, "agg": agg})
+            return f"[{name}]"
+
+        def one(m):
+            how, real = m[1].upper(), m[2].strip()
+            if shows.get(real) == "none" and how in ("PREMIER", "DERNIER", "MINI", "MAXI") or AGG.get(shows.get(real, ""), "") == how != "PREMIER":
+                return f"[{real}]"
+            if how in ("PREMIER", "DERNIER"):          # the first value, when they are all the same: checked on each line
+                alike.append((beside(real, "min")[1:-1], beside(real, "max")[1:-1]))
+                return f"[{alike[-1][0]}]"
+            return beside(real, next(a for a, f in AGG.items() if f == how))
+        if ours:
+            text = re.sub(r"\b(\w+)\(\[([^\]\[]+)\]\)", lambda m: one(m) if m[1].upper() in OVER else m[0], text)
+        reader = _Reader(text, True, longest + 1000, given)
+        work, refs = reader.whole(), set(reader.refs)
+        if ours and reader.over and not reader.tout:
+            raise Refused("Cette couleur additionne ce que la base a déjà regroupé.")
+        crossed = pivot if isinstance(pivot, dict) and pivot.get("cols") else {}
+        lines = set(crossed.get("rows") or []) | set(crossed.get("side") or [])
+        if ours and self.shown[at]["name"] in lines and not refs <= lines:
+            raise Refused("Cette couleur lit toute la ligne d’un tableau croisé.")
+        for real in refs - known - set(extra):
+            if ours or real not in kinds or not is_imported(view):
+                raise Refused("Cette couleur lit une colonne absente du tableau.")
+            extra[real] = {"name": real, "agg": "none"}
+        self.beside = list(extra.values())
+        self.rules.append((at, what, work, reader.tout or (not ours and bool(reader.over - {"PREMIER"})), alike))
 
     def _over(self, f: dict, test, top, known: set, pivot):
         """A filter on whole groups: `over` names the columns that make them."""
@@ -738,7 +793,7 @@ class Table:
                     line[name] = line.raw[name] = OVER[AGG[agg]]([r[name] for r in mine])
             return self._work_out(line, self.lined)
 
-        columns, whole = [c for c in self.columns if not worked(c)], lines
+        columns, whole = [c for c in self.columns if not worked(c)] + self.beside, lines
         for name, keys, test, top, across in self.groups_kept:
             groups = {k: (mine, stand_for(mine, columns)) for k, mine in gather(lines, keys).items()}
             good = (lambda r, keep=self._edge([g[1][name] for g in groups.values()], *top): keep(r[name])) if top else test
@@ -747,10 +802,10 @@ class Table:
             if not across:            # a filter on the headings leaves the fixed columns alone
                 whole = [r for r in whole if id(r) in kept]
         out = [stand_for(mine, columns) for mine in gather(lines, self.keys).values()]
-        if self.wide:
+        if self.wide or (self.aside and self.rules):
             sides = {k: stand_for(mine, columns) for k, mine in gather(whole, self.side_keys).items()}
             for r in out:
-                w = sides[tuple(r[k] for k in self.side_keys)]
+                w = r.wide = sides[tuple(r[k] for k in self.side_keys)]
                 for name in self.wide & set(r):
                     r[name] = w[name]
                     if name in w.raw:
@@ -809,6 +864,7 @@ class Table:
                     if name in self.lined:
                         line[name] = work(line)
             out.append([line.raw[n] if n in line.raw else self._said(line[n], dated) for n in shown])
+        self.paint = self._painted(lines, truncated)
         if totals and not own:
             line, had = _plain_line({n: _value(v) for n, v in zip(names, totals)}), dict(zip(names, totals))
             line.all, line.at, line.read = line.mine, None, None
@@ -820,6 +876,25 @@ class Table:
                     line[n] = None
             totals = [had[n] if n in had else line[n] for n in shown]
         return out, totals, truncated
+
+    def _painted(self, lines: list, truncated: bool) -> Paint | None:
+        """The colours of the lines shown. A sum over lines that were cut would paint the wrong one: no colour then."""
+        lost, columns = list(self.lost), {}
+        for at, what, work, over, alike in self.rules:
+            if (over and truncated) or any(line[a] != line[b] for a, b in alike for line in lines):
+                lost.append(self.said[self.shown[at]["name"]])
+                continue
+            cells = columns.setdefault(at, {})
+            for line in lines:
+                on = line
+                if self.grouping and at in self.aside:            # a fixed column is coloured by its whole line
+                    on = line.wide
+                    on.at, on.read = line.at, line.read
+                line.mine.memo = on.mine.memo = None
+                cells.setdefault(line.at, {})[what] = work(on)
+        paint = Paint({at: [pair(c.get("fill"), c.get("ink")) for c in cells.values()] for at, cells in columns.items()},
+                      list(dict.fromkeys(lost)))
+        return paint if paint.cols or paint.lost else None
 
     @staticmethod
     def _said(v, dated: bool):

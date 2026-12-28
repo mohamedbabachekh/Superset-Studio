@@ -102,23 +102,28 @@
       var ck=p.cols.map(function(c){return r[at[c]];}),cs=JSON.stringify([ck,(p.cols_on||[]).map(function(c){return r[at[c]];})]);
       if(!seen[cs]){seen[cs]=1;cols.push({k:cs,v:ck,by:sorts.map(function(s){return r[at[s.name]];})});}
       var rk=p.rows.map(function(c){return r[at[c]];}),rs=JSON.stringify([rk,(p.rows_on||[]).map(function(c){return r[at[c]];})])+(p.stack&&!p.cols.length?n:'');
-      if(!by[rs]){by[rs]={head:rk,cell:{},end:side.map(function(c){return r[at[c]];})};lines.push(by[rs]);}
-      if(!by[rs].cell[cs])by[rs].cell[cs]=p.values.map(function(c){return r[at[c]];});
+      if(!by[rs]){by[rs]={n:n,at:{},head:rk,cell:{},end:side.map(function(c){return r[at[c]];})};lines.push(by[rs]);}
+      if(!by[rs].cell[cs]){by[rs].cell[cs]=p.values.map(function(c){return r[at[c]];});by[rs].at[cs]=n;}
     });
     cols.sort(function(a,c){var n,d;
       for(n=0;n<sorts.length;n++){d=rank(a.by[n],c.by[n])*(sorts[n].dir==='desc'?-1:1);if(d)return d;}
       for(n=0;n<a.v.length;n++){d=rank(a.v[n],c.v[n]);if(d)return d;}return 0;});
-    var heads=p.rows.map(function(c){return lab[c];}),src=p.rows.map(function(c){return at[c];}),rows=[];
+    var heads=p.rows.map(function(c){return lab[c];}),src=p.rows.map(function(c){return at[c];}),rows=[],came=[];
+    // `came`: which line of the answer each cell shows, and which of its columns. Its colour is found there.
     function over(c){return c.v.map(function(x){return show(x);}).join(' · ');}
     if(p.stack){
       heads.push('Indicateur');cols.forEach(function(c){heads.push(over(c)||p.head||'Valeur');});src=[];
       lines.forEach(function(l){p.values.forEach(function(v,n){src.push(at[v]);
+        came.push(p.rows.map(function(c){return [l.n,at[c]];}).concat([null],cols.map(function(c){return c.k in l.at?[l.at[c.k],at[v]]:null;})));
         rows.push(l.head.concat([lab[v]],cols.map(function(c){var x=l.cell[c.k];return x?x[n]:null;})));});});
-      return {heads:heads,rows:rows,src:src,stack:true};
+      return {heads:heads,rows:rows,src:src,came:came,stack:true};
     }
     cols.forEach(function(c){p.values.forEach(function(v){heads.push(over(c)+(p.values.length>1?' · '+lab[v]:''));src.push(at[v]);});});
     side.forEach(function(c){heads.push(lab[c]);src.push(at[c]);});
-    return {heads:heads,src:src,rows:lines.map(function(l){var out=l.head.slice();
+    lines.forEach(function(l){var out=p.rows.map(function(c){return [l.n,at[c]];});
+      cols.forEach(function(c){p.values.forEach(function(v){out.push(c.k in l.at?[l.at[c.k],at[v]]:null);});});
+      came.push(out.concat(side.map(function(c){return [l.n,at[c]];})));});
+    return {heads:heads,src:src,came:came,rows:lines.map(function(l){var out=l.head.slice();
       cols.forEach(function(c){var v=l.cell[c.k];p.values.forEach(function(_,n){out.push(v?v[n]:null);});});return out.concat(l.end);})};
   }
   function title(c,j){return j.heads&&j.heads[c.name]||c.label||c.name;}
@@ -143,12 +148,13 @@
     // one column, one number of decimals
     var dec=num.map(function(is,n){return is&&t.rows.some(function(r){return typeof r[n]==='number'&&!Number.isInteger(r[n]);})?2:0;});
     var left=t.rows.length-g.shown;
-    function cell(v,n,l){return '<td'+(num[n]?' class="num"':'')+'>'+esc(typeof v==='number'?figure(v,C[t.stack?t.src[l]:t.src[n]]||{},dec[n]):show(v))+'</td>';}
+    function cell(v,n,l,total){var from=total?null:t.came?t.came[l][n]:[l,n],w=from?S.worn(j.paint,from[0],from[1]):'';
+      return '<td'+(num[n]?' class="num"':'')+(w?' style="'+w+'"':'')+'>'+esc(typeof v==='number'?figure(v,C[t.stack?t.src[l]:t.src[n]]||{},dec[n]):show(v))+'</td>';}
     body(i).innerHTML='<table class="l"><thead><tr>'+t.heads.map(function(h,n){return '<th'+(num[n]?' class="num"':'')+'>'+esc(h)+'</th>';}).join('')
       +'</tr></thead><tbody>'+t.rows.slice(0,g.shown).map(function(r,l){return '<tr>'+r.map(function(v,n){return cell(v,n,l);}).join('')+'</tr>';}).join('')+'</tbody>'
-      +(j.totals&&!b.pivot?'<tfoot><tr>'+j.totals.map(function(v,n){return v==null&&!n?'<td>Total</td>':cell(v,n,0);}).join('')+'</tr></tfoot>':'')+'</table>'
+      +(j.totals&&!b.pivot?'<tfoot><tr>'+j.totals.map(function(v,n){return v==null&&!n?'<td>Total</td>':cell(v,n,0,true);}).join('')+'</tr></tfoot>':'')+'</table>'
       +(left>0?'<div class="msg"><button class="b small" data-more="'+i+'">Afficher '+S.fmt(Math.min(left,PAGE))+' lignes de plus</button> sur '+S.fmt(left)+' restantes</div>':'')
-      +(j.truncated?'<div class="msg">Limité aux '+S.fmt(j.rows.length)+' premières lignes.</div>':'');
+      +(j.truncated?'<div class="msg">Limité aux '+S.fmt(j.rows.length)+' premières lignes.</div>':'')+S.plain(j.paint);
   }
 
   // ── what the report asks ──

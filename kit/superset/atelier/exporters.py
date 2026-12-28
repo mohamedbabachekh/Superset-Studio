@@ -101,8 +101,21 @@ def _provenance(view: dict, columns: list, filters: list, catalog: dict,
     ]
 
 
+def _wardrobe(book, line: dict):
+    """The formats of coloured cells, each made once: a workbook has a limit on how many it holds."""
+    made: dict = {}
+
+    def wear(look: dict, worn):
+        key = (tuple(sorted(look.items())), worn)
+        if key not in made:
+            fill, ink = worn
+            made[key] = book.add_format({**line, **look, **({"bg_color": fill} if fill else {}), **({"font_color": ink} if ink else {})})
+        return made[key]
+    return wear
+
+
 def to_xlsx(view: dict, columns: list, rows: list, totals: list | None,
-            filters: list, who: str, truncated: bool, cap: int) -> io.BytesIO:
+            filters: list, who: str, truncated: bool, cap: int, paint=None) -> io.BytesIO:
     import xlsxwriter
 
     catalog = {c["name"]: c for c in view.get("columns", [])}
@@ -133,6 +146,7 @@ def to_xlsx(view: dict, columns: list, rows: list, totals: list | None,
     ptot_f = {d: book.add_format({"num_format": fmt, "bold": True, "top": 2, "top_color": "#0972BC"})
               for d, fmt in _PCT_FORMAT.items()}
     tot_label = book.add_format({"bold": True, "top": 2, "top_color": "#0972BC"})
+    wear = _wardrobe(book, {"border": 1, "border_color": "#E3E8EE"})
 
     sheet = book.add_worksheet("Données")
     sheet.freeze_panes(1, 0)
@@ -150,15 +164,18 @@ def to_xlsx(view: dict, columns: list, rows: list, totals: list | None,
     for r, row in enumerate(rows, start=1):
         for c, value in enumerate(row):
             _col, _agg, numeric, dec = specs[c]
+            worn = paint.at(r - 1, c) if paint else None
             if value is None:
-                sheet.write_blank(r, c, None, text_f)
+                sheet.write_blank(r, c, None, wear({}, worn) if worn else text_f)
             elif numeric and isinstance(value, (int, float)):
-                sheet.write_number(r, c, value, (pct_f if columns[c].get("pct") else num_f)[dec])
+                sheet.write_number(r, c, value, wear({"num_format": (_PCT_FORMAT if columns[c].get("pct") else _NUM_FORMAT)[dec]}, worn)
+                                   if worn else (pct_f if columns[c].get("pct") else num_f)[dec])
             elif _col.get("type") == "date" and _DAY.match(str(value)):
                 # A real date, so Excel can sort it and group it by month.
-                sheet.write_datetime(r, c, dt.datetime.fromisoformat(str(value)[:10]), date_f)
+                sheet.write_datetime(r, c, dt.datetime.fromisoformat(str(value)[:10]),
+                                     wear({"num_format": "dd/mm/yyyy", "align": "left"}, worn) if worn else date_f)
             else:
-                sheet.write_string(r, c, str(value), text_f)
+                sheet.write_string(r, c, str(value), wear({}, worn) if worn else text_f)
 
     if rows:
         sheet.autofilter(0, 0, len(rows), max(0, len(columns) - 1))
@@ -209,40 +226,47 @@ def _said(value) -> str:
     return value.strftime("%d/%m/%Y") if isinstance(value, dt.date) else "" if value is None else str(value)
 
 
-def _stacked(at: dict, label: dict, rows: list, pivot: dict) -> tuple[list, list, list]:
+def _stacked(at: dict, label: dict, rows: list, pivot: dict) -> tuple:
     """One figure per line, its name in front. Here `source` is per line: each has its own way of being written."""
     heads, lines = {}, {}
     for n, r in enumerate(rows):
         over = tuple(r[at[c]] for c in pivot["cols"])
         heads.setdefault(over, None)
         start = tuple(r[at[c]] for c in pivot["rows"])
-        lines.setdefault(start if pivot["cols"] else (n, start), (start, {}))[1].setdefault(over, r)
+        lines.setdefault(start if pivot["cols"] else (n, start), (start, {}, n))[1].setdefault(over, (r, n))
     over = sorted(heads, key=lambda k: [_order(v) for v in k])
     titles = [label[c] for c in pivot["rows"]] + ["Indicateur"] + [
         " · ".join(map(_said, k)) or pivot.get("head") or "Valeur" for k in over]
-    out, source = [], []
-    for start, cells in lines.values():
+    out, source, came = [], [], []
+    for start, cells, first in lines.values():
         for v in pivot["values"]:
-            out.append([*start, label[v], *[cells[k][at[v]] if k in cells else None for k in over]])
+            out.append([*start, label[v], *[cells[k][0][at[v]] if k in cells else None for k in over]])
+            came.append([*[(first, at[c]) for c in pivot["rows"]], None, *[(cells[k][1], at[v]) if k in cells else None for k in over]])
             source.append(at[v])
-    return titles, out, source
+    return titles, out, source, came
 
 
 def cross(columns: list, rows: list, pivot: dict) -> tuple[list, list, list]:
     """A cross-table laid out as the page lays it out (atelier_lire.html, `cross`): the headings, the lines,
     and which column each heading comes from."""
+    return _crossed(columns, rows, pivot)[:3]
+
+
+def _crossed(columns: list, rows: list, pivot: dict) -> tuple:
+    """`cross`, and for each cell the line and the column of the answer it shows: its colour is found there."""
     at = {c["name"]: i for i, c in enumerate(columns)}
     label = {c["name"]: c.get("label") or c["name"] for c in columns}
     if pivot.get("stack"):
         return _stacked(at, label, rows, pivot)
     side, by = pivot.get("side") or [], pivot.get("by") or []
-    heads, lines, ends = {}, {}, {}
-    for r in rows:
+    heads, lines, ends, froms = {}, {}, {}, {}
+    for n, r in enumerate(rows):
         over = tuple(r[at[c]] for c in pivot["cols"] + (pivot.get("cols_on") or []))
         start = tuple(r[at[c]] for c in pivot["rows"] + (pivot.get("rows_on") or []))
         heads.setdefault(over, [r[at[s["name"]]] for s in by])
         ends.setdefault(start, [r[at[c]] for c in side])
         lines.setdefault(start, {}).setdefault(over, [r[at[c]] for c in pivot["values"]])
+        froms.setdefault(start, (n, {}))[1].setdefault(over, n)
     over = sorted(heads, key=lambda k: [_order(v) for v in k])
     for n in reversed(range(len(by))):
         over.sort(key=lambda k: _order(heads[k][n]), reverse=by[n].get("dir") == "desc")
@@ -251,8 +275,10 @@ def cross(columns: list, rows: list, pivot: dict) -> tuple[list, list, list]:
         " · ".join(map(_said, k[:len(pivot["cols"])])) + (f" · {label[v]}" if many else "") for k in over for v in pivot["values"]] + [label[c] for c in side]
     source = [at[c] for c in pivot["rows"]] + [at[v] for _k in over for v in pivot["values"]] + [at[c] for c in side]
     gap = [None] * len(pivot["values"])
+    came = [[(first, at[c]) for c in pivot["rows"]] + [(on[k], at[v]) if k in on else None for k in over for v in pivot["values"]]
+            + [(first, at[c]) for c in side] for first, on in froms.values()]
     return titles, [list(start[:len(pivot["rows"])]) + [v for k in over for v in cells.get(k, gap)] + ends[start]
-                    for start, cells in lines.items()], source
+                    for start, cells in lines.items()], source, came
 
 
 def _sheet_name(title: str, taken: set) -> str:
@@ -289,6 +315,7 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
     bold, link = book.add_format({"bold": True}), book.add_format({**line, "font_color": "#0972BC", "underline": 1, "valign": "top"})
     warn = book.add_format({**line, "bold": True, "font_color": "#B42318", "text_wrap": True, "valign": "top"})
 
+    wear = _wardrobe(book, dict(line))
     first, taken = book.add_worksheet("Sommaire"), {"sommaire"}
     first.set_column(0, 0, 46), first.set_column(1, 1, 12), first.set_column(2, 2, 24), first.set_column(3, 3, 70)
     first.write_string(0, 0, report["name"], book.add_format({"bold": True, "font_size": 14}))
@@ -321,8 +348,9 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
                                             else "Complet." if t["rows"] else "Aucune ligne."]
                                            + [str(n) for n in t.get("notes") or []]), warn if cut else wrap)
         titles, rows, source = [c.get("label") or c["name"] for c in t["columns"]], t["rows"], range(len(t["columns"]))
+        paint, came = t.get("paint"), None
         if t.get("pivot"):
-            titles, rows, source = cross(t["columns"], rows, t["pivot"])
+            titles, rows, source, came = _crossed(t["columns"], rows, t["pivot"])
         elif t.get("totals"):
             line = list(t["totals"])
             if line and line[0] is None:
@@ -341,20 +369,24 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
             sheet.write_string(0, c, title, head_num if nums else head)
             sheet.set_column(c, c, max(12, min(40, len(title) + 4, 60)))
             for r, v in enumerate(vals, start=1):
+                at_cell = (came[r - 1][c] if came else (r - 1, c)) if paint else None
+                worn = paint.at(*at_cell) if at_cell else None            # the « Total » line has none
                 if v is None:
-                    sheet.write_blank(r, c, None, cell)
+                    sheet.write_blank(r, c, None, wear({}, worn) if worn else cell)
                 elif isinstance(v, bool):
-                    sheet.write_boolean(r, c, v, cell)
+                    sheet.write_boolean(r, c, v, wear({}, worn) if worn else cell)
                 elif isinstance(v, (int, float)):
                     own = t["columns"][source[r - 1]] if stacked and r <= len(source) else {}
-                    sheet.write_number(r, c, v, (pct if own.get("pct") else num)[max(0, min(own["dec"], 4))]
-                                       if own.get("dec") is not None else dec)
+                    kind = pct if own.get("pct") else num
+                    look = kind[max(0, min(own["dec"], 4))] if own.get("dec") is not None else dec
+                    sheet.write_number(r, c, v, wear({"num_format": look.num_format}, worn) if worn else look)
                 elif isinstance(v, dt.datetime):
-                    sheet.write_datetime(r, c, v, day if v.time() == dt.time() else hour)
+                    look = day if v.time() == dt.time() else hour
+                    sheet.write_datetime(r, c, v, wear({"num_format": look.num_format, "align": "left"}, worn) if worn else look)
                 elif isinstance(v, dt.date):
-                    sheet.write_datetime(r, c, v, day)
+                    sheet.write_datetime(r, c, v, wear({"num_format": day.num_format, "align": "left"}, worn) if worn else day)
                 else:
-                    sheet.write_string(r, c, str(v)[:32767], cell)
+                    sheet.write_string(r, c, str(v)[:32767], wear({}, worn) if worn else cell)
         if rows:
             sheet.autofilter(0, 0, len(rows), max(0, min(len(titles), 16384) - 1))
             if t.get("chart"):
@@ -409,7 +441,7 @@ def _safe_cell(value) -> str:
 
 
 def to_csv(view: dict, columns: list, rows: list, totals: list | None,
-           filters: list, who: str, truncated: bool, cap: int) -> io.BytesIO:
+           filters: list, who: str, truncated: bool, cap: int, paint=None) -> io.BytesIO:     # a CSV has no colours
     """UTF-8 with a byte-order mark and `;` between fields.
 
     Not a preference: this platform runs in French, and French Excel reads `,` as the decimal separator,

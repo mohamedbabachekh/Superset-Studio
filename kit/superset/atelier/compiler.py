@@ -394,12 +394,13 @@ def compile_query(view: dict, engine, columns: list, filters: list, sort=None, l
     select, group, seen = [], [], set()
     measures, dimensions = [], []
     for idx, item in enumerate(columns):
-        name = item.get("name")
+        # `of`: a second figure of a column that is already there, under a name of its own (what a colour reads)
+        name, said = item.get("of") or item.get("name"), item.get("name")
         if name not in catalog:
             raise Refused(f"La colonne « {name} » n’est pas publiée dans cette vue.")
-        if name in seen:
+        if said in seen:
             raise Refused(f"La colonne « {name} » est choisie deux fois.")
-        seen.add(name)
+        seen.add(said)
         q = sources.quote(engine, name)
         agg = item.get("agg") or "none"
         if agg == "none":
@@ -414,7 +415,7 @@ def compile_query(view: dict, engine, columns: list, filters: list, sort=None, l
                     f"Le calcul « {agg} » n’est pas proposé pour « {name} » (proposés : {offered})."
                 )
             expr = f"count(distinct {q})" if agg == "count_distinct" else f"{agg}({q})"
-            select.append(f"{expr} as {q}")
+            select.append(f"{expr} as {sources.quote(engine, said)}")
             measures.append((idx, name, agg))
 
     # Text and date columns alone are asked for as a list of values ("which regions?"), so they are grouped

@@ -126,6 +126,9 @@ class _Vb:
     def compared(self):
         left = self.joined()
         while True:
+            if self.word("like"):
+                left = self.alike(left)
+                continue
             sign = self.op("=", "<>", "<", "<=", ">", ">=")
             if not sign:
                 if self.word("is"):
@@ -140,6 +143,19 @@ class _Vb:
                 return left
             self.zero = True
             left = (f"{self.tie(left, JOIN)} {sign} {self.tie(self.joined(), JOIN)}", 1)
+
+    def alike(self, left):
+        """`x Like "abc*"`: starts, ends with, or contains. The other signs of a pattern have no equivalent."""
+        k, v = self.kind()
+        m = re.fullmatch(r'"(\*?)([^*?#\["]+)(\*?)"', v) if k == "text" else None
+        if not m:
+            raise Unsaid("« Like » avec ce modèle n’a pas d’équivalent")
+        self.at += 1
+        if m[1] and m[3]:
+            return f'TROUVER("{m[2]}"; {left[0]}) > 0', 1
+        if m[1] or m[3]:
+            return f'{"DROITE" if m[1] else "GAUCHE"}({left[0]}; {len(m[2])}) = "{m[2]}"', 1
+        return f'{self.tie(left, JOIN)} = "{m[2]}"', 1
 
     def joined(self):
         left = self.added()

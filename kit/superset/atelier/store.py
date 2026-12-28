@@ -620,7 +620,7 @@ def _doc_column(c: dict) -> dict:
         out["lookup"] = c["lookup"]
     else:
         out["agg"] = c.get("agg") or "none"
-    for key in ("total", "head"):
+    for key in ("total", "head", "fill", "ink"):           # `fill` and `ink`: its colour rules
         if c.get(key):
             out[key] = c[key]
     if c.get("dec") is not None:
@@ -648,7 +648,7 @@ def _read_column(c: dict) -> dict:
         if isinstance(c["lookup"].get("filters"), list) and c["lookup"]["filters"]:
             out["lookup"]["filters"] = _plain([{k: f.get(k) for k in ("name", "op", "value")} for f in c["lookup"]["filters"]
                                                if isinstance(f, dict) and f.get("name")])
-    for key in ("total", "head"):
+    for key in ("total", "head", "fill", "ink"):
         if c.get(key):
             out[key] = str(c[key])
     if isinstance(c.get("decimals"), int):

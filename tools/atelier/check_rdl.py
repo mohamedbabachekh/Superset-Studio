@@ -47,9 +47,10 @@ def esc(s):
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def box(value, form=""):
-    style = f"<Style><Format>{form}</Format></Style>" if form else ""
-    return f"<CellContents><Textbox Name='x'><Paragraphs><Paragraph><TextRuns><TextRun><Value>{esc(value)}</Value>{style}</TextRun></TextRuns></Paragraph></Paragraphs></Textbox></CellContents>"
+def box(value, form="", fill="", ink=""):
+    style = f"<Style><Format>{form}</Format><Color>{esc(ink)}</Color></Style>" if form or ink else ""
+    back = f"<Style><Border><Color>=Nothing</Color></Border><BackgroundColor>{esc(fill)}</BackgroundColor></Style>" if fill else ""
+    return f"<CellContents><Textbox Name='x'><Paragraphs><Paragraph><TextRuns><TextRun><Value>{esc(value)}</Value>{style}</TextRun></TextRuns></Paragraph></Paragraphs>{back}</Textbox></CellContents>"
 
 
 def member(head=None, on=None, sort="", filters="", inner="", detail=False):
@@ -57,7 +58,7 @@ def member(head=None, on=None, sort="", filters="", inner="", detail=False):
     if on is not None or detail:
         ge = f"<GroupExpressions><GroupExpression>{esc(on)}</GroupExpression></GroupExpressions>" if on else ""
         g = f"<Group Name='g{abs(hash(on)) % 999}'>{ge}{filters}</Group>"
-    h = f"<TablixHeader><Size>1cm</Size>{box(head)}</TablixHeader>" if head is not None else ""
+    h = f"<TablixHeader><Size>1cm</Size>{box(*(head if isinstance(head, tuple) else (head,)))}</TablixHeader>" if head is not None else ""
     return f"<TablixMember>{g}{sort}{h}{'<TablixMembers>' + inner + '</TablixMembers>' if inner else ''}</TablixMember>"
 
 
@@ -112,7 +113,7 @@ def show(item, view=(NAMES, "select * from t"), code=""):
     heads = [c.get("label") for c in t.shown]
     if b["pivot"]:
         heads, rows, _s = exporters.cross(t.shown, rows, b["pivot"])
-    b.update(heads=heads, rows=rows, totals=totals, said=t.heads)
+    b.update(heads=heads, rows=rows, totals=totals, said=t.heads, table=t, paint=t.paint)
     return b
 
 
@@ -251,5 +252,62 @@ try:
     ok("a sum over cut lines is refused", False)
 except Refused as exc:
     ok("a sum over cut lines is refused", "plus de 10000" in exc.message, exc.message)
+
+# ── colours ──
+GOLD, LIME, RED, DARK = "#ffd700", "#00ff00", "#ff0000", "#1b2733"
+
+
+def fills(b, col):
+    """What each line shows first, and the colour of its cell under heading `col`."""
+    at = [c.get("label") for c in b["table"].shown].index(col)
+    return [(r[0], (b["paint"].at(n, at) if b["paint"] else None) or None) for n, r in enumerate(b["rows"])]
+
+
+RATE = '=IIf(Fields!rate.Value < 60, "Gold", IIf(Fields!rate.Value > 95, "Lime", "Transparent"))'
+b = show(tablix([["Ville", "Taux"], [f("city"), (f("rate"), "", RATE)]], STATIC + member(detail=True), STATIC * 2))
+ok("a background that follows its value; nothing counts for 0, as in SSRS", [x[1] and x[1][0] for x in fills(b, "Taux")] ==
+   [None, LIME, GOLD, GOLD, None, GOLD, None] and not b["notes"] and len(b["columns"]) == 2, fills(b, "Taux"))
+ok("the text on it can be read", all(x[1] is None or x[1][1] == DARK for x in fills(b, "Taux")), fills(b, "Taux"))
+
+b = show(tablix([["Ville", "Taux"], [f("city"), (f("rate"), "", '=IIf(Fields!prev.Value = 50, "#F00", "White")', '=IIf(Fields!zone.Value Like "Su*", "Navy", "Black")')]],
+                STATIC + member(detail=True), STATIC * 2))
+ok("a rule on columns the table does not show: read beside, not added", [x[1] for x in fills(b, "Taux")] ==
+   [None, None, None, (RED, "#000000"), (None, "#000080"), (None, "#000080"), (RED, "#000080")] and len(b["columns"]) == 2, fills(b, "Taux"))
+ok("and the lines keep their two cells", all(len(r) == 2 for r in b["rows"]), b["rows"])
+
+SUM, AVG = "=Sum(Fields!rate.Value)", '=IIf(Avg(Fields!rate.Value) < 65, "Red", "None")'
+b = show(tablix([["Ville", "Total"], [f("city"), (SUM, "", AVG)]], STATIC + member(None, f("city")), STATIC * 2))
+ok("a table the database groups stays one", "group" not in b and b["columns"][1]["agg"] == "sum", b["columns"])
+ok("the colour of an average over a sum", dict((c, x and x[0]) for c, x in fills(b, "Total")) == {"Casa": None, "Rabat": RED, "Agadir": None, "Fes": RED}, fills(b, "Total"))
+FIRST = '=IIf(Fields!prev.Value < 60, "Red", "None")'
+b = show(tablix([["Ville", "Jour", "Total"], [f("city"), f("day"), (SUM, "", FIRST)]], STATIC + member(None, f("city"), inner=member(None, f("day"))), STATIC * 3))
+ok("« the first value » when there is only one", "group" not in b and [x and x[0] for _c, x in fills(b, "Total")].count(RED) == 3 and not b["paint"].lost, fills(b, "Total"))
+b = show(tablix([["Ville", "Total"], [f("city"), (SUM, "", FIRST)]], STATIC + member(None, f("city")), STATIC * 2))
+ok("and no colour at all when there are several", b["paint"].lost == ["Total"] and not b["paint"].cols and len(b["rows"]) == 4, b["paint"].doc())
+
+b = show(tablix([[(SUM, "", '=IIf(Sum(Fields!rate.Value) < 60, "Gold", "Lime")'), (SUM, "", '=IIf(Sum(Fields!rate.Value) < 100, "Red", "None")')]],
+                member((f("city"), "", '=IIf(Fields!zone.Value = "Sud", "Gold", "None")'), f("city")), member("Jour", f("day")) + STATIC, corner=["Ville"]))
+t = b["table"]
+seen = {t.shown[at]["label"]: {b["paint"].pairs[n][0] for n in cells if n is not None} for at, cells in b["paint"].cols.items()}
+ok("a crossed table: the figures, the heading and the fixed column each by their own rule", set().union(*seen.values()) == {GOLD, LIME, RED} and not b["paint"].lost, seen)
+
+b = show(tablix([["Ville", "Taux"], [(f("city"), "", '=IIf(RowNumber(Nothing) Mod 2 = 0, "#EEEEEE", "White")'), f("rate")]], STATIC + member(detail=True), STATIC * 2))
+ok("one line in two is left to the table's own style, without a note", b["paint"] is None and not b["notes"], b["notes"])
+b = show(tablix([[("Ville", "", '=IIf(Fields!rn.Value = 1, "Red", "None")'), "Taux"], [f("city"), f("rate")]], STATIC + member(detail=True), STATIC * 2))
+ok("a coloured heading is said not to be carried", b["paint"] is None and any("couleur" in n for n in b["notes"]), b["notes"])
+b = show(tablix([["Ville", "Taux"], [f("city"), (f("rate"), "", '=Code.Shade(1)')]], STATIC + member(detail=True), STATIC * 2))
+ok("so is a rule no formula says", any(n.startswith("La couleur de « Taux »") for n in b["notes"]), b["notes"])
+
+from atelier.colours import colour, pair  # noqa: E402
+ok("only a colour gets out", [colour(x) for x in ("Gold", " #Fff ", "red;background:url(x)", "url(x)", "#12345", 5, None, "None")] == [GOLD, "#ffffff"] + [None] * 6)
+ok("white text on yellow becomes readable", pair("Yellow", "White") == ("#ffff00", DARK) and pair("Navy", None) == ("#000080", "#ffffff"))
+c = {"name": "rate", "agg": "none", "label": "Taux", "fill": 'SI([rate] < 60; "Gold")', "ink": '"Red"'}
+ok("a file keeps the rules", store._read_column(store._doc_column(c)) == c, store._read_column(store._doc_column(c)))
+view = {"view_id": "rdl.q_x", "columns": [{"name": "a", "type": "number", "aggs": ["sum"]}], "max_rows": 10000}
+t = calc.Table(view, [{"name": "a", "fill": 'SI([a] < MOYENNE([a]; TOUT); "Red")'}])
+t.finish([[1], [5]], None, True)
+ok("a colour that reads every line has none once lines were cut", t.paint.lost == ["a"] and not t.paint.cols)
+t = calc.Table(view, [{"name": "a", "fill": "SI([gone] < 5; \"Red\")"}])
+ok("a broken rule leaves the table standing", t.finish([[1]])[0] == [[1]] and t.paint.lost == ["a"] and "Couleur de" in t.why)
 print("ALL PASS" if not bad else f"{bad} FAILED")
 sys.exit(bool(bad))

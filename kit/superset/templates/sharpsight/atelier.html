@@ -241,6 +241,7 @@
       +'<label class="chk"><input type="checkbox" id="p-bar"'+(c.bar?' checked':'')+'>Barres de comparaison</label>';
     if(c.formula)h+='<label class="chk"><input type="checkbox" id="p-zero"'+(c.zero?' checked':'')+'>Une case vide compte pour 0</label>';
     h+='<label class="chk"><input type="checkbox" id="p-hide"'+(c.hidden?' checked':'')+'>Masquer dans le tableau (elle sert encore aux calculs, aux filtres et au tri)</label>';
+    if(!c.hidden)h+='<div><span class="lab">Couleurs</span>'+swatches(c)+'<button class="b" data-paint="'+st.sel+'">'+ic('cog')+(c.fill||c.ink?'Modifier les couleurs':'Colorer selon une valeur')+'</button></div>';
     h+='<div><span class="lab">Position</span><div class="duo"><button class="b" data-move="-1"'+(st.sel===0?' disabled':'')+'>'+ic('left')+'Gauche</button>'
       +'<button class="b" data-move="1"'+(st.sel===st.cols.length-1?' disabled':'')+'>Droite'+ic('right')+'</button></div></div>'
       +'<button class="b ghost red" data-del="'+st.sel+'">'+ic('bin')+'Retirer du rapport</button></div>';
@@ -291,6 +292,81 @@
         .catch(function(x){yes.disabled=false;wrong(x.message,f);});
     }
     d.addEventListener('click',click);d.addEventListener('cancel',end);d.showModal();(was?f:nm).focus();
+  }
+
+  // ── colour rules ──
+  // A rule is a formula that answers a colour. Conditions chosen from lists are written as one, and one that has
+  // that shape is read back into lists; any other is shown as it is written.
+  var SIGNS=['<','<=','>','>=','=','<>'],SOFT=['#ffc7ce','#ffeb9c','#c6efce','#fcd5b4','#ddebf7','#e5e7eb'];
+  function hex(c){var x=document.createElement('canvas').getContext('2d');x.fillStyle='#010203';x.fillStyle=c;return x.fillStyle==='#010203'||x.fillStyle.charAt(0)!=='#'?null:x.fillStyle;}
+  function rules(f){
+    var out=[],m,re=/^SI\((ET\(NON\(VIDE\(\[([^\[\]]+)\]\)\); )?\[([^\[\]]+)\] (<=|>=|<>|<|>|=) (-?\d+(?:[.,]\d+)?|"[^"]*")(\))?; "([^"]*)"(?:; ([\s\S]*))?\)$/;
+    while(f){
+      m=re.exec(f);
+      if(!m||!!m[1]!==!!m[6]||m[1]&&m[2]!==m[3]||!hex(m[7]))return null;
+      out.push({col:m[3],op:m[4],val:m[5].charAt(0)==='"'?m[5].slice(1,-1):m[5].replace('.',','),text:m[5].charAt(0)==='"',color:hex(m[7]),full:!m[1]});
+      f=m[8];if(/^"(White|Transparent|None|)"$/i.test(f||''))f='';
+    }
+    return out;
+  }
+  function written(l){return l.reduceRight(function(rest,r){
+    var test='['+r.col+'] '+r.op+' '+(r.text?'"'+r.val.replace(/"/g,'')+'"':r.val);
+    return 'SI('+(r.full?test:'ET(NON(VIDE(['+r.col+'])); '+test+')')+'; "'+r.color+'"'+(rest?'; '+rest:'')+')';},'');}
+  function swatches(c){
+    var l=c.fill?rules(c.fill):[];
+    return (l||[]).map(function(r){return '<p class="rule"><i style="background:'+r.color+'"></i>'+esc(lab(r.col)+' '+r.op+' '+r.val)+'</p>';}).join('')
+      +(l?'':'<p class="calc">'+esc(said(c.fill))+'</p>')+(c.ink?'<p class="calc">Texte : '+esc(said(c.ink))+'</p>':'');
+  }
+  function paintDialog(i){
+    var c=st.cols[i],d=$('dlg'),l=c.fill?rules(c.fill):[],free=!l||!!c.ink,cols=st.cols.filter(function(x){return !x.hidden||x===c||(l||[]).some(function(r){return r.col===x.name;});});
+    if(l&&!l.length)l=[blankRule()];
+    function blankRule(){return {col:c.name,op:'<',val:'',color:SOFT[0],text:kind(c.name)!=='number'};}
+    function row(r,n){return '<div class="cond" data-n="'+n+'"><select class="in" data-k="col" aria-label="Colonne">'+cols.concat(cols.some(function(x){return x.name===r.col;})?[]:[{name:r.col}]).map(function(x){return '<option value="'+esc(x.name)+'"'+(x.name===r.col?' selected':'')+'>'+esc(lab(x.name))+'</option>';}).join('')+'</select>'
+      +'<select class="in" data-k="op" aria-label="Condition">'+SIGNS.map(function(s){return '<option value="'+esc(s)+'"'+(s===r.op?' selected':'')+'>'+esc({'<=':'≤','>=':'≥','<>':'≠'}[s]||s)+'</option>';}).join('')+'</select>'
+      +'<input class="in" data-k="val" aria-label="Valeur" value="'+esc(r.val)+'" placeholder="Valeur"><input type="color" data-k="color" aria-label="Couleur" list="k-soft" value="'+r.color+'">'
+      +'<button type="button" class="b ghost small icon" data-drop="'+n+'" aria-label="Retirer cette condition">'+ic('x')+'</button></div>';}
+    d.innerHTML='<div class="calcd paintd"><h2>Couleurs de « '+esc(lab(c.name))+' »</h2><div id="k-list"></div><div id="k-free">'
+      +'<label class="lab" for="k-fill">Fond</label><textarea class="in code" id="k-fill" rows="3" maxlength="4000" spellcheck="false" placeholder="SI([Taux] &lt; 95; &quot;Red&quot;; &quot;Lime&quot;)">'+esc(c.fill?said(c.fill):'')+'</textarea>'
+      +'<label class="lab" for="k-ink">Texte</label><textarea class="in code" id="k-ink" rows="3" maxlength="4000" spellcheck="false">'+esc(c.ink?said(c.ink):'')+'</textarea>'
+      +'<p class="help">Une formule qui répond une couleur : un nom (Red, Gold, Lime…) ou un code comme #FFC7CE. Sans réponse, la case reste sans couleur.</p></div>'
+      +'<datalist id="k-soft">'+SOFT.map(function(x){return '<option value="'+x+'"></option>';}).join('')+'</datalist><p class="kerr" id="k-err" role="alert" hidden></p>'
+      +'<div class="acts"><button type="button" class="b ghost" data-mode></button><span class="grow"></span><button type="button" class="b" data-kno>Annuler</button><button type="button" class="b main" data-kyes>Appliquer</button></div></div>';
+    var err=d.querySelector('#k-err');
+    function draw(){
+      d.querySelector('#k-list').hidden=free;d.querySelector('#k-free').hidden=!free;
+      d.querySelector('#k-list').innerHTML=free?'':'<p class="help">La première condition vraie donne sa couleur au fond de la case.</p>'+l.map(row).join('')+'<button type="button" class="b ghost small" data-more>'+ic('plus')+'Ajouter une condition</button>';
+      var mode=d.querySelector('[data-mode]');mode.textContent=free?'Choisir dans des listes':'Écrire la formule';
+      mode.hidden=free&&(!rules(meant(d.querySelector('#k-fill').value.trim()))||!!d.querySelector('#k-ink').value.trim());
+    }
+    function keep(){d.querySelectorAll('.cond').forEach(function(el){var r=l[+el.getAttribute('data-n')];
+      el.querySelectorAll('[data-k]').forEach(function(x){var k=x.getAttribute('data-k'),v=x.value.trim();if(k==='col'&&v!==r.col)r.text=kind(v)!=='number';r[k]=v;});});}
+    function asked(){                                     // the list as a formula, or null once the reader was told what is missing
+      keep();var full=l.filter(function(r){return r.val!=='';});
+      for(var n=0;n<full.length;n++){var r=full[n];
+        if(!r.text){r.val=r.val.replace(/[\s\u202f]/g,'').replace('.',',');if(!/^-?\d+(,\d+)?$/.test(r.val)){wrong('« '+r.val+' » n’est pas un nombre.');return null;}}}
+      return written(full);
+    }
+    function wrong(m){err.textContent=m;err.hidden=false;}
+    function end(){d.removeEventListener('click',click);d.removeEventListener('input',draws);d.removeEventListener('cancel',end);if(d.open)d.close();}
+    function draws(e){if(e.target.id==='k-fill'||e.target.id==='k-ink'){var mode=d.querySelector('[data-mode]');mode.hidden=!rules(meant(d.querySelector('#k-fill').value.trim()))||!!d.querySelector('#k-ink').value.trim();}}
+    function click(e){
+      var a;err.hidden=true;
+      if(e.target.closest('[data-kno]')){end();return;}
+      if(e.target.closest('[data-more]')){keep();l.push(blankRule());l[l.length-1].color=SOFT[(l.length-1)%SOFT.length];draw();return;}
+      if((a=e.target.closest('[data-drop]'))){keep();l.splice(+a.getAttribute('data-drop'),1);draw();return;}
+      if(e.target.closest('[data-mode]')){
+        if(free)l=rules(meant(d.querySelector('#k-fill').value.trim()))||[];
+        else{var f=asked();if(f===null)return;d.querySelector('#k-fill').value=said(f);}
+        free=!free;draw();return;}
+      var yes=e.target.closest('[data-kyes]');if(!yes)return;
+      var fill=free?meant(d.querySelector('#k-fill').value.trim().replace(/^=\s*/,'')):asked(),ink=free?meant(d.querySelector('#k-ink').value.trim().replace(/^=\s*/,'')):'';
+      if(fill===null)return;
+      var next=st.cols.slice(),col=Object.assign({},c);delete col.fill;delete col.ink;if(fill)col.fill=fill;if(ink)col.ink=ink;next[i]=col;
+      yes.disabled=true;
+      S.api('formula',{body:Object.assign(state(),{columns:next,colours:true})}).then(function(){end();st.cols=next;touch();redraw();})
+        .catch(function(x){yes.disabled=false;wrong(x.message);});
+    }
+    d.addEventListener('click',click);d.addEventListener('input',draws);d.addEventListener('cancel',end);draw();d.showModal();
   }
 
   // ── filter editor ──
@@ -400,14 +476,14 @@
       var sub=[c.agg&&c.agg!=='none'?AGG[c.agg].toLowerCase():'',c.agg==='count'||c.agg==='count_distinct'?'':u||''].filter(Boolean).join(', ');
       h+='<th tabindex="0" scope="col" class="'+(num?'num':'')+(st.sel===i?' sel':'')+'" data-th="'+i+'" title="Trier"'+(s?' aria-sort="'+(s.dir==='asc'?'ascending':'descending')+'"':'')+'>'
         +esc(L.heads&&L.heads[c.name]||lab(c.name))+(sub?' <small>'+esc(sub)+'</small>':'')+(s?' '+ic(s.dir==='asc'?'up':'dn'):'')+'</th>';});
-    h+='</tr></thead><tbody>'+rows.map(function(r){return '<tr>'+shown.map(function(c,j){
-      var x=r[j],num=typeof x==='number',t=num?said1(x,c):show(c.name,x);
-      return '<td class="'+(kind(c.name)==='number'?'num':'')+(max[j]&&num?' gauge" style="--w:'+Math.round(Math.abs(x)/max[j]*100)+'%':'')+'"'+(t.length>40?' title="'+esc(t)+'"':'')+'>'+esc(t)+'</td>';}).join('')+'</tr>';}).join('')+'</tbody>';
+    h+='</tr></thead><tbody>'+rows.map(function(r,l){return '<tr>'+shown.map(function(c,j){
+      var x=r[j],num=typeof x==='number',t=num?said1(x,c):show(c.name,x),w=S.worn(L.paint,(all?0:st.page*PAGE)+l,j);
+      return '<td class="'+(kind(c.name)==='number'?'num':'')+(max[j]&&num?' gauge':'')+'"'+(w||max[j]&&num?' style="'+(max[j]&&num?'--w:'+Math.round(Math.abs(x)/max[j]*100)+'%;':'')+w+'"':'')+(t.length>40?' title="'+esc(t)+'"':'')+'>'+esc(t)+'</td>';}).join('')+'</tr>';}).join('')+'</tbody>';
     if((st.totals||shown.some(function(c){return c.total;}))&&L.totals){var done=false;
       h+='<tfoot><tr>'+shown.map(function(c,j){var x=L.totals[j];
         if(x==null){var w=done?'':'Ensemble';done=true;return '<td>'+w+'</td>';}
         return '<td class="num">'+esc(typeof x==='number'?said1(x,c):show(c.name,x))+'</td>';}).join('')+'</tr></tfoot>';}
-    $('res').innerHTML=h+'</table>';
+    $('res').innerHTML=h+'</table>'+S.plain(L.paint);
     var pages=Math.ceil(n/PAGE);
     $('foot').hidden=pages<2;
     $('foot').innerHTML='<span class="muted">Lignes '+fmt(st.page*PAGE+1)+' à '+fmt(Math.min(n,(st.page+1)*PAGE))+' sur '+fmt(n)+'</span><span class="grow"></span>'
@@ -441,7 +517,7 @@
     st.cols.splice(at==null?st.cols.length:at,0,{name:name,agg:usual(name)});st.sel=null;touch();redraw();
   }
   function del(i){var c=st.cols[i];if(!c)return;
-    var me='['+c.name+']',user=st.cols.filter(function(x){return x!==c&&[x.formula,x.total,x.head,x.lookup&&x.lookup.key].some(function(f){return f&&f.indexOf(me)>=0;});})[0];
+    var me='['+c.name+']',user=st.cols.filter(function(x){return x!==c&&[x.formula,x.total,x.head,x.fill,x.ink,x.lookup&&x.lookup.key].some(function(f){return f&&f.indexOf(me)>=0;});})[0];
     var uses=user?'« '+lab(user.name)+' »':worked(c)&&st.flts.some(function(f){return f.name===c.name;})?'Un filtre':(st.group||[]).indexOf(c.name)>=0?'Le regroupement des lignes':'';
     if(uses){S.toast(c.hidden?uses+' utilise cette colonne. Retirez-le d\u2019abord.':uses+' utilise cette colonne : elle est masquée, pas retirée.');
       if(!c.hidden){c.hidden=true;st.sel=null;touch();redraw();}else panel();return;}
@@ -572,6 +648,7 @@
           .catch(function(x){S.note('err',x.message);});});return;}
     if(t.closest('[data-calc]')){calcDialog(null);return;}
     if((a=hit('data-calcedit'))!==null){calcDialog(+a);return;}
+    if((a=hit('data-paint'))!==null){paintDialog(+a);return;}
     if((a=hit('data-fadd'))!==null){addFilter(a);return;}
     if((a=hit('data-fedit'))!==null){editFilter(+a);return;}
     if((a=hit('data-fdel'))!==null){closeFilter();st.flts.splice(+a,1);touch();panel();shelves();run();return;}

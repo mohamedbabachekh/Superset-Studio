@@ -504,7 +504,7 @@ def install(app) -> None:  # noqa: ANN001
                 "columns": out["names"] if not table.active else [c["name"] for c in table.shown], "rows": rows,
                 "sql": None, "params": None, "grouped": True, "ms": out["ms"],
                 "truncated": cut, "cap": int(view["max_rows"]),
-                "totals": totals,
+                "totals": totals, "paint": table.paint and table.paint.doc(),
                 "parts": out["parts"] if may_publish() else None,
             })
 
@@ -557,7 +557,7 @@ def install(app) -> None:  # noqa: ANN001
             "params": {k: str(v) for k, v in compiled.params.items()} if may_publish() else None,
             "grouped": compiled.grouped, "ms": ms,
             "truncated": truncated, "cap": compiled.cap,
-            "totals": totals, "heads": table.heads or None,
+            "totals": totals, "heads": table.heads or None, "paint": table.paint and table.paint.doc(),
         })
 
     @bp.route("/api/values", methods=["GET", "POST"])
@@ -670,7 +670,7 @@ def install(app) -> None:  # noqa: ANN001
 
         build = exporters.to_xlsx if shape == "xlsx" else exporters.to_csv
         buf = build(dict(table.describe(view, values), formulas=table.formulas(), said=given.said()), table.shown, values, totals,
-                    filters, who, truncated, cap)
+                    filters, who, truncated, cap, table.paint)
 
         stem = re.sub(r"[^\w\-]+", "-", (payload.get("name") or view["view_id"]), flags=re.UNICODE).strip("-")
         name = f"{stem or 'rapport'}-{dt.datetime.now():%Y%m%d-%H%M}.{shape}"
@@ -773,6 +773,7 @@ def install(app) -> None:  # noqa: ANN001
                     try:
                         _look_up(table, given)
                         t["rows"], t["totals"], t["truncated"] = table.finish(t["rows"], None, t["truncated"])
+                        t["paint"] = table.paint
                         for c in t["columns"]:
                             c["label"] = table.heads.get(c["name"]) or c["label"]
                     except Refused as exc:
@@ -899,7 +900,9 @@ def install(app) -> None:  # noqa: ANN001
         if not may_see_view(view):
             return deny("Ces données ne sont plus publiées.", 400)
         try:
-            calc.of(view, params.rehearsal(_params_of(body.get("of"))).spec(body))
+            table = calc.of(view, params.rehearsal(_params_of(body.get("of"))).spec(body))
+            if body.get("colours") and table.why:          # said to whoever is writing the rule; a reader only sees it plain
+                raise Refused(table.why)
         except Refused as exc:
             return deny(exc.message, exc.status)
         return jsonify({"ok": True})
