@@ -5,9 +5,9 @@ A query says where an answer goes with a marker, `{{ PARAMETRE("Jour") }}`, and 
 `'{{ TEXTE(PARAMETRE("Jour"); "yyyyMMdd") }}'`. Two reports sharing a query can then ask it differently.
 
 NOTHING A READER TYPES IS EVER PASTED INTO SQL AS TEXT. A marker is a formula of the Atelier (`calc.py`): its
-answer is handed to the driver as a bound value. The only answers written in the statement are digits, for a
-number and for a date written between quotes: `DATE '2026-12-27'` and a table name that ends in a day number
-accept no bound value, and digits cannot be anything but digits.
+answer is handed to the driver as a bound value. Written in the statement are digits, for a number and for a date
+between quotes (`DATE '2026-12-27'` and a table name that ends in a day number accept no bound value), and, inside
+a column name between double quotes, letters, figures and ` _:/.()%-` only: neither can end what it is written in.
 
 Defaults are formulas too, worked out on each run: « hier » stays yesterday. One may read another.
 """
@@ -157,6 +157,19 @@ def _typed(p: dict, v):
 def _names(text: str) -> set:
     """The parameters a formula, or a query full of them, reads."""
     return {n.casefold() for n in re.findall(r'PARAMETRE\(\s*"([^"]+)"', text, re.I)}
+
+
+def order_of(sql: str, names: list) -> list:
+    """The order a query ends on, when it is on columns of `names`. « The first line » of a query of choices is its
+    usual value, and some databases forget the order of a query read through another."""
+    said = re.search(r"\border\s+by\s+([\w\s,]+?)\s*;?\s*\Z", sql or "", re.I)
+    known, out = {n.casefold(): n for n in names}, []
+    for one in said[1].split(",") if said else []:
+        word = one.split()
+        if len(word) not in (1, 2) or word[0].casefold() not in known or word[1:] and word[1].lower() not in ("asc", "desc"):
+            return []
+        out.append({"name": known[word[0].casefold()], "dir": word[1].lower() if word[1:] else "asc"})
+    return out
 
 
 def _empty(v) -> bool:
@@ -355,6 +368,10 @@ class Given:
             if isinstance(f, dict) and re.search(r"'formula'", repr(f.get("value"))):
                 self.need(repr(f["value"]))
                 f = dict(f, value=settle(f["value"]))
+                if f["value"] in (None, "", []):           # left empty by the reader: never the same as no filter at all
+                    if f.get("op", "=") not in ("=", "!="):
+                        raise Refused(f"Le filtre sur « {f.get('name')} » attend un paramètre laissé vide.", 422)
+                    f = dict(f, op="null" if f.get("op", "=") == "=" else "notnull", value=None)
             filters.append(f)
         columns = [dict(c, lookup=dict(c["lookup"], filters=self.spec({"filters": c["lookup"]["filters"]})["filters"]))
                    if isinstance(c, dict) and isinstance(c.get("lookup"), dict) and c["lookup"].get("filters") else c

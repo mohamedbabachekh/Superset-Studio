@@ -16,7 +16,8 @@ built and verified on a running kit before it was written down.
   « Attaches_Global_Controle » misses one chart counted by its own VB code; « EMAIL » draws its pyramid as bars.
 - **Not checked**: these queries on the client's Oracle, SQL Server and CEM, which this machine cannot reach. All 2,619
   tables compile, 178 of them with sample answers; real rows were compared on the kit's PostgreSQL only.
-- **What a reader types is never pasted into SQL**: it is bound. Only digits are written in a statement (`atelier/params.py`).
+- **What a reader types is never pasted into SQL**: it is bound. Digits, and plain characters inside a quoted column name,
+  are the only things written in a statement (`atelier/params.py`).
   A report that uses a reader's text as a piece of its query is not carried over.
 - **In the files**: `parameters` in a report, `{{ PARAMETRE("Jour") }}` in the SQL of a view (`docs/atelier-vscode.md`).
 - Tests: `check_params.py`, `params.mjs`, `shot.mjs params`.
@@ -25,8 +26,9 @@ built and verified on a running kit before it was written down.
 
 - **Reports imported « avec écarts »: 152 → 12** of 682. The report's own formulas are translated (`atelier/rdl_formula.py`):
   evolutions, shares of the whole, row numbers, dates and words, values looked up in another query. Filters, sort orders,
-  groups, total lines, percentages and several headings come across. 59 reports stay « à reprendre »: 57
-  because a query expects a parameter or is built by a formula (see above), two because the file holds no table.
+  groups, total lines, percentages and several headings come across. 59 reports stay « à reprendre »: 53
+  because a query expects a parameter or is built by a formula (see above), two with several SQL Server instructions, two
+  whose query cannot be read, two that hold no table.
 - **Charts** are drawn on the report's page (line, area, column, bar; a pie becomes bars with their share) and as native
   Excel charts in the export. « Tableau » shows the figures behind.
 - **Corrected without having been announced as a gap**: grouped tables that listed every row, crossed tables that lost a

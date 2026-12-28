@@ -425,7 +425,8 @@ def install(app) -> None:  # noqa: ANN001
             try:
                 with _open(view) as engine:
                     compiled = compile_query(given.view(view, engine.dialect.name), engine,
-                                             [{"name": n, "agg": "none"} for n in names], [], None, 5000)
+                                             [{"name": n, "agg": "none"} for n in names], [],
+                                             params.order_of(view.get("definition_sql"), names), 5000)
                     key = (view_id, compiled.sql, repr(compiled.params))
                     if key not in kept:
                         kept[key] = [[_jsonable(c) for c in r] for r in _execute(engine, compiled)[1]]

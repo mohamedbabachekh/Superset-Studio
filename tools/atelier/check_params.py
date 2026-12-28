@@ -105,6 +105,12 @@ refused("a query that waits, opened without its report", lambda: compile_query(V
 other = params.read([{"name": "Jour", "type": "date", "default": ["DATE(2026; 3; 30)"]}, {"name": "Zones", "type": "text", "multi": True, "default": ['"Nord"']}, {"name": "Seuil", "type": "number", "default": ["0"]}])
 ok("two reports on one query, each with its own usual day", run(VIEW, SPEC, params.Given(other)) == [["Casa", 30, 30]])
 
+EMPTY = dict(SPEC, filters=[{"name": "city", "op": "=", "value": {"formula": 'PARAMETRE("Nom")'}}])
+ok("an optional answer left empty is not the end of the filter", run(VIEW, EMPTY, params.Given(Q)) == [] and len(run(VIEW, EMPTY, params.Given(Q, {"Nom": "Fes"}))) == 1, run(VIEW, EMPTY, params.Given(Q)))
+refused("nor when it compares", lambda: run(VIEW, dict(SPEC, filters=[{"name": "rate", "op": ">", "value": {"formula": 'PARAMETRE("Nom")'}}]), params.Given(Q)), "laissé vide")
+ok("the order a query ends on", params.order_of("select a, b from t\norder by B desc, a", ["a", "b"]) == [{"name": "b", "dir": "desc"}, {"name": "a", "dir": "asc"}]
+   and params.order_of("select a from t order by z desc", ["a"]) == [] and params.order_of("select max(a) over (order by a) from t", ["a"]) == [])
+
 # ── choices and defaults read in a view ──
 asked = params.read([{"name": "Z", "type": "text", "multi": True, "options": {"view": "v", "value": "zone"}, "default": {"view": "v", "value": "zone"}}])
 g = params.Given(asked, None, lambda view, names, given: [["Nord"], ["Sud"], ["Nord"], [None]], choices=True)
