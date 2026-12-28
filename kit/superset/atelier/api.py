@@ -90,6 +90,34 @@ def explain(exc: Exception) -> str:
     return "La requête a échoué. Réessayez, puis contactez votre administrateur si le problème persiste."
 
 
+_PLAIN = {type(None), str, int, float, bool, decimal.Decimal, dt.date, dt.datetime, dt.time, bytes}
+_JAVA = {"BigDecimal": decimal.Decimal, "BigInteger": int, "Byte": int, "Short": int, "Integer": int, "Long": int,
+         "Float": float, "Double": float}
+
+
+def _python(value):
+    """A value of the source as Python has it. The CEM's driver is Java: it hands its decimals over as
+    `java.math.BigDecimal`, which neither a page nor a workbook can write (seen on .119, 2026-12-28)."""
+    if type(value) in _PLAIN or not type(value).__module__.startswith(("java", "jpype")):
+        return value
+    kind = type(value).__name__.rsplit(".", 1)[-1]
+    if kind == "Boolean":
+        return str(value).lower() == "true"
+    text = str(value)
+    if kind in _JAVA:
+        try:
+            return _JAVA[kind](text)
+        except (ArithmeticError, ValueError):
+            return None                   # NaN and the like
+    if kind in ("Timestamp", "Date"):
+        try:
+            when = dt.datetime.fromisoformat(text[:19])
+            return when.date() if kind == "Date" else when
+        except ValueError:
+            pass
+    return text
+
+
 def _jsonable(value):
     if isinstance(value, decimal.Decimal):
         value = float(value)
@@ -400,7 +428,7 @@ def install(app) -> None:  # noqa: ANN001
             bounded = _cap_time(conn, engine.dialect.name)
             result = conn.execute(compiled.statement(), compiled.params)
             names = list(result.keys())
-            rows = result.fetchall()
+            rows = [tuple(map(_python, r)) for r in result.fetchall()]
         ms = int((time.time() - started) * 1000)
         if not bounded:
             log.info("atelier: %s takes no query time limit from us — %d ms", engine.dialect.name, ms)

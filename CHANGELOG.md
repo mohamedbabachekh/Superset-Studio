@@ -18,6 +18,8 @@ Found by running « Taux_de_Charge_Liens_IP_J1 » on real data: right colours, b
 - That report has 153,110 lines (counted on .119), still too many. It now asks its reader for the load categories (the three to
   watch by default, 1,566 lines on 28 December) and, if wanted, a text the link contains. Both are applied by the database.
 - An optional « contains » or « starts with » filter left empty filters nothing; it was refused.
+- **CEM reports failed with « La demande a échoué »** on .119, though the CEM had answered: its Java driver hands decimals over as
+  `java.math.BigDecimal`. Every answer is now turned into plain values as it arrives (`check_java.py`, with a real JVM).
 - **Not checked**: that report with its choices on the client's Oracle, and anything against SSRS.
 - Tests: `check_rdl.py`, `check_params.py`, `grands.py`.
 
