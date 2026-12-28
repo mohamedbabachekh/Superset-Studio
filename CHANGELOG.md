@@ -17,6 +17,10 @@ built and verified on a running kit before it was written down.
   did not, and was empty where nothing else was published. A query that waits for its report's parameters is shown, not selectable.
 - **Leaving with changes not saved** opens our own box (stay, leave, save), and only if something differs from what was saved. Closing the tab,
   reloading and « back » still get the browser's box: no page can change that one.
+- **A time column shows its hour.** The report editor cut every date-time to its day, so readings taken every five minutes all looked the same.
+  Both pages now write a whole column one way (day, minutes or seconds), and the Excel files hold real dates with their hour.
+- **Filters on a time column** take an optional hour; a day given alone means the whole day. « après » and « avant » are new for dates.
+  Checked on PostgreSQL only: such a filter has not been run on Oracle, SQL Server or the CEM.
 - **Not checked**: the morning run against the real Oracle and CEM.
 
 ## Not in a bundle yet — long SSRS tables (2026-12-28)

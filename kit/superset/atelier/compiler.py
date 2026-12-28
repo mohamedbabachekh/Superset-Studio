@@ -151,7 +151,9 @@ def _where(view: dict, engine, catalog: dict, filters: list) -> tuple[list, dict
         sql_op, arity = OPERATORS[op]
         q = sources.quote(engine, name)
         is_number = catalog[name].get("type") == "number"
-        dated = catalog[name].get("type") == "date" and getattr(engine.dialect, "name", "") == "oracle"
+        backend = getattr(engine.dialect, "name", "")
+        moment = catalog[name].get("type") == "date"
+        dated = moment and backend == "oracle"
 
         def cast(raw, col=name, numeric=is_number):
             if numeric:
@@ -161,6 +163,10 @@ def _where(view: dict, engine, catalog: dict, filters: list) -> tuple[list, dict
                     raise Refused(f"« {raw} » n’est pas un nombre, et « {col} » en attend un.") from None
             if dated and re.match(r"\d{4}-\d\d-\d\d", str(raw)):          # Oracle compares a date with a date, never with text
                 return dt.datetime.fromisoformat(str(raw).strip()[:19])
+            if moment and re.match(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d", str(raw)):
+                # with an hour: a real date and time, whatever the server's own way of writing dates. The CEM compares text.
+                said = str(raw).strip()[:19].replace("T", " ")
+                return said if backend in ("hive", "yacht", "sparksql", "databricks", "sqlite") else dt.datetime.fromisoformat(said)
             return str(raw)
 
         if arity == 0:                                   # is null / is not null take no value at all

@@ -31,6 +31,22 @@ _NUM_FORMAT = {0: "#,##0", 1: "#,##0.0", 2: "#,##0.00", 3: "#,##0.000", 4: "#,##
 #: a calendar day, with or without a midnight time after it
 _DAY = re.compile(r"^\d{4}-\d{2}-\d{2}([T ]00:00(:00(\.0+)?)?)?$")
 
+#: how a column of times is written, by how fine it is: minutes, seconds. One way for the whole column.
+_MOMENT = re.compile(r"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?")
+_HOUR = {1: "dd/mm/yyyy hh:mm", 2: "dd/mm/yyyy hh:mm:ss"}
+
+
+def _fine(values) -> int:
+    """0 when every value is a day, 1 when some have an hour, 2 when some have seconds."""
+    top = 0
+    for v in values:
+        clock = (v.strftime("%H:%M:%S") if isinstance(v, dt.datetime) else str(v)[11:19]) if v is not None else ""
+        if clock[6:8] not in ("", "00"):
+            return 2
+        top = 1 if clock[:5] not in ("", "00:00") else top
+    return top
+
+
 #: a share of 1, shown out of 100
 _PCT_FORMAT = {d: "0" + ("." + "0" * d if d else "") + "%" for d in range(5)}
 
@@ -143,6 +159,7 @@ def to_xlsx(view: dict, columns: list, rows: list, totals: list | None,
                                 "valign": "vcenter", "align": "right"})
     text_f = book.add_format({"border": 1, "border_color": "#E3E8EE"})
     date_f = book.add_format({"border": 1, "border_color": "#E3E8EE", "num_format": "dd/mm/yyyy", "align": "left"})
+    hour_f = {n: book.add_format({"border": 1, "border_color": "#E3E8EE", "num_format": f, "align": "left"}) for n, f in _HOUR.items()}
     key_f = book.add_format({"bold": True, "valign": "top"})
     val_f = book.add_format({"text_wrap": True, "valign": "top"})
     warn_f = book.add_format({"bold": True, "font_color": "#B42318"})
@@ -169,6 +186,10 @@ def to_xlsx(view: dict, columns: list, rows: list, totals: list | None,
         sheet.write_string(0, i, title, head_num if numeric else head)
         sheet.set_column(i, i, max(12, min(40, len(title) + 4)))
 
+    fine = [_fine(row[c] for row in rows) if specs[c][0].get("type") == "date" else 0 for c in range(len(specs))]
+    for c, level in enumerate(fine):
+        if level:
+            sheet.set_column(c, c, max(20, min(40, len(_header(*specs[c][:2])) + 4)))
     for r, row in enumerate(rows, start=1):
         for c, value in enumerate(row):
             _col, _agg, numeric, dec = specs[c]
@@ -178,6 +199,10 @@ def to_xlsx(view: dict, columns: list, rows: list, totals: list | None,
             elif numeric and isinstance(value, (int, float)):
                 sheet.write_number(r, c, value, wear({"num_format": (_PCT_FORMAT if columns[c].get("pct") else _NUM_FORMAT)[dec]}, worn)
                                    if worn else (pct_f if columns[c].get("pct") else num_f)[dec])
+            elif fine[c] and _MOMENT.match(str(value)):
+                look = hour_f[fine[c]]
+                sheet.write_datetime(r, c, dt.datetime.fromisoformat(str(value)[:19]),
+                                     wear({"num_format": look.num_format, "align": "left"}, worn) if worn else look)
             elif _col.get("type") == "date" and _DAY.match(str(value)):
                 # A real date, so Excel can sort it and group it by month.
                 sheet.write_datetime(r, c, dt.datetime.fromisoformat(str(value)[:10]),
@@ -317,7 +342,7 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
     head, head_num = book.add_format({**top, "align": "left"}), book.add_format({**top, "align": "right"})
     cell, wrap = book.add_format(line), book.add_format({**line, "text_wrap": True, "valign": "top"})
     day = book.add_format({**line, "num_format": "dd/mm/yyyy", "align": "left"})
-    hour = book.add_format({**line, "num_format": "dd/mm/yyyy hh:mm", "align": "left"})
+    hour, second = (book.add_format({**line, "num_format": f, "align": "left"}) for f in _HOUR.values())
     num = {d: book.add_format({**line, "num_format": f}) for d, f in _NUM_FORMAT.items()}
     pct = {d: book.add_format({**line, "num_format": f}) for d, f in _PCT_FORMAT.items()}
     bold, link = book.add_format({"bold": True}), book.add_format({**line, "font_color": "#0972BC", "underline": 1, "valign": "top"})
@@ -377,6 +402,9 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
                 else 2 if any(isinstance(v, float) and not v.is_integer() for v in nums) else 0]
             sheet.write_string(0, c, title, head_num if nums else head)
             sheet.set_column(c, c, max(12, min(40, len(title) + 4, 60)))
+            fine = _fine(v for v in vals if isinstance(v, dt.datetime))
+            if fine:
+                sheet.set_column(c, c, max(20, min(40, len(title) + 4)))
             for r, v in enumerate(vals, start=1):
                 at_cell = (came[r - 1][c] if came else (r - 1, c)) if paint else None
                 worn = paint.at(*at_cell) if at_cell else None            # the « Total » line has none
@@ -390,7 +418,7 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
                     look = kind[max(0, min(own["dec"], 4))] if own.get("dec") is not None else dec
                     sheet.write_number(r, c, v, wear({"num_format": look.num_format}, worn) if worn else look)
                 elif isinstance(v, dt.datetime):
-                    look = day if v.time() == dt.time() else hour
+                    look = {0: day, 1: hour, 2: second}[fine]
                     sheet.write_datetime(r, c, v, wear({"num_format": look.num_format, "align": "left"}, worn) if worn else look)
                 elif isinstance(v, dt.date):
                     sheet.write_datetime(r, c, v, wear({"num_format": day.num_format, "align": "left"}, worn) if worn else day)

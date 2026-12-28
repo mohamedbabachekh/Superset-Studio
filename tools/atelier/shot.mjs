@@ -466,6 +466,34 @@ try {
     } finally { await js("window.__d=0;SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); }
     ws.close(); chrome.kill(); process.exit(0);
   }
+  // « temps »: a reading every five minutes keeps its hour on both pages, in the filters and in Excel (2026-12-28: shown as days).
+  if (STEPS === "temps") {
+    const pass = async (what, expr) => { const r = await js(expr); console.log((r ? "  PASS " : "  FAIL ") + what); };
+    const cell = f => `<TablixCell><CellContents><Textbox Name='t${f}'><Paragraphs><Paragraph><TextRuns><TextRun><Value>=Fields!${f}.Value</Value></TextRun></TextRuns></Paragraph></Paragraphs></Textbox></CellContents></TablixCell>`, field = (n, t) => `<Field Name='${n}'><DataField>${n}</DataField><rd:TypeName>System.${t}</rd:TypeName></Field>`;
+    const xml = `<?xml version='1.0' encoding='utf-8'?><Report xmlns='http://schemas.microsoft.com/sqlserver/reporting/2016/01/reportdefinition' xmlns:rd='http://schemas.microsoft.com/SQLServer/reporting/reportdesigner'><DataSources><DataSource Name='S'><DataSourceReference>/ESSAI_ECARTS</DataSourceReference></DataSource></DataSources><DataSets><DataSet Name='D'><Query><DataSourceName>S</DataSourceName><CommandText>select t as lu, t::date as jour, extract(hour from t)::int as charge from generate_series(timestamp '2026-12-27', timestamp '2026-12-28 23:55', interval '5 minutes') as t</CommandText></Query><Fields>${field("lu", "DateTime")}${field("jour", "DateTime")}${field("charge", "Int32")}</Fields></DataSet></DataSets><ReportSections><ReportSection><Body><ReportItems><Tablix Name='T'><TablixBody><TablixRows><TablixRow><TablixCells>${cell("lu")}${cell("jour")}${cell("charge")}</TablixCells></TablixRow></TablixRows></TablixBody><TablixColumnHierarchy><TablixMembers><TablixMember/><TablixMember/><TablixMember/></TablixMembers></TablixColumnHierarchy><TablixRowHierarchy><TablixMembers><TablixMember><Group Name='Details'/></TablixMember></TablixMembers></TablixRowHierarchy><DataSetName>D</DataSetName><Top>1cm</Top><Left>1cm</Left></Tablix></ReportItems></Body></ReportSection></ReportSections></Report>`;
+    await go(BASE + "/sharpsight/atelier/rapports/"); await until("document.querySelector('#list tbody tr')", "the reports");
+    await js("SSA.api('published').then(p=>SSA.api('rdl/import',{body:{files:[{path:'Contrôle/Essai temps.rdl',xml:" + JSON.stringify(xml) + "}],sources:{ESSAI_ECARTS:(p.views||p.published).find(v=>(v.view_id||v.id)==='rapports.v_qualite_region_jour').database_id}}})).then(j=>{window.__s=j.files[0]},e=>{window.__s={error:e.message}})");
+    await until("window.__s", "the import", 30000); const slug = await js("window.__s.slug"); if (!slug) throw new Error(JSON.stringify(await js("window.__s")));
+    const lines = "document.getElementById('count').textContent.replace(/\\D/g,'')", first = "[...document.querySelectorAll('table.r tbody tr')][0].cells";
+    try {
+      await go(BASE + "/sharpsight/atelier/lire/" + slug); await until("document.querySelector('#b0 tbody tr')", "the report", 30000);
+      await pass("the report shows the hour, midnight included, and plain days as days", "(function(){var r=[...document.querySelectorAll('#b0 tbody tr')].map(x=>x.cells[0].innerText+'|'+x.cells[1].innerText);return r[0]==='27/12/2026 00:00|27/12/2026'&&r[1]==='27/12/2026 00:05|27/12/2026';})()");
+      await go(BASE + "/sharpsight/atelier/?rapport=" + slug + "&tableau=0"); await until("document.querySelector('table.r tbody tr')&&!document.querySelector('.res.busy')", "the editor", 30000); await sleep(300);
+      await pass("the editor too", first + "[0].innerText==='27/12/2026 00:00'&&" + first + "[1].innerText==='27/12/2026'"); await shot("temps-1", false);
+      const filter = async (op, values, hours) => { await js("document.querySelector('[data-fadd=lu]').click()"); await sleep(200);
+        await js("(function(){var s=document.querySelector('.fp [data-fop]');s.value=" + JSON.stringify(op) + ";s.dispatchEvent(new Event('change',{bubbles:true}));" + values.map((v, i) => `document.querySelector('.fp [data-fv="${i}"]').value='${v}';document.querySelector('.fp [data-ft="${i}"]').value='${hours[i] || ""}';`).join("") + "})()"); await sleep(100); if (op === "between") await shot("temps-2", false);
+        await js("document.querySelector('.fp [data-fapply]').click()"); await sleep(400); await settled(); await sleep(200);
+        const got = [Number(await js(lines)), await js("document.querySelector('#flts .chip').innerText.trim()"), await js(first + "[0].innerText")]; await js("document.querySelector('[data-fdel]').click()"); await sleep(400); await settled(); return got; };
+      const want = async (what, got, n) => console.log((got[0] === n ? "  PASS " : "  FAIL ") + what + " " + JSON.stringify(got));
+      await want("« = 28/12 » is the whole day", await filter("=", ["2026-12-28"], []), 288);
+      await want("« ≤ 27/12 » keeps that day", await filter("<=", ["2026-12-27"], []), 288);
+      await want("« > 27/12 » starts the day after", await filter(">", ["2026-12-27"], []), 288);
+      await want("between two hours", await filter("between", ["2026-12-28", "2026-12-28"], ["08:00", "09:00"]), 13);
+      await js("(async function(){var q=(await SSA.api('reports/" + slug + "')).state.blocks[0],page=await(await fetch(location.href)).text(),t=page.match(/id=\"csrf_token\"[^>]*value=\"([^\"]+)\"/)[1];window.__x=[];for(var s of [Object.assign({name:'x'},q),{report:'" + slug + "'}]){var r=await fetch('/sharpsight/atelier/api/export',{method:'POST',body:new URLSearchParams({csrf_token:t,format:'xlsx',state:JSON.stringify(s)})}),b=new Uint8Array(await r.arrayBuffer()),o='';b.forEach(x=>{o+=String.fromCharCode(x)});window.__x.push(btoa(o));}})().catch(e=>{window.__x=['','']})");
+      await until("window.__x&&window.__x.length===2", "the workbooks", 30000); for (const i of [0, 1]) writeFileSync(join(OUT, `temps-${i}.xlsx`), Buffer.from(await js(`window.__x[${i}]`), "base64"));
+    } finally { await js("window.__d=0;SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); }
+    ws.close(); chrome.kill(); process.exit(0);
+  }
   // « data »: choosing among 1,700 queries. An empty catalogue (as on .119 on 2026-12-28) still offers what came from SSRS.
   if (STEPS === "data") {
     const pass = async (what, expr) => { const r = await js(expr); console.log((r ? "  PASS " : "  FAIL ") + what); };

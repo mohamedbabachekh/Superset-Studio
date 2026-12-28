@@ -101,7 +101,7 @@
   var OPS={'in':'est','nin':"n'est pas",'~':'contient','^':'commence par','=':'égal à','!=':'différent de','>':'supérieur à',
            '>=':'au moins','<':'inférieur à','<=':'au plus','between':'entre','top':'parmi les plus hauts','bottom':'parmi les plus bas','null':'est vide','notnull':'est renseigné'};
   var OPSET={string:['in','nin','~','^','null','notnull'],number:['between','=','!=','>','>=','<','<=','top','bottom','null','notnull'],calc:['=','!=','~','^','null','notnull'],
-             date:['between','=','>=','<=']};
+             date:['between','=','>','>=','<','<=']};
   var PAGE=100;
   var VIEWS={},ORDER=[],REPORTS=[];
   var st=fresh(null),seq=0;
@@ -125,7 +125,10 @@
     return c.agg==='count'||c.agg==='count_distinct'?0:c.agg==='avg'?Math.max(d,2):d;
   }
   function day(s){var m=/^(\d{4})-(\d\d)-(\d\d)/.exec(s||'');return m?m[3]+'/'+m[2]+'/'+m[1]:String(s==null?'':s);}
-  function show(name,val){return val==null?'':kind(name)==='date'?day(val):String(val);}
+  function show(name,val){return val==null?'':kind(name)==='date'?S.moment(val,Math.max(finest(name)||0,S.fine([val]))):String(val);}
+  // null when the column is not in the table: how fine it is cannot be said.
+  function finest(name){var L=st.last;if(!L)return null;L.fine=L.fine||{};if(L.fine[name]!==undefined)return L.fine[name];
+    var at=(L.columns||[]).indexOf(name);return L.fine[name]=at<0?null:S.fine(L.rows.map(function(r){return r[at];}));}
   function ready(f){
     if(f.op==='null'||f.op==='notnull')return true;
     var v=(Array.isArray(f.value)?f.value:[f.value]).filter(function(x){return x!=null&&String(x).trim()!=='';});
@@ -227,7 +230,8 @@
     if(f.op==='null'||f.op==='notnull')return OPS[f.op];
     if(!ready(f))return 'à définir';
     if(asks(f))return OPS[f.op]+' '+[].concat(f.value).map(function(x){return x&&x.formula?wrote(x.formula):x;}).join(', ');
-    v=v.map(function(x){return kind(f.name)==='number'?String(x).replace('.',','):show(f.name,x);});
+    if(f.op==='between'&&kind(f.name)==='date'&&/T00:00/.test(v[0])&&/T23:59/.test(v[1])&&v[0].slice(0,10)===v[1].slice(0,10))return 'le '+day(v[0]);
+    v=v.map(function(x){return kind(f.name)==='number'?String(x).replace('.',','):kind(f.name)==='date'?S.moment(x):show(f.name,x);});
     if(f.value&&f.value.column)return OPS[f.op]+' '+lab(f.value.column);
     if(f.op==='top'||f.op==='bottom')return 'les '+v[0]+(f.op==='top'?' plus hauts':' plus bas');
     if(f.op==='between')return v[0]+' à '+v[1];
@@ -415,10 +419,13 @@
     if(asks(f)){fp.el.innerHTML='<h3>'+esc(lab(f.name))+'</h3><p>'+esc(filterText(f))+'</p><p class="muted">La valeur vient des paramètres du rapport. Le lecteur la choisit en haut de la page.</p><div class="pair"><button class="b" data-fcancel>Fermer</button></div>';return;}
     if(f.value&&f.value.column){fp.el.innerHTML='<h3>'+esc(lab(f.name))+'</h3><p>'+esc(filterText(f))+'</p><p class="muted">Ce filtre compare deux colonnes de la même ligne.</p><div class="pair"><button class="b" data-fcancel>Fermer</button></div>';return;}
     var h='<h3>'+esc(lab(f.name))+'</h3>'+(f.over?'<p class="muted">Garde ou retire des groupes entiers ('+esc(f.over.map(lab).join(', '))+').</p>':'')+'<select class="in" data-fop aria-label="Condition">'+OPSET[k==='string'&&calcOf(f.name)?'calc':k].map(function(o){
-      return '<option value="'+o+'"'+(o===fp.op?' selected':'')+'>'+OPS[o]+'</option>';}).join('')+'</select>';
-    function box(n,val,l){return '<input class="in" type="'+type+'" data-fv="'+n+'" value="'+esc(val==null?'':val)+'" aria-label="'+l+'">';}
+      return '<option value="'+o+'"'+(o===fp.op?' selected':'')+'>'+(k==='date'&&{'=':'le','>':'après','>=':'à partir de','<':'avant','<=':'jusqu’à'}[o]||OPS[o])+'</option>';}).join('')+'</select>';
+    function box(n,val,l){
+      if(type==='date'){var m=/^(\d{4}-\d\d-\d\d)(?:[T ](\d\d:\d\d))?/.exec(val||'')||[];
+        return '<div class="pair"><input class="in" type="date" data-fv="'+n+'" value="'+esc(m[1]||'')+'" aria-label="'+l+'"><input class="in" type="time" data-ft="'+n+'" value="'+esc(m[2]||'')+'" aria-label="'+l+', heure (facultative)" title="Heure, facultative"></div>';}
+      return '<input class="in" type="'+type+'" data-fv="'+n+'" value="'+esc(val==null?'':val)+'" aria-label="'+l+'">';}
     if(fp.op==='in'||fp.op==='nin')h+='<input class="in" type="search" data-fseek placeholder="Rechercher" aria-label="Rechercher une valeur"><div class="vals" data-vals></div>';
-    else if(fp.op==='between'){v=Array.isArray(v)?v:['',''];h+='<div class="pair">'+box(0,v[0],'De')+box(1,v[1],'À')+'</div>';}
+    else if(fp.op==='between'){v=Array.isArray(v)?v:['',''];h+=type==='date'?box(0,v[0],'De')+box(1,v[1],'À'):'<div class="pair">'+box(0,v[0],'De')+box(1,v[1],'À')+'</div>';}
     else if(fp.op!=='null'&&fp.op!=='notnull')h+=box(0,Array.isArray(v)?v[0]:v,fp.op==='top'||fp.op==='bottom'?'Combien':'Valeur');
     h+='<div class="pair"><button class="b" data-fcancel>Annuler</button><button class="b main" data-fapply>Appliquer</button></div>';
     fp.el.innerHTML=h;
@@ -430,9 +437,19 @@
     S.api('values',{body:Object.assign({view:st.view,column:st.flts[fp.i].name,q:q},owner())})
       .then(function(j){if(fp!==me||me.op!=='in'&&me.op!=='nin')return;me.all=j.values;
         var b=me.el.querySelector('[data-vals]');if(!b)return;
-        b.innerHTML=j.values.map(function(x){return '<label><input type="checkbox" data-v="'+esc(x)+'"'+(me.value.indexOf(String(x))>=0?' checked':'')+'>'+esc(x)+'</label>';}).join('')
+        b.innerHTML=j.values.map(function(x){return '<label><input type="checkbox" data-v="'+esc(x)+'"'+(me.value.indexOf(String(x))>=0?' checked':'')+'>'+esc(show(st.flts[fp.i].name,x))+'</label>';}).join('')
           +(j.capped?'<p class="muted" style="padding:6px 8px">Précisez la recherche pour voir les autres valeurs.</p>':'')||'<p class="muted" style="padding:6px 8px">Aucune valeur.</p>';})
       .catch(function(e){if(fp===me)box.innerHTML='<p style="padding:6px 8px">'+esc(e.message)+'</p>';});
+  }
+  // A day without an hour means the whole day. On a column that goes down to the minute, « 28/12 » alone would be its midnight.
+  function whole(f,hours){
+    var v=[].concat(f.value),days=finest(f.name)===0,from=function(n){return v[n]+'T'+(hours[n]||'00:00')+':00';},to=function(n){return v[n]+'T'+(hours[n]?hours[n]+':00':'23:59:59');};
+    if(v.some(function(x){return !x;})||days&&!hours.some(Boolean))return f;
+    if(f.op==='between')f.value=[from(0),to(1)];
+    else if(f.op==='='&&!hours[0]){f.op='between';f.value=[from(0),to(0)];}
+    else if(f.op==='!='&&!hours[0])return f;
+    else f.value=f.op==='<='||f.op==='>'?to(0):from(0);
+    return f;
   }
   function applyFilter(){
     var f=st.flts[fp.i],v=fp.value;
@@ -440,7 +457,8 @@
       v=Array.prototype.map.call(fp.el.querySelectorAll('[data-fv]'),function(e){return kind(f.name)==='number'?e.value.replace(/[\s\u202f]/g,'').replace(',','.'):e.value;});
       if(fp.op!=='between')v=v[0];
     }
-    var draft={name:f.name,op:fp.op,value:v};if(f.over)draft.over=f.over;
+    var draft={name:f.name,op:fp.op,value:v};
+    if(kind(f.name)==='date'&&['=','!=','<','<=','>','>=','between'].indexOf(fp.op)>=0)draft=whole(draft,Array.prototype.map.call(fp.el.querySelectorAll('[data-ft]'),function(e){return e.value;}));if(f.over)draft.over=f.over;
     if(ready(draft))st.flts[fp.i]=draft;else st.flts.splice(fp.i,1);     // an empty filter filters nothing: drop it
     closeFilter();touch();panel();shelves();run();
   }

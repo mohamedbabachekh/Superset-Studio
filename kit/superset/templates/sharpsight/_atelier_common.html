@@ -41,6 +41,13 @@ window.SSA=(function(){
   function answers(g){var q=new URLSearchParams();Object.keys(g||{}).forEach(function(k){
     var l=[].concat(g[k]);(l.length?l:['']).forEach(function(v){q.append('p.'+k,v==null?'':v);});});return q.toString();}
   function note(kind,m){$('errbox').innerHTML=m?'<div class="note '+kind+'" role="'+(kind?'alert':'status')+'">'+(kind?ic('warn'):'')+'<span>'+esc(m)+'</span></div>':'';}
+  // How fine the times of a column are: 0 days, 1 minutes, 2 seconds. A whole column is written one way, so that midnight
+  // among readings every five minutes says 00:00.
+  function fine(vals){var l=0;vals.forEach(function(v){var m=/^\d{4}-\d\d-\d\d[T ](\d\d:\d\d)(?::(\d\d))?/.exec(v||'');
+    if(m)l=Math.max(l,m[2]&&m[2]!=='00'?2:m[1]!=='00:00'?1:0);});return l;}
+  function moment(v,l){var m=/^(\d{4})-(\d\d)-(\d\d)(?:[T ](\d\d:\d\d)(:\d\d)?)?/.exec(v==null?'':v);
+    if(!m)return v==null?'':String(v);if(l==null)l=fine([v]);
+    return m[3]+'/'+m[2]+'/'+m[1]+(l?' '+(m[4]||'00:00')+(l>1?m[5]||':00':''):'');}
   // When the source answered. An answer is kept until the next morning run.
   function read(at){if(!at)return '';var d=new Date(at*1000),h=d.toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});
     return d.toDateString()===new Date().toDateString()?'aujourd\u2019hui \u00e0 '+h:'le '+d.toLocaleDateString('fr-FR')+' \u00e0 '+h;}
@@ -138,7 +145,7 @@ window.SSA=(function(){
   }
   function plain(p){return p&&p.lost&&p.lost.length?'<div class="msg">Couleurs non calculées pour '+p.lost.map(function(x){return '« '+esc(x)+' »';}).join(', ')+'.</div>':'';}
 
-  return {leaving:leaving,read:read,worn:worn,plain:plain,ROOT:ROOT,CSRF:CSRF,$:$,esc:esc,ic:ic,fmt:fmt,nice:nice,api:api,given:given,answers:answers,note:note,toast:toast,ask:ask,askRich:askRich,download:download,
+  return {fine:fine,moment:moment,leaving:leaving,read:read,worn:worn,plain:plain,ROOT:ROOT,CSRF:CSRF,$:$,esc:esc,ic:ic,fmt:fmt,nice:nice,api:api,given:given,answers:answers,note:note,toast:toast,ask:ask,askRich:askRich,download:download,
           closeMenus:closeMenus,toggleMenu:toggleMenu};
 })();
 </script>

@@ -131,11 +131,10 @@
       cols.forEach(function(c){var v=l.cell[c.k];p.values.forEach(function(_,n){out.push(v?v[n]:null);});});return out.concat(l.end);})};
   }
   function title(c,j){return j.heads&&j.heads[c.name]||c.label||c.name;}
-  function show(v,dec){
+  function show(v,dec,fine){
     if(v===null||v===undefined)return '';
     if(typeof v==='number')return S.fmt(v,dec===undefined?(Number.isInteger(v)?0:2):dec);
-    var d=/^(\d{4})-(\d\d)-(\d\d)(?:T(\d\d):(\d\d):\d\d)?$/.exec(v);
-    return d?d[3]+'/'+d[2]+'/'+d[1]+(d[4]&&d[4]+d[5]!=='0000'?' '+d[4]+':'+d[5]:''):String(v);
+    return /^\d{4}-\d\d-\d\d(T\d\d:\d\d:\d\d)?$/.test(v)?S.moment(v,fine):String(v);
   }
   function figure(v,c,dec){return c.pct?S.fmt(v*100,c.dec==null?2:c.dec)+' %':S.fmt(v,c.dec!=null?c.dec:dec);}
   function draw(i){
@@ -151,9 +150,10 @@
     var num=t.heads.map(function(_,n){return t.rows.some(function(r){return typeof r[n]==='number';});});
     // one column, one number of decimals
     var dec=num.map(function(is,n){return is&&t.rows.some(function(r){return typeof r[n]==='number'&&!Number.isInteger(r[n]);})?2:0;});
+    var fine=num.map(function(is,n){return is?0:S.fine(t.rows.map(function(r){return typeof r[n]==='string'?r[n]:'';}));});
     var left=t.rows.length-g.shown;
     function cell(v,n,l,total){var from=total?null:t.came?t.came[l][n]:[l,n],w=from?S.worn(j.paint,from[0],from[1]):'';
-      return '<td'+(num[n]?' class="num"':'')+(w?' style="'+w+'"':'')+'>'+esc(typeof v==='number'?figure(v,C[t.stack?t.src[l]:t.src[n]]||{},dec[n]):show(v))+'</td>';}
+      return '<td'+(num[n]?' class="num"':'')+(w?' style="'+w+'"':'')+'>'+esc(typeof v==='number'?figure(v,C[t.stack?t.src[l]:t.src[n]]||{},dec[n]):show(v,undefined,fine[n]))+'</td>';}
     body(i).innerHTML='<table class="l"><thead><tr>'+t.heads.map(function(h,n){return '<th'+(num[n]?' class="num"':'')+'>'+esc(h)+'</th>';}).join('')
       +'</tr></thead><tbody>'+t.rows.slice(0,g.shown).map(function(r,l){return '<tr>'+r.map(function(v,n){return cell(v,n,l);}).join('')+'</tr>';}).join('')+'</tbody>'
       +(j.totals&&!b.pivot?'<tfoot><tr>'+j.totals.map(function(v,n){return v==null&&!n?'<td>Total</td>':cell(v,n,0,true);}).join('')+'</tr></tfoot>':'')+'</table>'
