@@ -3,6 +3,7 @@ sql:
   # enforced twice: as a statement_timeout on the read-only connection, and as a check on the measured time
   timeout_ms: 30000
   max_rows: 10000
+  # one exception, in kit/superset/atelier/compiler.py: a table carried over from SSRS reads up to 50 000 (IMPORTED_MAX_ROWS)
   # schemas a query may read. A table anywhere else is refused before it reaches the database.
   allowed_schemas: [bi]
   forbidden_functions:

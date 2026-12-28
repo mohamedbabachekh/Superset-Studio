@@ -45,6 +45,8 @@ OPERATORS: dict[str, tuple[str, int]] = {
 }
 
 HARD_MAX_ROWS = 10000      # policies.yaml: sql.max_rows; wins over anything a view asks for
+IMPORTED_MAX_ROWS = 50000      # a table carried over from SSRS, which had no limit: a cross-table reads many lines
+IMPORTED_MAX_CELLS = 1000000   # … as long as they fit in memory: a very wide table reads fewer lines
 HARD_TIMEOUT_MS = 30000
 MAX_IN_VALUES = 200        # a filter, not a smuggled table
 MAX_COLUMNS = 25
@@ -57,6 +59,21 @@ def is_imported(view) -> bool:
     """A view that carries one RDL's query. The name says it, so it survives an export and an import;
     it is kept out of the catalogue, and it runs as the report ran it (see `compile_query`)."""
     return str((view or {}).get("view_id") or "").startswith("rdl.q_")
+
+
+def most_rows(view, limit=None, width: int = 1) -> int:
+    """How many lines a table of `width` columns may read. On an imported table 10 000, which is what the import
+    writes, means « everything »; a lower figure, on the table or on the view, was chosen and stands."""
+    own = int((view or {}).get("max_rows") or HARD_MAX_ROWS)
+    most = min(own, HARD_MAX_ROWS)
+    if is_imported(view) and own >= HARD_MAX_ROWS:
+        most = max(HARD_MAX_ROWS, min(IMPORTED_MAX_ROWS, IMPORTED_MAX_CELLS // max(1, width)))
+    asked = int(limit or most)
+    return max(1, most if asked >= HARD_MAX_ROWS else min(asked, most))
+
+
+def said_rows(n: int) -> str:
+    return f"{n:,}".replace(",", "\u202f")
 
 
 class Refused(Exception):
@@ -440,8 +457,7 @@ def compile_query(view: dict, engine, columns: list, filters: list, sort=None, l
             "retirez les valeurs détaillées."
         )
 
-    cap = max(1, min(int(limit or view.get("max_rows") or HARD_MAX_ROWS),
-                     int(view.get("max_rows") or HARD_MAX_ROWS), HARD_MAX_ROWS))
+    cap = most_rows(view, limit, len(columns))
 
     backend = getattr(engine.dialect, "name", "postgresql")
     top, tail = _row_limit(backend, cap + 1)      # one more than shown: the only way to KNOW it was cut

@@ -452,13 +452,12 @@ def install(app) -> None:  # noqa: ANN001
                 raise Refused("Ce tableau lit aussi une vue qui n’est plus publiée.")
             if not ask:
                 with sources.engine_for(sources.get_database(view["database_id"])) as engine:
-                    compile_query(given.view(view, engine.dialect.name), engine, other.columns, other.filters, None, calc.HARD_MAX_ROWS)
+                    compile_query(given.view(view, engine.dialect.name), engine, other.columns, other.filters)
                 continue
             if _down.get(view["database_id"], 0) > time.time():
                 raise Refused(UNREACHABLE, 503)
             with _open(view) as engine:
-                compiled = compile_query(given.view(view, engine.dialect.name), engine, other.columns, other.filters, None,
-                                         calc.HARD_MAX_ROWS)
+                compiled = compile_query(given.view(view, engine.dialect.name), engine, other.columns, other.filters)
                 _names, rows, _ms, cut = _execute(engine, compiled)
             other.give([[_jsonable(c) for c in r] for r in rows], cut)
 
@@ -556,7 +555,7 @@ def install(app) -> None:  # noqa: ANN001
             "sql": compiled.sql if may_publish() else None,
             "params": {k: str(v) for k, v in compiled.params.items()} if may_publish() else None,
             "grouped": compiled.grouped, "ms": ms,
-            "truncated": truncated, "cap": compiled.cap,
+            "truncated": truncated, "cap": min(compiled.cap, table.cap) if table.late else compiled.cap,
             "totals": totals, "heads": table.heads or None, "paint": table.paint and table.paint.doc(),
         })
 
@@ -631,7 +630,6 @@ def install(app) -> None:  # noqa: ANN001
         columns = payload.get("columns") or []
         who = getattr(current_user, "username", "?")
 
-        cap = int(payload.get("limit") or view["max_rows"])
         try:
             given = _given(payload)
             payload = given.spec(payload)
@@ -651,7 +649,7 @@ def install(app) -> None:  # noqa: ANN001
                     view = given.view(view, engine.dialect.name)
                     compiled = compile_query(view, engine, table.base, table.filters, table.sort, table.limit)
                     _names, rows, ms, truncated = _execute(engine, compiled)
-                    cap = min(compiled.cap, cap) if table.late else compiled.cap
+                    cap = min(compiled.cap, table.cap) if table.late else compiled.cap
                     totals = None
                     tot = None if table.tests or table.tops else compile_totals(view, engine, table.base, table.filters)
                     if tot is not None:

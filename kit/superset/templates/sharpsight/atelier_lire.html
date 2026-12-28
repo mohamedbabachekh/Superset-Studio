@@ -114,14 +114,14 @@
     if(p.stack){
       heads.push('Indicateur');cols.forEach(function(c){heads.push(over(c)||p.head||'Valeur');});src=[];
       lines.forEach(function(l){p.values.forEach(function(v,n){src.push(at[v]);
-        came.push(p.rows.map(function(c){return [l.n,at[c]];}).concat([null],cols.map(function(c){return c.k in l.at?[l.at[c.k],at[v]]:null;})));
+        came.push(p.rows.map(function(c){return [l.n,at[c]];}).concat([null],cols.map(function(c){return [c.k in l.at?l.at[c.k]:null,at[v]];})));
         rows.push(l.head.concat([lab[v]],cols.map(function(c){var x=l.cell[c.k];return x?x[n]:null;})));});});
       return {heads:heads,rows:rows,src:src,came:came,stack:true};
     }
     cols.forEach(function(c){p.values.forEach(function(v){heads.push(over(c)+(p.values.length>1?' · '+lab[v]:''));src.push(at[v]);});});
     side.forEach(function(c){heads.push(lab[c]);src.push(at[c]);});
     lines.forEach(function(l){var out=p.rows.map(function(c){return [l.n,at[c]];});
-      cols.forEach(function(c){p.values.forEach(function(v){out.push(c.k in l.at?[l.at[c.k],at[v]]:null);});});
+      cols.forEach(function(c){p.values.forEach(function(v){out.push([c.k in l.at?l.at[c.k]:null,at[v]]);});});
       came.push(out.concat(side.map(function(c){return [l.n,at[c]];})));});
     return {heads:heads,src:src,came:came,rows:lines.map(function(l){var out=l.head.slice();
       cols.forEach(function(c){var v=l.cell[c.k];p.values.forEach(function(_,n){out.push(v?v[n]:null);});});return out.concat(l.end);})};

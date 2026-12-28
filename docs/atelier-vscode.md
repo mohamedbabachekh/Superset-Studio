@@ -83,6 +83,13 @@ La formule répond un nom de couleur (`Red`, `Gold`, `Lime`…) ou un code `#FFC
 Une case vide compte pour 0, comme dans SSRS : écrivez `SI(ET(NON(VIDE([taux])); [taux] < 95); "Red")` pour l’écarter.
 Dans un rapport importé, la règle peut lire une colonne de la requête que le tableau n’affiche pas. Les couleurs vont aussi
 dans Excel, pas dans le CSV. À l’écran : une colonne, puis « Colorer selon une valeur ».
+Dans un tableau croisé, une case sans aucune ligne reste sans couleur, sauf si la règle dit quoi en faire :
+`SI(VIDE([taux]); "#EEF2F7"; …)`.
+
+## Nombre de lignes
+
+`limit: 10000` lit 10 000 lignes au plus. Dans un tableau importé de SSRS, la même valeur veut dire « tout », jusqu’à 50 000 lignes,
+ou moins si le tableau est très large. Une valeur plus basse est respectée partout.
 
 ## Tableau croisé, graphique
 

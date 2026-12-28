@@ -114,7 +114,7 @@ window.SSA=(function(){
 
   // The colour of a cell. The server only sends #rrggbb; anything else would be ignored here too.
   function worn(p,row,col){
-    var line=p&&p.cols&&p.cols[col],n=line&&row!=null?line[row]:null,one=n==null?null:p.pairs[n],hex=/^#[0-9a-f]{6}$/;
+    var line=p&&p.cols&&p.cols[col],n=line&&row!=null?line[row]:null,one=row==null?p&&p.empty&&p.empty[col]:n==null?null:p.pairs[n],hex=/^#[0-9a-f]{6}$/;
     if(!one)return '';
     var fill=hex.test(one[0]||'')?one[0]:'',ink=hex.test(one[1]||'')?one[1]:'';
     return fill?'background-color:'+fill+';color:'+(ink||'#1b2733')+';--wash:color-mix(in srgb,'+(ink||'#1b2733')+' 16%,transparent)'

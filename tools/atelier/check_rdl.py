@@ -251,7 +251,7 @@ try:
     t.finish([["x", 1]], None, True)
     ok("a sum over cut lines is refused", False)
 except Refused as exc:
-    ok("a sum over cut lines is refused", "plus de 10000" in exc.message, exc.message)
+    ok("a sum over cut lines is refused", "plus de 50\u202f000" in exc.message, exc.message)
 
 # ── colours ──
 GOLD, LIME, RED, DARK = "#ffd700", "#00ff00", "#ff0000", "#1b2733"
@@ -309,5 +309,25 @@ t.finish([[1], [5]], None, True)
 ok("a colour that reads every line has none once lines were cut", t.paint.lost == ["a"] and not t.paint.cols)
 t = calc.Table(view, [{"name": "a", "fill": "SI([gone] < 5; \"Red\")"}])
 ok("a broken rule leaves the table standing", t.finish([[1]])[0] == [[1]] and t.paint.lost == ["a"] and "Couleur de" in t.why)
+
+# ── what an SSRS table may read, its empty cells, its figures sent as text ──
+from atelier.compiler import most_rows  # noqa: E402
+ok("50 000 lines for an SSRS table, fewer if it is very wide or if somebody chose fewer", [
+    most_rows(view), most_rows(view, 10000, 10), most_rows(view, 1000), most_rows(view, 10000, 50), most_rows(view, 10000, 250),
+    most_rows(dict(view, max_rows=5000), 10000)] == [50000, 50000, 1000, 20000, 10000, 5000])
+ok("10 000 for any other", [most_rows({"view_id": "bi.x", "max_rows": m}, n) for m, n in ((10000, 10000), (90000, 50000), (500, None))] == [10000, 10000, 500])
+view = {"view_id": "rdl.q_x", "max_rows": 10000, "columns": [{"name": n, "type": t, "aggs": ["max"]} for n, t in (("l", "string"), ("d", "number"), ("v", "number"), ("w", "number"))]}
+cols = [{"name": "l"}, {"name": "d"}, {"name": "v", "fill": 'SI(VIDE([v]); "Silver"; SI([v] < 5; "Lime"))'}, {"name": "w", "fill": 'SI([w] < 5; "Lime")'}]
+cross = {"rows": ["l"], "cols": ["d"], "values": ["v", "w"]}
+t = calc.Table(view, cols, pivot=cross)
+rows, _t, _c = t.finish([["01", "2026", "7", "1"], ["01", "2027", "3", "1.50"], ["02", "2026", ".5", "1"]])
+ok("figures sent as text become numbers, codes and headings stay", rows == [["01", "2026", 7, "1"], ["01", "2027", 3, "1.50"], ["02", "2026", .5, "1"]], rows)
+ok("an empty cell wears what its rule says of an empty one, nothing otherwise", t.paint.empty == {2: ("#c0c0c0", DARK)} and t.paint.doc()["empty"], t.paint.empty)
+_h, out, _s, came = exporters._crossed(t.shown, rows, cross)
+ok("found again in the crossed layout", out[1] == ["02", .5, "1", None, None] and [t.paint.at(*x) for x in came[1][3:]] == [("#c0c0c0", DARK), None], came)
+rows = [[v] for v in ("0042", "1")]
+calc.as_figures(rows, 0)
+ok("one code keeps the whole column as text", rows == [["0042"], ["1"]])
+ok("no line, no crash", calc.Table(view, cols, pivot=cross).finish([])[0] == [])
 print("ALL PASS" if not bad else f"{bad} FAILED")
 sys.exit(bool(bad))

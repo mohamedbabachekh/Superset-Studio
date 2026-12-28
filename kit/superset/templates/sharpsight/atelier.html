@@ -143,7 +143,7 @@
     $('btn-exp').disabled=!(st.last&&st.last.rows.length);
     document.querySelectorAll('[data-export="xlsx"],[data-export="csv"]').forEach(function(b){b.hidden=!!(x&&x.exportable===false);});
     $('it-copy').disabled=!st.cols.length;
-    $('lim').value=String(st.limit);$('tot').checked=st.totals;$('tight').checked=st.dens==='tight';
+    $('lim').value=String(st.limit);$('lim').lastElementChild.textContent=String(st.view).indexOf('rdl.q_')===0?'Tout, jusqu’à 50\u202f000':'10\u202f000';$('tot').checked=st.totals;$('tight').checked=st.dens==='tight';
   }
 
   // ── the data panel ──

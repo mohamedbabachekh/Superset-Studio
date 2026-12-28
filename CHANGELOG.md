@@ -3,6 +3,21 @@
 Versions are the date a bundle was built (`sharpsight-superset-devkit-<version>.tar.gz`). Everything below was
 built and verified on a running kit before it was written down.
 
+## Not in a bundle yet — long SSRS tables (2026-12-28)
+
+Found by running « Taux_de_Charge_Liens_IP_J1 » on real data: right colours, but a refusal instead of the table.
+
+- **A table carried over from SSRS reads up to 50,000 lines** instead of 10,000, fewer when it is very wide (1,000,000 cells, never
+  under 10,000 lines). A lower limit set on the table or the view still counts. Everything else stays at 10,000. In these tables, « limit: 10000 » means
+  « everything », as the import has always written it; no saved report was changed.
+- **Empty cells of a cross-table** wear the colour the author gave to an empty one (`IsNothing` in the rule). Rules that say nothing of
+  it leave the cell plain: « < 80, green » would paint green what was never measured. SSRS probably does paint those.
+- **Figures the source sends as text** come out as numbers, in the page and in Excel, when the view calls the column a number and all of
+  it is plain figures. Codes (0042), figures already written out (12.50) and the headings of a cross-table stay as they are.
+- Memory for one table: about 210 MB at 50,000 × 10, under 400 MB for the widest. Fine on a server, tight on a laptop.
+- **Not checked**: how many lines that report really has (the run stopped at 10,001), and anything against SSRS.
+- Tests: `check_rdl.py`, `grands.py`.
+
 ## Not in a bundle yet — colours that follow the figures (2026-12-28)
 
 - **Colour rules on table cells**, background and text: on the page, in the builder, in Excel, in the YAML files (`fill`, `ink`).

@@ -8,6 +8,7 @@ as `#rrggbb`. Anything else is no colour. So are white and « Transparent »: th
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 RULES = ("fill", "ink")
 
@@ -59,10 +60,10 @@ def _apart(a: str, b: str) -> float:
     return (x + 0.05) / (y + 0.05)
 
 
-def pair(fill, ink) -> tuple[str | None, str | None] | None:
+@lru_cache(4096)
+def _pair(fill: str | None, ink: str | None) -> tuple[str | None, str | None] | None:
     """What one cell wears. On a colour, the text is always one that can be read; without one, black and white
     text is the table's own."""
-    fill, ink = colour(fill), colour(ink)
     if fill == "#ffffff":
         fill = None
     if fill is None:
@@ -72,12 +73,18 @@ def pair(fill, ink) -> tuple[str | None, str | None] | None:
     return fill, ink
 
 
+def pair(fill, ink) -> tuple[str | None, str | None] | None:
+    return _pair(colour(fill), colour(ink))
+
+
 class Paint:
     """The colours of a table: a few pairs, and which one each cell of a coloured column wears.
+    `empty` is what the cells of a cross-table wear where there is no line, by column.
     `lost` names the columns whose rule could not be worked out."""
 
-    def __init__(self, columns: dict, lost: list):
+    def __init__(self, columns: dict, lost: list, empty: dict | None = None):
         self.pairs, self.cols, self.lost, known = [], {}, lost, {}
+        self.empty = {at: one for at, one in (empty or {}).items() if one is not None}
         for at, cells in columns.items():
             line = []
             for one in cells:
@@ -89,10 +96,13 @@ class Paint:
                 self.cols[at] = line
 
     def at(self, row: int | None, column: int) -> tuple[str | None, str | None] | None:
+        if row is None:
+            return self.empty.get(column)
         cells = self.cols.get(column)
-        n = cells[row] if cells and row is not None and row < len(cells) else None
+        n = cells[row] if cells and row < len(cells) else None
         return None if n is None else self.pairs[n]
 
     def doc(self) -> dict | None:
         """As the page receives it."""
-        return {"pairs": self.pairs, "cols": self.cols, "lost": self.lost} if self.cols or self.lost else None
+        return {"pairs": self.pairs, "cols": self.cols, "lost": self.lost,
+                "empty": self.empty} if self.cols or self.empty or self.lost else None

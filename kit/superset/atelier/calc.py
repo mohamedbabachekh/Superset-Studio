@@ -26,7 +26,7 @@ import math
 import re
 
 from .colours import RULES, Paint, pair
-from .compiler import HARD_MAX_ROWS, IMPORTED_MAX_COLUMNS, MAX_COLUMNS, Refused, is_imported
+from .compiler import HARD_MAX_ROWS, IMPORTED_MAX_COLUMNS, MAX_COLUMNS, Refused, is_imported, most_rows, said_rows
 
 MAX_FORMULA = 1000
 IMPORTED_MAX_FORMULA = 4000      # a chain of SSRS conditions, written out
@@ -510,6 +510,20 @@ def _keeps(f: dict):
     return test
 
 
+_FIGURE = re.compile(r"-?(?:0|[1-9]\d{0,14}|(?:0|[1-9]\d{0,8})?\.\d{0,5}[1-9])")
+
+
+def as_figures(rows: list, at: int) -> None:
+    """Turn a column of figures written as text into numbers, all of it or none: a code such as 0042, a figure its
+    author wrote out (« 12.50 ») or one stray word leaves the column as it came."""
+    said = [r[at] for r in rows if r[at] is not None]
+    if any(isinstance(v, str) for v in said) and all(
+            _FIGURE.fullmatch(v) if isinstance(v, str) else isinstance(v, (int, float)) and not isinstance(v, bool) for v in said):
+        for r in rows:
+            if isinstance(r[at], str):
+                r[at] = float(r[at]) if "." in r[at] else int(r[at])
+
+
 def worked(c: dict) -> bool:
     """Whether a column is worked out here rather than read from the view."""
     return bool(c.get("formula") or c.get("lookup"))
@@ -532,7 +546,7 @@ class Other:
 
     def give(self, rows: list, truncated: bool) -> None:
         if truncated:
-            raise Refused(f"Ce tableau cherche dans une autre requête, qui renvoie plus de {HARD_MAX_ROWS} lignes.", 422)
+            raise Refused(f"Ce tableau cherche dans une autre requête, qui renvoie plus de {said_rows(len(rows))} lignes.", 422)
         every = _Lines(_plain_line({c["name"]: _value(v) for c, v in zip(self.columns, r)}) for r in rows)
         for r in every:
             r.all = every
@@ -648,7 +662,20 @@ class Table:
                         self.lost.append(self.said[c["name"]])
                         self.why = f"Couleur de « {self.said[c['name']]} » : {exc.message}"
         self.active = self.active or bool(self.rules or self.lost)
+        # A cross-table has cells no line fills. They wear a colour only if the rule says what an empty one wears:
+        # « < 80, green » would otherwise paint green what was never measured.
+        inside = set((pivot.get("values") or []) if isinstance(pivot, dict) and pivot.get("cols") else [])
+        self.hollow = {at for at, c in enumerate(self.shown) if c["name"] in inside
+                       and any(re.search(r"\b(?:SI)?VIDE\s*\(", str(c.get(what) or "")) for what in RULES)}
         self.base = self.base + self.beside
+        self.cap = most_rows(view, self.wanted, len(self.base))            # what is shown at most
+        self.most = most_rows(view, None, len(self.base))                  # what is read at most, to work it out
+        # Some sources send figures as text. A column the view calls a number is shown as one when all it holds are
+        # plain figures; not the headings of a cross-table: a year there would be written « 2 026 ».
+        kinds, pivoted = {c["name"]: c.get("type") for c in view.get("columns") or []}, pivot if isinstance(pivot, dict) else {}
+        heading = set(pivoted.get("cols") or []) | set(pivoted.get("cols_on") or [])
+        self.figures = [at for at, c in enumerate(self.shown) if is_imported(view) and not worked(c)
+                        and kinds.get(c.get("name")) == "number" and c.get("name") not in heading]
 
         asked, self.filters = self.filters, []
         for f in asked:
@@ -784,7 +811,9 @@ class Table:
             line.mine, line.all, line.raw, line.at, line.read = mine, every, {}, 0, 0
             for c in names:
                 agg, name = c.get("agg") or "none", c["name"]
-                if agg in ("none", "min", "max"):                     # one of the values, kept as the source gave it
+                if len(mine) == 1 and agg in ("none", "min", "max"):  # most groups of a long cross-table
+                    line[name], line.raw[name] = mine[0][name], mine[0].raw[name]
+                elif agg in ("none", "min", "max"):                     # one of the values, kept as the source gave it
                     pick = [r for r in mine if r.get(name) is not None]
                     one = (mine[0] if mine else None) if agg == "none" else (min if agg == "min" else max)(
                         pick, key=lambda r: _rank(r[name])) if pick else None
@@ -813,12 +842,18 @@ class Table:
         return out
 
     def finish(self, rows: list, totals: list | None = None, truncated: bool = False):
+        out = self._finished(rows, totals, truncated)
+        for at in self.figures:
+            as_figures(out[0], at)
+        return out
+
+    def _finished(self, rows: list, totals: list | None, truncated: bool):
         if not self.active:
             return rows, totals, truncated
         own = False
         if truncated and (self.tout or self.tops or (self.grouping and self.sums)):
             raise Refused(f"Ce tableau se calcule sur toutes les lignes de sa requête, et elle en renvoie plus de "
-                          f"{HARD_MAX_ROWS}. Ajoutez un filtre pour en lire moins.", 422)
+                          f"{said_rows(self.most)}. Ajoutez un filtre pour en lire moins.", 422)
         names, every, lines = [c.get("name") for c in self.base], _Lines(), []
         for row in rows:
             line = _plain_line({n: _value(v) for n, v in zip(names, row)})
@@ -850,8 +885,7 @@ class Table:
         elif any(s.get("name") in self.needs for s in self.sorts):
             lines = self._sorted(lines, [s for s in self.sorts if s.get("name") in self.said])
         if self.late:
-            keep = max(1, min(int(self.wanted or HARD_MAX_ROWS), HARD_MAX_ROWS))
-            truncated, lines = truncated or len(lines) > keep, lines[:keep]
+            truncated, lines = truncated or len(lines) > self.cap, lines[:self.cap]
 
         shown, out = [c.get("name") for c in self.shown], []
         read = 0
@@ -879,7 +913,7 @@ class Table:
 
     def _painted(self, lines: list, truncated: bool) -> Paint | None:
         """The colours of the lines shown. A sum over lines that were cut would paint the wrong one: no colour then."""
-        lost, columns = list(self.lost), {}
+        lost, columns, empty = list(self.lost), {}, {}
         for at, what, work, over, alike in self.rules:
             if (over and truncated) or any(line[a] != line[b] for a, b in alike for line in lines):
                 lost.append(self.said[self.shown[at]["name"]])
@@ -892,9 +926,13 @@ class Table:
                     on.at, on.read = line.at, line.read
                 line.mine.memo = on.mine.memo = None
                 cells.setdefault(line.at, {})[what] = work(on)
+            if at in self.hollow and lines:
+                none = _plain_line(dict.fromkeys(lines[0]))
+                none.mine, none.all = _Lines(), lines[0].all
+                empty.setdefault(at, {})[what] = work(none)
         paint = Paint({at: [pair(c.get("fill"), c.get("ink")) for c in cells.values()] for at, cells in columns.items()},
-                      list(dict.fromkeys(lost)))
-        return paint if paint.cols or paint.lost else None
+                      list(dict.fromkeys(lost)), {at: pair(c.get("fill"), c.get("ink")) for at, c in empty.items()})
+        return paint if paint.cols or paint.empty or paint.lost else None
 
     @staticmethod
     def _said(v, dated: bool):

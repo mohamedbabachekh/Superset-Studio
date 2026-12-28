@@ -241,7 +241,7 @@ def _stacked(at: dict, label: dict, rows: list, pivot: dict) -> tuple:
     for start, cells, first in lines.values():
         for v in pivot["values"]:
             out.append([*start, label[v], *[cells[k][0][at[v]] if k in cells else None for k in over]])
-            came.append([*[(first, at[c]) for c in pivot["rows"]], None, *[(cells[k][1], at[v]) if k in cells else None for k in over]])
+            came.append([*[(first, at[c]) for c in pivot["rows"]], None, *[(cells[k][1] if k in cells else None, at[v]) for k in over]])
             source.append(at[v])
     return titles, out, source, came
 
@@ -275,7 +275,7 @@ def _crossed(columns: list, rows: list, pivot: dict) -> tuple:
         " · ".join(map(_said, k[:len(pivot["cols"])])) + (f" · {label[v]}" if many else "") for k in over for v in pivot["values"]] + [label[c] for c in side]
     source = [at[c] for c in pivot["rows"]] + [at[v] for _k in over for v in pivot["values"]] + [at[c] for c in side]
     gap = [None] * len(pivot["values"])
-    came = [[(first, at[c]) for c in pivot["rows"]] + [(on[k], at[v]) if k in on else None for k in over for v in pivot["values"]]
+    came = [[(first, at[c]) for c in pivot["rows"]] + [(on.get(k), at[v]) for k in over for v in pivot["values"]]
             + [(first, at[c]) for c in side] for first, on in froms.values()]
     return titles, [list(start[:len(pivot["rows"])]) + [v for k in over for v in cells.get(k, gap)] + ends[start]
                     for start, cells in lines.items()], source, came
