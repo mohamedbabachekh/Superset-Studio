@@ -209,6 +209,16 @@ def catalogue() -> list[dict]:
     return out
 
 
+def offered(everything: bool) -> list[dict]:
+    """What the data picker lists: enabled views, without columns or SQL. `everything` adds the queries that came from
+    SSRS; `asks` says the query waits for the parameters of its own report, and cannot start another one."""
+    only = "" if everything else "and (left(view_id, 6) <> 'rdl.q_' or listed)"
+    return [dict(r._mapping) for r in _session().execute(text(
+        f"""select view_id as id, label, description, certified, domaine, thematique, audience, database_id,
+                   left(view_id, 6) = 'rdl.q_' as ssrs, coalesce(definition_sql, '') like '%{{{{%' as asks
+            from {TABLE} where enabled {only} order by lower(coalesce(label, view_id))"""))]
+
+
 def change_views(view_ids: list, **fields) -> int:
     """File, open, offer or withdraw several views at once. Only these columns, whatever is asked."""
     allowed = {k: v for k, v in fields.items() if k in ("domaine", "thematique", "audience", "listed", "enabled")}

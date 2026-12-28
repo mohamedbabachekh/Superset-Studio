@@ -466,6 +466,56 @@ try {
     } finally { await js("window.__d=0;SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); }
     ws.close(); chrome.kill(); process.exit(0);
   }
+  // « data »: choosing among 1,700 queries. An empty catalogue (as on .119 on 2026-12-28) still offers what came from SSRS.
+  if (STEPS === "data") {
+    const pass = async (what, expr) => { const r = await js(expr); console.log((r ? "  PASS " : "  FAIL ") + what); };
+    const lines = "[...document.querySelectorAll('#d-list .it')]", type = (t) => js("(function(){var i=document.getElementById('d-q');i.value=" + JSON.stringify(t) + ";i.dispatchEvent(new Event('input',{bubbles:true}));})()");
+    await go(BASE + "/sharpsight/atelier/"); await until("document.getElementById('data-name')&&document.getElementById('data-name').textContent", "the builder", 30000); await sleep(500);
+    await click("#btn-data"); await until(lines + ".length", "the list"); await sleep(300); await shot("data-1", false);
+    await pass("everything published is there, SSRS included", "parseInt(document.getElementById('d-n').textContent.replace(/\\D/g,''))>1600&&" + lines + ".some(b=>/SSRS/.test(b.innerText))");
+    await type("drop zone nexist pas"); await pass("nothing found is said", "/Rien ne correspond/.test(document.getElementById('d-list').innerText)");
+    await type("QUALITE region"); await sleep(100); await pass("accents and capitals do not matter", lines + ".some(b=>/Qualité par région/.test(b.innerText))");
+    await type(""); await js("var s=document.querySelector('#dlg [data-facet=domaine]');s.value='Outils Performance';s.dispatchEvent(new Event('change',{bubbles:true}))"); await sleep(200);
+    await pass("a domain narrows it", lines + ".length>0&&" + lines + ".every(b=>/Outils Performance/.test(b.innerText))"); await shot("data-2", false);
+    await js("(" + lines + ".find(b=>!b.disabled)).click()"); await until("!document.getElementById('dlg').open&&document.querySelectorAll('#fields [data-tick]').length", "its columns", 20000); await sleep(300);
+    await pass("its columns are offered, and no base was asked", "document.getElementById('data-name').textContent.length>3&&/Choisissez les colonnes/.test(document.getElementById('res').innerText)"); await shot("data-3", false);
+    // the state .119 is in: nothing in the short catalogue
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: "var f=window.fetch;window.fetch=function(u,o){return /api\\/views$/.test(String(u))?Promise.resolve(new Response(JSON.stringify({views:[]}),{headers:{'Content-Type':'application/json'}})):f.call(this,u,o);};" });
+    await go(BASE + "/sharpsight/atelier/"); await until("document.querySelector('#res [data-pick]')", "the invitation", 30000); await sleep(400); await shot("data-4", false);
+    await js("document.querySelector('#res [data-pick]').click()"); await until(lines + ".length", "the list"); await pass("an empty short list still leads to all the data", lines + ".length===60");
+    // a report saved on an SSRS query opens again (the query itself is not sent: `run` is answered here)
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: "var g=window.fetch;window.fetch=function(u,o){return /api\\/run$/.test(String(u))?Promise.resolve(new Response(JSON.stringify({error:'essai'}),{status:409,headers:{'Content-Type':'application/json'}})):g.call(this,u,o);};" });
+    await js("(async function(){var v=(await SSA.api('catalogue')).views.find(x=>x.ssrs&&!x.asks),c=(await SSA.api('views?seule='+encodeURIComponent(v.id))).views[0].columns[0];window.__s=(await SSA.api('reports',{body:{slug:null,name:'Essai données',state:{view:v.id,columns:[{name:c.name,agg:'none'}],filters:[],sort:[],limit:200}}})).slug;})().catch(e=>{window.__s='!'+e.message})");
+    await until("window.__s", "the report"); const slug = await js("window.__s"); if (slug[0] === "!") throw new Error(slug);
+    try {
+      await go(BASE + "/sharpsight/atelier/?rapport=" + slug); await until("document.getElementById('rname').value==='Essai données'", "it again", 20000); await sleep(500);
+      await pass("a report saved on an SSRS query opens again", "document.querySelectorAll('#cols .chip').length===1&&document.querySelectorAll('#fields [data-tick]').length>0&&!/ne peut plus/.test(document.body.innerText)");
+    } finally { await js("window.__d=0;SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); }
+    ws.close(); chrome.kill(); process.exit(0);
+  }
+  // « leave »: going away with work not saved. Our box, never the browser's, and only when something differs from what was saved.
+  if (STEPS === "leave") {
+    const pass = async (what, expr) => console.log(((await js(expr)) ? "  PASS " : "  FAIL ") + what), quiet = (what) => console.log((dialogs.length ? "  FAIL " : "  PASS ") + what);
+    const q = { slug: null, name: "Essai quitter", state: { view: "rapports.v_qualite_region_jour", columns: [{ name: "region", agg: "none" }, { name: "qoe_score", agg: "avg" }], filters: [], sort: [], limit: 1000, totals: true } };
+    await go(BASE + "/sharpsight/atelier/rapports/"); await until("document.querySelector('#list tbody tr')", "the reports");
+    await js("SSA.api('reports',{body:" + JSON.stringify(q) + "}).then(j=>{window.__s=j.slug},e=>{window.__s='!'+e.message})"); await until("window.__s", "the report");
+    const slug = await js("window.__s"); if (slug[0] === "!") throw new Error(slug);
+    const open = async () => { await go(BASE + "/sharpsight/atelier/?rapport=" + slug); await until("document.querySelector('table.r tbody tr')&&!document.querySelector('.res.busy')", "the editor", 30000); await sleep(400); };
+    const total = () => js("(function(){var t=document.getElementById('tot');t.checked=!t.checked;t.dispatchEvent(new Event('change',{bubbles:true}));})()"), bar = "[...document.querySelectorAll('a[href]')].find(a=>!a.closest('#ss-atelier')&&/\\/(dashboard|chart)\\/list/.test(a.href))";
+    const away = "!document.querySelector('#ss-atelier table.r')&&/list/.test(location.pathname)", asks = "document.getElementById('dlg')&&document.getElementById('dlg').open";
+    try {
+      await open(); await until(bar, "Superset's bar");
+      await total(); await sleep(500); await js(bar + ".click()"); await until(asks, "our box"); await shot("leave-box", false);
+      await pass("three ways out, in our own box", "[...document.querySelectorAll('#dlg button')].map(b=>b.innerText).join('|')==='Rester|Quitter sans enregistrer|Enregistrer'&&/Essai quitter/.test(document.getElementById('dlg').innerText)");
+      await js("document.querySelector('#dlg button').click()"); await sleep(400); await pass("« Rester » stays, the work with it", "!(" + asks + ")&&document.querySelector('table.r')&&!document.getElementById('btn-save').disabled");
+      await total(); await sleep(500); await pass("a change that was undone is not one", "document.getElementById('btn-save').disabled");
+      await js(bar + ".click()"); await until(away, "the other page", 20000); quiet("so nothing is asked");
+      await open(); await total(); await js(bar + ".click()"); await until(asks, "our box"); await js("document.querySelector('#dlg [value=go]').click()"); await until(away, "the other page", 20000); quiet("« Quitter » leaves, without the browser's box");
+      await open(); await pass("and nothing was saved", "document.getElementById('tot').checked"); await total(); await js(bar + ".click()"); await until(asks, "our box"); await js("document.querySelector('#dlg [value=save]').click()"); await until(away, "the other page", 20000); quiet("« Enregistrer » saves, then goes");
+      await open(); await pass("and it was saved", "!document.getElementById('tot').checked");
+    } finally { dialogs.length = 0; await go(BASE + "/sharpsight/atelier/rapports/"); await js("window.__d=0;SSA.api('reports/" + slug + "',{method:'DELETE'}).then(()=>{window.__d=1})"); await until("window.__d", "the clean-up"); }
+    ws.close(); chrome.kill(); process.exit(0);
+  }
   if (STEPS === "edit") {
     await go(BASE + "/sharpsight/atelier/rapports/"); await until("document.querySelector('#list tbody tr')", "the reports");
     await say("no duplicates button", "!document.getElementById('b-dup')"); await shot("80-reports", false);
@@ -619,10 +669,7 @@ try {
   // « kinds » checks the database-type facet, which only shows itself once two families are published.
   if (STEPS === "kinds") {
     await go(BASE + "/sharpsight/atelier/");
-    await until("document.querySelector('#ss-atelier #facets')", "the builder facets");
-    await sleep(1000);
-    await say("builder facets", "[...document.querySelectorAll('#ss-atelier #facets select')].map(s=>s.id+': '+[...s.options].map(o=>o.text).join(' | '))");
-    await shot("27-facet-builder", false);
+    await until("document.querySelector('#ss-atelier #btn-data')", "the builder"); await sleep(1000);
     await go(BASE + "/sharpsight/atelier/config/");
     await until("document.querySelector('#ss-atelier #f-q')", "the console filters");
     await sleep(800);

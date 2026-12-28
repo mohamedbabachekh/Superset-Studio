@@ -3,6 +3,22 @@
 Versions are the date a bundle was built (`sharpsight-superset-devkit-<version>.tar.gz`). Everything below was
 built and verified on a running kit before it was written down.
 
+## Not in a bundle yet — the reports' cache, the data picker, leaving a report (2026-12-28)
+
+- **What a source answered is kept in Redis** until the next morning run (07:00) and half a day past it (`atelier/cache.py`), under the
+  dashboards' rules and settings: opening a report does not query Oracle or the CEM for an ordinary reader, who is told when the table
+  will be filled; PostgreSQL and SQL Server are read at once; an administrator named in `DEVKIT_FORCE_USERS` reads what is missing and has
+  « Relire les sources ». `SHARPSIGHT_ATELIER_MISS=source` lets readers fill what is missing. Editing a table still goes to the source.
+- The page and the workbooks say when the data was read. If a fresh reading fails, the one before stays, and the page says so.
+- One query for a hundred simultaneous readers. 16 MB for one answer, 256 MB for all (`SHARPSIGHT_ATELIER_CACHE_ENTRY_MB`, `_CACHE_MB`).
+- **The morning run** (`atelier/refresh.py`): what readers opened in the last seven days, asked again as they asked it, « hier » worked out
+  anew; the CEM three at a time, 900 s, three tries, nothing after 12:00. **Nothing starts it yet**: it has to follow the dashboards' own run.
+- **Choosing the data of a new report** is a box with a search and filters. It holds the queries that came from SSRS; the menu it replaces
+  did not, and was empty where nothing else was published. A query that waits for its report's parameters is shown, not selectable.
+- **Leaving with changes not saved** opens our own box (stay, leave, save), and only if something differs from what was saved. Closing the tab,
+  reloading and « back » still get the browser's box: no page can change that one.
+- **Not checked**: the morning run against the real Oracle and CEM.
+
 ## Not in a bundle yet — long SSRS tables (2026-12-28)
 
 Found by running « Taux_de_Charge_Liens_IP_J1 » on real data: right colours, but a refusal instead of the table.

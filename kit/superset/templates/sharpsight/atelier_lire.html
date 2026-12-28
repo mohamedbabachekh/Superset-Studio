@@ -57,7 +57,8 @@
     <a class="b ghost" id="more" hidden href="/sharpsight/atelier/?rapport={{ slug | urlencode }}&amp;tableau=nouveau"><svg class="ic"><use href="#i-plus"/></svg>Ajouter un tableau</a>
     {% if may_define %}<a class="b ghost" id="yaml" href="/sharpsight/atelier/api/reports/{{ slug | urlencode }}/bundle" download><svg class="ic"><use href="#i-code"/></svg>Exporter en YAML</a>{% endif %}
     <button class="b tint" id="whole" title="Un classeur : un sommaire, puis une feuille par tableau"><svg class="ic"><use href="#i-sheet"/></svg>Exporter tout en Excel</button>
-    <button class="b" id="again"><svg class="ic"><use href="#i-redo"/></svg>Actualiser</button></header>
+    <button class="b" id="again"><svg class="ic"><use href="#i-redo"/></svg>Actualiser</button>
+    {% if may_force %}<button class="b ghost" id="fresh" title="Interroger les bases maintenant, au lieu d’attendre le prochain passage du matin">Relire les sources</button>{% endif %}</header>
   <p class="about" id="about" hidden></p>
   <form class="ask" id="ask" aria-label="Paramètres du rapport" hidden></form>
   <div id="errbox"></div>
@@ -70,9 +71,11 @@
 (function(){
   "use strict";
   var S=window.SSA,$=S.$,esc=S.esc,ic=S.ic,SLUG={{ slug | tojson }},MAY_DEFINE={{ 'true' if may_define else 'false' }};
-  var AT_ONCE=2,PAGE=200,blocks=[],got=[],queue=[],busy=0,answers={},eye=null,round=0,rep={},asked=[],chosen=S.given(),vals={},waiting=false;
+  var AT_ONCE=2,PAGE=200,blocks=[],got=[],queue=[],busy=0,answers={},eye=null,round=0,rep={},asked=[],chosen=S.given(),vals={},waiting=false,clicked=0;
 
-  function ask(b){return {view:b.view,columns:b.columns,filters:b.filters||[],sort:b.sort||[],limit:b.limit||10000,group:b.group,pivot:b.pivot,of:SLUG,given:vals};}
+  function ask(b){return {view:b.view,columns:b.columns,filters:b.filters||[],sort:b.sort||[],limit:b.limit||10000,group:b.group,pivot:b.pivot,of:SLUG,given:vals,chosen:Object.keys(chosen)};}
+  // A fresh reading is asked once: every table opened after the click counts its seconds from it.
+  function fresh(q){if(clicked)q.fresh=(Date.now()-clicked)/1000;return q;}
   function dot(i,k){var d=document.querySelector('#toc [data-go="'+i+'"] .dot');if(d)d.className='dot '+k;}
   function body(i){return document.querySelector('#b'+i+' .bb');}
   function meta(i,t){var m=document.querySelector('#b'+i+' .m');if(m)m.textContent=t;}
@@ -82,11 +85,12 @@
   function run(i){
     var b=blocks[i],q=ask(b),key=JSON.stringify(q),mine=round;busy++;dot(i,'run');
     body(i).innerHTML='<div class="msg" role="status">Chargement…</div>';
-    (answers[key]=answers[key]||S.api('run',{body:q})).then(function(j){
+    (answers[key]=answers[key]||S.api('run',{body:fresh(q)})).then(function(j){
       if(mine!==round)return;
       got[i]={j:j,shown:PAGE};dot(i,'ok');
       meta(i,count(j));draw(i);
     }).catch(function(e){if(mine!==round)return;delete answers[key];got[i]={err:1};dot(i,'bad');meta(i,'');
+      if(e.wait){dot(i,'');body(i).innerHTML='<div class="msg" role="status">'+esc(e.message)+'</div>';return;}
       body(i).innerHTML='<div class="msg bad" role="alert">'+esc(e.message)+'<br><br><button class="b small" data-retry="'+i+'">Réessayer</button></div>';
     }).then(function(){if(mine===round)busy--;next();});
   }
@@ -199,7 +203,7 @@
   function settle(){
     var mine=++round;queue=[];busy=0;got=[];answers={};
     var btn=document.querySelector('#ask [type=submit]');if(btn)btn.disabled=true;
-    return S.api('reports/'+encodeURIComponent(SLUG)+'/params',{body:{given:chosen}}).then(function(j){
+    return S.api('reports/'+encodeURIComponent(SLUG)+'/params',{body:fresh({given:chosen,chosen:Object.keys(chosen)})}).then(function(j){
       if(mine!==round)return;
       S.note('');asked=j.params;vals={};asked.forEach(function(q){vals[q.name]=q.value;});waiting=j.missing.length>0;bar();
       asked.forEach(function(q,n){if(j.missing.indexOf(q.name)>=0)document.querySelector('#ask [data-q="'+n+'"]').classList.add('miss');});
@@ -255,11 +259,12 @@
       if(what.action==='move')$('b'+what.to).scrollIntoView({block:'start'});else S.toast('Tableau retiré');
     }).catch(function(e){S.note('err',e.message);});
   }
-  function count(j){return S.fmt(j.rows.length)+(j.rows.length>1?' lignes':' ligne')+' · '+S.fmt(j.ms/1000,1)+' s';}
+  function count(j){return S.fmt(j.rows.length)+(j.rows.length>1?' lignes':' ligne')+(j.read_at?' · données lues '+S.read(j.read_at):'')+(j.late?' · la source n’a pas répondu à la nouvelle lecture':'');}
   $('ss-atelier').addEventListener('click',function(e){
     function hit(a){var x=e.target.closest('['+a+']');return x?+x.getAttribute(a):null;}
     var i;
-    if(e.target.closest('#whole')){S.download('xlsx',{report:SLUG,given:vals});return;}
+    if(e.target.closest('#whole')){S.download('xlsx',{report:SLUG,given:vals,chosen:Object.keys(chosen)});return;}
+    if(e.target.closest('#fresh')){clicked=Date.now();if(asked.length)settle();else{round++;got=[];queue=[];busy=0;answers={};layout();}return;}
     if(e.target.closest('#again')&&asked.length){settle();return;}
     if(e.target.closest('#again')){round++;got=[];queue=[];busy=0;answers={};layout();return;}
     if((i=hit('data-mv'))!==null){change({action:'move',at:i,to:hit('data-to')});return;}

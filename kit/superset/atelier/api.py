@@ -23,7 +23,7 @@ import time
 
 from sqlalchemy import text
 
-from . import calc, compose, exporters, files, params, sources, store
+from . import cache, calc, compose, exporters, files, params, sources, store
 from .compiler import (
     HARD_MAX_ROWS,
     HARD_TIMEOUT_MS,
@@ -39,6 +39,7 @@ from .compiler import (
 )
 
 log = logging.getLogger("sharpsight.atelier")
+kept = cache.Cache()
 
 
 #: What the database said → what the person reading the screen needs to know. A client cannot act on
@@ -291,7 +292,7 @@ def install(app) -> None:  # noqa: ANN001
         if not may_read():
             return render_template("sharpsight/atelier_closed.html", **spa_context()), 403
         return render_template("sharpsight/atelier_lire.html", **spa_context(), slug=slug,
-                               may_define=may_define())
+                               may_define=may_define(), may_force=may_force())
 
     @bp.route("/rapports/")
     def page_reports():
@@ -311,7 +312,8 @@ def install(app) -> None:  # noqa: ANN001
             return stop
         out = []
         kinds = sources.kinds()
-        listed, more = store.all_views(), request.args.get("avec")
+        one = store.get_view(request.args["seule"]) if request.args.get("seule") else None
+        listed, more = ([one] if one else []) if request.args.get("seule") else store.all_views(), request.args.get("avec")
         if more and all(v["view_id"] != more for v in listed):
             # the query behind an imported table is not in the catalogue; the table being edited needs it
             one = store.get_view(more)
@@ -334,6 +336,58 @@ def install(app) -> None:  # noqa: ANN001
             })
         return jsonify({"views": out, "hard_max_rows": HARD_MAX_ROWS, "may_publish": may_publish(),
                         "may_define": may_define(), "may_release": may_release()})
+
+    @bp.route("/api/catalogue")
+    def api_catalogue():
+        """The data a report may start from, as light lines for the picker. The team sees every published query, the
+        ones that came from SSRS included; a client sees what is offered to clients."""
+        stop = refuse_read()
+        if stop:
+            return stop
+        kinds, names = sources.kinds(), _connection_names() if may_define() else {}
+        return jsonify({"views": [{
+            "id": v["id"], "label": v["label"], "description": v["description"], "certified": v["certified"], "domaine": v["domaine"],
+            "thematique": v["thematique"], "kind": names.get(v["database_id"]) or kinds.get(v["database_id"]), "ssrs": v["ssrs"], "asks": v["asks"],
+        } for v in store.offered(may_define()) if may_see_view(v)]})
+
+    # ── what was already read (see cache.py) ──
+    def may_force() -> bool:
+        """Who may make a source answer again: the dashboards' rule, an administrator named in DEVKIT_FORCE_USERS."""
+        return (signed_in() and any(r.name == "Admin" for r in getattr(current_user, "roles", []))
+                and (not cache.FORCE_USERS or current_user.username in cache.FORCE_USERS))
+
+    def _how(body: dict, reader: bool | None = None) -> cache.How:
+        """`chosen` comes from the page of a report: that person reads. Without it somebody is building a table.
+        `fresh` is how many seconds ago they asked for a fresh reading, so that one click reads each query once."""
+        who = getattr(current_user, "username", "") or ""
+        reader = isinstance(body.get("chosen"), list) if reader is None else reader
+        try:
+            if who == cache.ROBOT and request.headers.get("X-Devkit-Refresh"):
+                return cache.How(who, float(body.get("since") or 0), robot=True)
+            force = may_force()
+            since = time.time() - min(3600.0, max(0.0, float(body["fresh"]))) if force and body.get("fresh") is not None else 0
+        except (TypeError, ValueError):
+            raise Refused("Requête illisible.") from None
+        return cache.How(who, since, may=force or not reader)
+
+    def _read(view, engine, compiled, how: cache.How, keep: int | None = None):
+        """`_execute`, unless the answer is already here. Only what a person reads comes this way: the checks made
+        when a view is defined always ask the source."""
+        def ask():
+            if _down.get(view["database_id"], 0) > time.time():
+                raise Refused(UNREACHABLE, 503)
+            return _execute(engine, compiled)
+        return kept.read(sources.get_database(view["database_id"]), compiled, how, ask, keep)
+
+    def _note(path: str, body: dict, view_ids: list) -> None:
+        """For the next run: the question, with only the answers the reader chose. Defaults are worked out again."""
+        if getattr(current_user, "username", "") == cache.ROBOT:
+            return
+        homes = [sources.get_database(v["database_id"]) for v in map(store.get_view, view_ids) if v and v.get("database_id")]
+        homes = [d for d in homes if d]
+        slow = next((d for d in homes if not kept.is_live(d)), None)
+        home = slow or (homes[0] if homes else None)
+        kept.note(path, body, (home.database_name or "") if home else "", slow is None)
 
     def _open(view):
         """The view's source, as an engine, or a Refused with a reason the client can read."""
@@ -389,7 +443,7 @@ def install(app) -> None:  # noqa: ANN001
             except Exception:  # noqa: BLE001
                 log.warning("atelier: postgresql refused a read-only transaction")
 
-    def _fetch_part():
+    def _fetch_part(how):
         """Run one part of a composition, on a worker thread.
 
         The parts are fetched side by side, so the wall time is the slower source rather than the sum.
@@ -403,7 +457,7 @@ def install(app) -> None:  # noqa: ANN001
             with app_object.app_context():
                 with _open(src) as engine:
                     compiled = compile_query(src, engine, columns, filters, None, cap)
-                    names, rows, ms, cut = _execute(engine, compiled)
+                    names, rows, ms, cut = _read(src, engine, compiled, how)
             return {"names": names, "rows": rows, "ms": ms, "cut": cut}
         return fetch
 
@@ -440,24 +494,22 @@ def install(app) -> None:  # noqa: ANN001
         report = store.get_report_any(str(slug)) if slug else None
         return (report["state"].get("params") or []) if report and _readable(report) else []
 
-    def _asker():
+    def _asker(how):
         """Reads the choices and the defaults that come from a query, under the rules of any other read."""
-        kept = {}
+        known = {}
 
         def ask(view_id: str, names: list, given) -> list:
             view = store.get_view(view_id)
             if not may_see_view(view) or compose.is_composed(view):
                 raise Refused("Les choix de ce paramètre viennent de données qui ne sont plus publiées.")
-            if _down.get(view["database_id"], 0) > time.time():
-                raise Refused(UNREACHABLE, 503)
             try:
                 with _open(view) as engine:
                     compiled = compile_query(given.view(view, engine.dialect.name), engine,
                                              [{"name": n, "agg": "none"} for n in names], [],
                                              params.order_of(view.get("definition_sql"), names), 5000)
                     key = (view_id, compiled.sql, repr(compiled.params))
-                    if key not in kept:
-                        kept[key] = [[_jsonable(c) for c in r] for r in _execute(engine, compiled)[1]]
+                    if key not in known:
+                        known[key] = [[_jsonable(c) for c in r] for r in _read(view, engine, compiled, how)[1]]
             except Refused:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -465,28 +517,26 @@ def install(app) -> None:  # noqa: ANN001
                 if explain(exc) is UNREACHABLE:
                     _down[view["database_id"]] = time.time() + DOWN_FOR
                 raise Refused(explain(exc), 503) from exc
-            return kept[key]
+            return known[key]
         return ask
 
-    def _given(body: dict) -> params.Given:
-        return params.Given(_params_of(body.get("of")), body.get("given"), _asker())
+    def _given(body: dict, how) -> params.Given:
+        return params.Given(_params_of(body.get("of")), body.get("given"), _asker(how))
 
-    def _look_up(table, given, ask: bool = True) -> None:
+    def _look_up(table, given, how=None) -> None:
         """What a table reads in other views, under the same rules as its own: published, allowed, capped.
-        With `ask` false nothing is sent, the statements are only checked."""
+        Without `how` nothing is sent, the statements are only checked."""
         for other in table.others:
             view = store.get_view(other.view)
             if not may_see_view(view) or compose.is_composed(view):
                 raise Refused("Ce tableau lit aussi une vue qui n’est plus publiée.")
-            if not ask:
+            if how is None:
                 with sources.engine_for(sources.get_database(view["database_id"])) as engine:
                     compile_query(given.view(view, engine.dialect.name), engine, other.columns, other.filters)
                 continue
-            if _down.get(view["database_id"], 0) > time.time():
-                raise Refused(UNREACHABLE, 503)
             with _open(view) as engine:
                 compiled = compile_query(given.view(view, engine.dialect.name), engine, other.columns, other.filters)
-                _names, rows, _ms, cut = _execute(engine, compiled)
+                _names, rows, _ms, cut = _read(view, engine, compiled, how)
             other.give([[_jsonable(c) for c in r] for r in rows], cut)
 
     @bp.route("/api/run", methods=["POST"])
@@ -504,7 +554,13 @@ def install(app) -> None:  # noqa: ANN001
         columns = body.get("columns") or []
         wants_totals = bool(body.get("totals"))
         try:
-            given = _given(body)
+            how = _how(body)
+            given = _given(body, how)
+            if isinstance(body.get("chosen"), list) and body.get("of"):
+                again = {k: body[k] for k in ("view", "columns", "filters", "sort", "limit", "group", "pivot", "totals", "of") if k in body}
+                mine = {str(n) for n in body["chosen"]}
+                again.update(chosen=sorted(mine), given={k: v for k, v in (body.get("given") or {}).items() if k in mine})
+                _note("run", again, [p["view"] for p in view["compose"]["parts"]] if compose.is_composed(view) else [view["view_id"]])
             table = calc.of(view, given.spec(body))
         except Refused as exc:
             return jsonify({"error": exc.message}), exc.status
@@ -514,7 +570,7 @@ def install(app) -> None:  # noqa: ANN001
         if compose.is_composed(view):
             try:
                 out = compose.run(view, _members_for(view), table.base, table.filters, table.sort,
-                                  table.limit, _fetch_part())
+                                  table.limit, _fetch_part(how))
                 rows, totals, cut = table.finish(
                     [[_jsonable(c) for c in r] for r in out["rows"]],
                     [_jsonable(v) for v in compose.totals(view, out["names"], out["rows"], table.base)]
@@ -532,17 +588,15 @@ def install(app) -> None:  # noqa: ANN001
                 "sql": None, "params": None, "grouped": True, "ms": out["ms"],
                 "truncated": cut, "cap": int(view["max_rows"]),
                 "totals": totals, "paint": table.paint and table.paint.doc(),
-                "parts": out["parts"] if may_publish() else None,
+                "parts": out["parts"] if may_publish() else None, **how.doc(),
             })
 
-        if _down.get(view["database_id"], 0) > time.time():
-            return jsonify({"error": UNREACHABLE}), 503
         try:
             with _open(view) as engine:
                 view = given.view(view, engine.dialect.name)
                 compiled = compile_query(view, engine, table.base, table.filters, table.sort, table.limit)
-                names, rows, ms, truncated = _execute(engine, compiled)
-                _look_up(table, given)
+                names, rows, ms, truncated = _read(view, engine, compiled, how)
+                _look_up(table, given, how)
 
                 totals = None
                 if wants_totals and not table.tests and not table.tops:
@@ -550,7 +604,7 @@ def install(app) -> None:  # noqa: ANN001
                     try:
                         tot = compile_totals(view, engine, table.base, table.filters)
                         if tot is not None:
-                            _n, trows, _ms, _cut = _execute(engine, tot)
+                            _n, trows, _ms, _cut = _read(view, engine, tot, how)
                             if trows:
                                 totals = [None] * len(table.base)
                                 for slot, (idx, _name, _agg) in enumerate(tot.measures):
@@ -558,7 +612,7 @@ def install(app) -> None:  # noqa: ANN001
                     except Exception as exc:  # noqa: BLE001
                         log.warning("atelier: totals failed on %s: %s", view["view_id"], exc)
         except Refused as exc:
-            return jsonify({"error": exc.message}), exc.status
+            return jsonify({"error": exc.message, "wait": isinstance(exc, cache.NotYet)}), exc.status
         except Exception as exc:  # noqa: BLE001 — never a stack trace in the browser
             log.warning("atelier: run failed on %s: %s", view["view_id"], exc)
             why = explain(exc)
@@ -585,6 +639,7 @@ def install(app) -> None:  # noqa: ANN001
             "grouped": compiled.grouped, "ms": ms,
             "truncated": truncated, "cap": min(compiled.cap, table.cap) if table.late else compiled.cap,
             "totals": totals, "heads": table.heads or None, "paint": table.paint and table.paint.doc(),
+            **how.doc(),
         })
 
     @bp.route("/api/values", methods=["GET", "POST"])
@@ -604,6 +659,7 @@ def install(app) -> None:  # noqa: ANN001
         if not view:
             return deny("Ces données ne sont plus publiées.", 400)
         column = asked.get("column") or ""
+        how = _how({})
         # A composed column belongs to one of the parts. Ask THAT source for its values: the composition
         # has no connection of its own, and the values of a key are the first part's values.
         if compose.is_composed(view):
@@ -613,8 +669,8 @@ def install(app) -> None:  # noqa: ANN001
                 return jsonify({"error": exc.message}), exc.status
         try:
             with _open(view) as engine:
-                compiled = compile_values(_given(asked).view(view, engine.dialect.name), engine, column, asked.get("q") or None)
-                _names, rows, _ms, capped = _execute(engine, compiled)
+                compiled = compile_values(_given(asked, how).view(view, engine.dialect.name), engine, column, asked.get("q") or None)
+                _names, rows, _ms, capped = _read(view, engine, compiled, how, 3600 if asked.get("q") else None)
         except Refused as exc:
             return jsonify({"error": exc.message}), exc.status
         except Exception as exc:  # noqa: BLE001
@@ -645,7 +701,7 @@ def install(app) -> None:  # noqa: ANN001
         except ValueError:
             return deny("Requête illisible.", 400)
         if payload.get("report"):
-            return _export_report(str(payload["report"]), payload.get("given"))
+            return _export_report(str(payload["report"]), payload.get("given"), _how({}, reader=True))
 
         view = store.get_view(payload.get("view") or "")
         if not may_see_view(view):
@@ -659,14 +715,15 @@ def install(app) -> None:  # noqa: ANN001
         who = getattr(current_user, "username", "?")
 
         try:
-            given = _given(payload)
+            how = _how(payload)
+            given = _given(payload, how)
             payload = given.spec(payload)
             table, filters = calc.of(view, payload), payload["filters"]
             if compose.is_composed(view):
                 # The file is the screen, so it takes the same path: the same parts, the same caps and
                 # the same refusal when one of them is truncated.
                 out = compose.run(view, _members_for(view), table.base, table.filters, table.sort,
-                                  table.limit, _fetch_part())
+                                  table.limit, _fetch_part(how))
                 rows, ms, truncated = out["rows"], out["ms"], out["truncated"]
                 totals = [_jsonable(v) for v in compose.totals(view, out["names"], rows, table.base)]
                 cap = int(view["max_rows"])
@@ -676,17 +733,17 @@ def install(app) -> None:  # noqa: ANN001
                 with _open(view) as engine:
                     view = given.view(view, engine.dialect.name)
                     compiled = compile_query(view, engine, table.base, table.filters, table.sort, table.limit)
-                    _names, rows, ms, truncated = _execute(engine, compiled)
+                    _names, rows, ms, truncated = _read(view, engine, compiled, how)
                     cap = min(compiled.cap, table.cap) if table.late else compiled.cap
                     totals = None
                     tot = None if table.tests or table.tops else compile_totals(view, engine, table.base, table.filters)
                     if tot is not None:
-                        _n, trows, _m, _cut = _execute(engine, tot)
+                        _n, trows, _m, _cut = _read(view, engine, tot, how)
                         if trows:
                             totals = [None] * len(table.base)
                             for slot, (idx, _name, _agg) in enumerate(tot.measures):
                                 totals[idx] = _jsonable(trows[0][slot])
-                    _look_up(table, given)
+                    _look_up(table, given, how)
             values, totals, truncated = table.finish([[_jsonable(c) for c in r] for r in rows], totals, truncated)
         except Refused as exc:
             return deny(exc.message, exc.status)
@@ -695,7 +752,7 @@ def install(app) -> None:  # noqa: ANN001
             return deny(explain(exc), 500)
 
         build = exporters.to_xlsx if shape == "xlsx" else exporters.to_csv
-        buf = build(dict(table.describe(view, values), formulas=table.formulas(), said=given.said()), table.shown, values, totals,
+        buf = build(dict(table.describe(view, values), formulas=table.formulas(), said=given.said(), read_at=how.at), table.shown, values, totals,
                     filters, who, truncated, cap, table.paint)
 
         stem = re.sub(r"[^\w\-]+", "-", (payload.get("name") or view["view_id"]), flags=re.UNICODE).strip("-")
@@ -708,7 +765,7 @@ def install(app) -> None:  # noqa: ANN001
                       if shape == "xlsx" else "text/csv"),  # Flask appends the charset itself
         )
 
-    def _export_report(slug: str, sent=None):
+    def _export_report(slug: str, sent, how):
         """Every table of a report in one workbook, a sheet each. Each goes through `compile_query` and the
         same access rules as on screen; tables that ask the same question share one answer."""
         from concurrent.futures import ThreadPoolExecutor, wait
@@ -722,20 +779,19 @@ def install(app) -> None:  # noqa: ANN001
         names, tables, asked = {d["id"]: d["name"] for d in sources.list_databases()}, [], {}
         app_object = current_app._get_current_object()
         try:
-            given = params.Given(report["state"].get("params"), sent, _asker(), choices=True)
+            given = params.Given(report["state"].get("params"), sent, _asker(how), choices=True)
             given.need()
         except Refused as exc:
             return deny(exc.message, exc.status)
 
         def fetch(view, table):
+            own = how.part()
             with app_object.app_context():
-                if _down.get(view["database_id"], 0) > time.time():
-                    raise Refused(UNREACHABLE)
                 try:
                     with _open(view) as engine:
                         compiled = compile_query(given.view(view, engine.dialect.name), engine, table.base, table.filters,
                                                  table.sort, table.limit)
-                        _names, rows, _ms, cut = _execute(engine, compiled)
+                        _names, rows, _ms, cut = _read(view, engine, compiled, own)
                 except Refused:
                     raise
                 except Exception as exc:  # noqa: BLE001
@@ -743,7 +799,7 @@ def install(app) -> None:  # noqa: ANN001
                     if explain(exc) is UNREACHABLE:
                         _down[view["database_id"]] = time.time() + DOWN_FOR
                     raise Refused(explain(exc)) from exc
-            return [[_native(c) for c in r] for r in rows], cut
+            return [[_native(c) for c in r] for r in rows], cut, own.at
 
         pool, started = ThreadPoolExecutor(EXPORT_AT_ONCE), time.time()
         try:
@@ -770,8 +826,10 @@ def install(app) -> None:  # noqa: ANN001
                     continue
                 if compose.is_composed(view):
                     try:
+                        own = how.part()
                         got = compose.run(view, _members_for(view), table.base, table.filters, table.sort,
-                                          table.limit, _fetch_part())
+                                          table.limit, _fetch_part(own))
+                        t["read_at"] = own.at
                         t.update(rows=[[_native(c) for c in r] for r in got["rows"]], truncated=got["truncated"])
                     except Refused as exc:
                         t["error"] = exc.message
@@ -790,14 +848,16 @@ def install(app) -> None:  # noqa: ANN001
                     t["error"] = f"pas de réponse en {EXPORT_WITHIN // 60} minutes."
                     continue
                 try:
-                    t["rows"], t["truncated"] = job.result()
+                    t["rows"], t["truncated"], t["read_at"] = job.result()
                 except Refused as exc:
                     t["error"] = exc.message
             for t in tables:
                 table = t.pop("table", None)
                 if table and not t["error"]:
                     try:
-                        _look_up(table, given)
+                        own = how.part()
+                        _look_up(table, given, own)
+                        t["read_at"] = min((x for x in (t.get("read_at"), own.at) if x), default=None)
                         t["rows"], t["totals"], t["truncated"] = table.finish(t["rows"], None, t["truncated"])
                         t["paint"] = table.paint
                         for c in t["columns"]:
@@ -854,9 +914,7 @@ def install(app) -> None:  # noqa: ANN001
                 reports = store.reports_for(who)
                 seen = {r["slug"] for r in reports}
                 reports += [r for r in store.shared_reports() if r["slug"] not in seen]
-            views = {v["view_id"]: v for v in store.all_views(include_disabled=True)}
-            kinds = sources.kinds()
-            out = []
+            views, kinds, out = store.view_heads(), sources.kinds(), []
             for r in reports:
                 if r["multi"]:              # this answer feeds the one-table builder, which cannot open it
                     continue
@@ -970,7 +1028,7 @@ def install(app) -> None:  # noqa: ANN001
                         return deny("La connexion de cette vue n’existe plus.", 400)
                     with sources.engine_for(database) as engine:
                         compile_query(given.view(view, engine.dialect.name), engine, table.base, table.filters, table.sort, table.limit)
-                    _look_up(table, given, ask=False)
+                    _look_up(table, given)
             except Refused as exc:
                 return deny(f"Ce tableau ne peut pas être enregistré : {exc.message}", exc.status)
             except Exception as exc:  # noqa: BLE001
@@ -1010,10 +1068,15 @@ def install(app) -> None:  # noqa: ANN001
         report = store.get_report_any(slug)
         if not report or not _readable(report):
             return deny("Rapport introuvable.", 404)
+        body = request.get_json(silent=True) or {}
+        asks = report["state"].get("params") or []
         try:
-            given = params.Given(report["state"].get("params"), (request.get_json(silent=True) or {}).get("given"), _asker(), choices=True)
+            given = params.Given(asks, body.get("given"), _asker(_how(body)), choices=True)
         except Refused as exc:
             return deny(exc.message, exc.status)
+        reads = [w["view"] for p in asks for w in (p.get("options"), p.get("default")) if isinstance(w, dict)]
+        if reads and isinstance(body.get("chosen"), list):
+            _note(f"reports/{slug}/params", {"given": body.get("given") or {}, "chosen": sorted(map(str, body["chosen"]))}, reads)
         return jsonify({"params": given.asked(), "missing": [p["name"] for p in given.missing if not p.get("hidden")]})
 
     @bp.route("/api/reports/<slug>", methods=["GET", "DELETE"])

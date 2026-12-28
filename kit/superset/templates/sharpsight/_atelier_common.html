@@ -32,7 +32,7 @@ window.SSA=(function(){
         throw new Error(r.status>=500?'Le serveur ne r\u00e9pond pas. R\u00e9essayez dans un instant.'
                                      :'Votre session a expir\u00e9. Rechargez la page pour vous reconnecter.');
       return r.json().then(function(j){
-        if(!r.ok)throw new Error(j.error||j.message||'La demande a \u00e9chou\u00e9.');return j;});
+        if(!r.ok){var e=new Error(j.error||j.message||'La demande a \u00e9chou\u00e9.');e.wait=j.wait;throw e;}return j;});
     },function(){throw new Error('Connexion au serveur impossible. V\u00e9rifiez votre r\u00e9seau.');});
   }
   // What the reader of a report answered travels in the address, `p.Jour=2026-12-27`: a link or a reload asks the same thing.
@@ -41,6 +41,9 @@ window.SSA=(function(){
   function answers(g){var q=new URLSearchParams();Object.keys(g||{}).forEach(function(k){
     var l=[].concat(g[k]);(l.length?l:['']).forEach(function(v){q.append('p.'+k,v==null?'':v);});});return q.toString();}
   function note(kind,m){$('errbox').innerHTML=m?'<div class="note '+kind+'" role="'+(kind?'alert':'status')+'">'+(kind?ic('warn'):'')+'<span>'+esc(m)+'</span></div>':'';}
+  // When the source answered. An answer is kept until the next morning run.
+  function read(at){if(!at)return '';var d=new Date(at*1000),h=d.toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});
+    return d.toDateString()===new Date().toDateString()?'aujourd\u2019hui \u00e0 '+h:'le '+d.toLocaleDateString('fr-FR')+' \u00e0 '+h;}
   var tt=null;
   function toast(m){var t=$('toast');t.textContent=m;t.classList.add('on');clearTimeout(tt);
     tt=setTimeout(function(){t.classList.remove('on');},2400);}
@@ -52,6 +55,19 @@ window.SSA=(function(){
       function end(v){d.removeEventListener('click',pick);d.removeEventListener('cancel',no);if(d.open)d.close();done(v);}
       function pick(e){var b=e.target.closest('button');if(b)end(b.value==='1');}
       function no(){end(false);}
+      d.addEventListener('click',pick);d.addEventListener('cancel',no);d.showModal();
+    });
+  }
+  // Leaving with work not saved: 'save', 'go', or null to stay. Escape stays.
+  function leaving(name){
+    return new Promise(function(done){
+      var d=$('dlg');
+      d.innerHTML='<h2>Enregistrer avant de quitter ?</h2><p class="muted">« '+esc(name)+' » a des modifications qui ne sont pas enregistrées.</p><div class="acts">'
+        +'<button class="b ghost" value="">Rester</button><span class="grow"></span><button class="b red" value="go">Quitter sans enregistrer</button>'
+        +'<button class="b main" value="save" autofocus>Enregistrer</button></div>';
+      function end(v){d.removeEventListener('click',pick);d.removeEventListener('cancel',no);if(d.open)d.close();done(v||null);}
+      function pick(e){var b=e.target.closest('button');if(b)end(b.value);}
+      function no(){end(null);}
       d.addEventListener('click',pick);d.addEventListener('cancel',no);d.showModal();
     });
   }
@@ -122,7 +138,7 @@ window.SSA=(function(){
   }
   function plain(p){return p&&p.lost&&p.lost.length?'<div class="msg">Couleurs non calculées pour '+p.lost.map(function(x){return '« '+esc(x)+' »';}).join(', ')+'.</div>':'';}
 
-  return {worn:worn,plain:plain,ROOT:ROOT,CSRF:CSRF,$:$,esc:esc,ic:ic,fmt:fmt,nice:nice,api:api,given:given,answers:answers,note:note,toast:toast,ask:ask,askRich:askRich,download:download,
+  return {leaving:leaving,read:read,worn:worn,plain:plain,ROOT:ROOT,CSRF:CSRF,$:$,esc:esc,ic:ic,fmt:fmt,nice:nice,api:api,given:given,answers:answers,note:note,toast:toast,ask:ask,askRich:askRich,download:download,
           closeMenus:closeMenus,toggleMenu:toggleMenu};
 })();
 </script>

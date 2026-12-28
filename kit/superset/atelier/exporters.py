@@ -22,6 +22,8 @@ import io
 import re
 import time
 
+from .cache import zone
+
 #: what Excel should show, per number of decimals, with a thousands separator
 #: `,` in a format code means "the reader's own thousands separator": Excel in French shows a space
 _NUM_FORMAT = {0: "#,##0", 1: "#,##0.0", 2: "#,##0.00", 3: "#,##0.000", 4: "#,##0.0000"}
@@ -83,6 +85,11 @@ def _describe_filters(filters: list, catalog: dict) -> list[str]:
     return out or ["aucun"]
 
 
+def said_when(at: float, how: str = "%d/%m/%Y %H:%M") -> str:
+    """When the source answered, which is not when the file was made: an answer is kept until the next run."""
+    return dt.datetime.fromtimestamp(at, zone()).strftime(how)
+
+
 def _provenance(view: dict, columns: list, filters: list, catalog: dict,
                 who: str, rows: int, truncated: bool, cap: int) -> list[tuple[str, str]]:
     return [
@@ -96,7 +103,8 @@ def _provenance(view: dict, columns: list, filters: list, catalog: dict,
         ("Lignes dans ce fichier", f"{rows}"),
         ("Résultat complet", f"non, limité aux {cap} premières lignes" if truncated else "oui"),
         ("Exporté par", who),
-        ("Exporté le", time.strftime("%Y-%m-%d %H:%M")),
+        ("Exporté le", said_when(time.time(), "%Y-%m-%d %H:%M")),
+        *([("Données lues le", said_when(view["read_at"], "%Y-%m-%d %H:%M"))] if view.get("read_at") else []),
         ("Source", "SharpSight · Atelier de rapports"),
     ]
 
@@ -321,7 +329,7 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
     first.write_string(0, 0, report["name"], book.add_format({"bold": True, "font_size": 14}))
     at = 1
     for k, v in (("Dossier", (report.get("folder") or "").replace("/", " › ")), ("Exporté par", who),
-                 ("Exporté le", time.strftime("%d/%m/%Y %H:%M")), ("Source", "SharpSight · Atelier de rapports"),
+                 ("Exporté le", said_when(time.time())), ("Source", "SharpSight · Atelier de rapports"),
                  *(report.get("said") or [])):
         if v:
             first.write_string(at, 0, k, bold)
@@ -346,6 +354,7 @@ def report_to_xlsx(report: dict, who: str, tables: list) -> io.BytesIO:
         cut = t["truncated"]
         first.write_string(at, 3, " ".join([f"Incomplet : limité aux {len(t['rows'])} premières lignes." if cut
                                             else "Complet." if t["rows"] else "Aucune ligne."]
+                                           + ([f"Données lues le {said_when(t['read_at'])}."] if t.get("read_at") else [])
                                            + [str(n) for n in t.get("notes") or []]), warn if cut else wrap)
         titles, rows, source = [c.get("label") or c["name"] for c in t["columns"]], t["rows"], range(len(t["columns"]))
         paint, came = t.get("paint"), None

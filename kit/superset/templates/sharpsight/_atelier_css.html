@@ -157,6 +157,22 @@
     color: var(--ink); background: var(--surface); box-shadow: 0 16px 48px rgba(20, 30, 50, .25); margin: auto; }
   #ss-atelier dialog:has(.plan) { width: 760px; }
   #ss-atelier dialog:has(.calcd) { width: 600px; }
+  /* the data picker */
+  #ss-atelier .pick { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; cursor: pointer; }
+  #ss-atelier .pick span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #ss-atelier dialog:has(.datad) { width: 720px; }
+  #ss-atelier .datad .top { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  #ss-atelier .datad .top h2 { margin: 0; }
+  #ss-atelier .datad .narrow { display: flex; gap: 8px; margin: 10px 0; }
+  #ss-atelier .datad .narrow .in { flex: 1 1 0; min-width: 0; }
+  #ss-atelier .datad .narrow [hidden] { display: none; }
+  #ss-atelier #d-n { font-size: 12.5px; margin: 0 0 6px; }
+  #ss-atelier #d-list { height: 46vh; overflow: auto; border-top: 1px solid var(--line); margin: 0 -20px -20px; padding: 6px 12px 12px; }
+  #ss-atelier #d-list .it { width: 100%; align-items: center; gap: 8px; }
+  #ss-atelier #d-list .it.on { background: color-mix(in srgb, var(--primary) 9%, var(--surface)); }
+  #ss-atelier #d-list .it[disabled] { opacity: .6; cursor: default; }
+  #ss-atelier #d-list .it small { display: block; color: var(--muted); }
+  #ss-atelier #d-list .none { padding: 24px 8px; }
   #ss-atelier .calcd .in { width: 100%; box-sizing: border-box; }
   #ss-atelier .calcd .lab { margin-top: 14px; }
   #ss-atelier .calcd textarea.in.code { min-height: 76px; height: 76px; white-space: pre-wrap; }

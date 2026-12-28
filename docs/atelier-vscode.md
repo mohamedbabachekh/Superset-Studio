@@ -91,6 +91,11 @@ Dans un tableau croisé, une case sans aucune ligne reste sans couleur, sauf si 
 `limit: 10000` lit 10 000 lignes au plus. Dans un tableau importé de SSRS, la même valeur veut dire « tout », jusqu’à 50 000 lignes,
 ou moins si le tableau est très large. Une valeur plus basse est respectée partout.
 
+## Date des données
+
+La réponse d’une base est gardée jusqu’au passage suivant (07:00). La page et le classeur Excel disent quand elle a été lue. Changer une
+formule ou une couleur ne relit pas la base ; changer la requête, un filtre ou un paramètre pose une nouvelle question.
+
 ## Tableau croisé, graphique
 
 ```yaml

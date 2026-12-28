@@ -51,9 +51,9 @@
   <div class="work">
     <section class="card side" aria-label="Données">
       <div class="fixed">
-        <label class="lab" for="view">Données</label>
-        <div class="facets" id="facets"></div>
-        <select class="in" id="view"></select>
+        <span class="lab" id="data-lab">Données</span>
+        <button class="in pick" id="btn-data" aria-haspopup="dialog" aria-labelledby="data-lab data-name"><span id="data-name"></span><svg class="ic"><use href="#i-chev"/></svg></button>
+        <select id="view" hidden aria-hidden="true"></select>
         <p class="about" id="about"></p>
         <div class="find"><svg class="ic"><use href="#i-find"/></svg>
           <input class="in" id="seek" type="search" placeholder="Rechercher une colonne" aria-label="Rechercher une colonne"></div>
@@ -131,7 +131,9 @@
     var v=(Array.isArray(f.value)?f.value:[f.value]).filter(function(x){return x!=null&&String(x).trim()!=='';});
     return f.op==='between'?v.length===2:v.length>0;
   }
-  function touch(){st.dirty=true;chrome();}
+  // Changed means different from what was saved: a change that was undone is not one.
+  function touch(){st.dirty=st.was==null||JSON.stringify(plainState())!==st.was;chrome();}
+  function clean(){st.dirty=false;st.was=JSON.stringify(plainState());}
   function chrome(){
     var b=st.block;
     $('m-open').hidden=$('m-more').hidden=$('l-tot').hidden=!!b;$('btn-back').hidden=!b;
@@ -147,34 +149,60 @@
   }
 
   // ── the data panel ──
-  // WHICH DATA THE PICKER OFFERS. Once a catalogue grows past a handful, one long list is the wrong
-  // shape: a reader knows the domain and the subject before they know the view's name. The facets narrow
-  // the list below them, and a facet with a single value is not drawn — it would filter nothing.
-  var FAC={domaine:'',thematique:'',kind:''};
-  function facetValues(key){var o={},out=[];ORDER.forEach(function(id){var x=VIEWS[id][key];if(x&&!o[x]){o[x]=1;out.push(x);}});return out.sort();}
-  function offered(){
-    return ORDER.filter(function(id){var v=VIEWS[id];
-      return (!FAC.domaine||v.domaine===FAC.domaine)&&(!FAC.thematique||v.thematique===FAC.thematique)&&(!FAC.kind||v.kind===FAC.kind);});
+  // WHICH DATA. A list of 1,700 queries does not fit in a menu: a box with a search, and the domain, subject and
+  // connection to narrow it (one with a single value is not drawn). The columns come with the choice, not before.
+  var FAC={domaine:'',thematique:'',kind:'',q:''},CAT=null,SHOWN=60;
+  function plainly(t){return String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();}
+  function pickData(){
+    var d=$('dlg');
+    function paint(){
+      if(!CAT)return;
+      var words=plainly(FAC.q).split(/\s+/).filter(Boolean),keys=['domaine','thematique','kind'];
+      function fits(v,but){return keys.every(function(k){return k===but||!FAC[k]||v[k]===FAC[k];});}
+      keys.forEach(function(k){var s=d.querySelector('[data-facet="'+k+'"]'),n={};
+        CAT.forEach(function(v){if(v[k]&&fits(v,k))n[v[k]]=(n[v[k]]||0)+1;});
+        var vals=Object.keys(n).sort(function(a,b){return a.localeCompare(b,'fr');});
+        s.hidden=vals.length<2&&!FAC[k];
+        s.innerHTML='<option value="">'+{domaine:'Tous les domaines',thematique:'Toutes les thématiques',kind:'Toutes les connexions'}[k]+'</option>'
+          +vals.map(function(x){return '<option value="'+esc(x)+'"'+(FAC[k]===x?' selected':'')+'>'+esc(x)+' ('+fmt(n[x])+')</option>';}).join('');});
+      var hits=CAT.filter(function(v){return fits(v)&&words.every(function(w){return v.find.indexOf(w)>=0;});});
+      d.querySelector('#d-n').textContent=fmt(hits.length)+(hits.length>1?' jeux de données':' jeu de données')
+        +(hits.length>SHOWN?', les '+SHOWN+' premiers affichés. Précisez la recherche.':'');
+      d.querySelector('#d-list').innerHTML=hits.slice(0,SHOWN).map(function(v){
+        return '<button class="it'+(v.id===st.view?' on':'')+'" data-take="'+esc(v.id)+'"'+(v.asks?' disabled':'')+'><span class="grow"><b>'+esc(S.nice(v.label,v.id))+'</b><small>'
+          +esc([v.domaine,v.thematique,v.kind].filter(Boolean).join(' · '))+(v.asks?' · demande des paramètres : à ouvrir depuis son rapport':'')+'</small></span>'
+          +(v.certified?'<span class="tag ok">Certifiée</span>':'')+(v.ssrs?'<span class="tag">SSRS</span>':'')+'</button>';}).join('')
+        ||'<p class="muted none">'+(CAT.length?'Rien ne correspond à cette recherche.':'Aucune donnée n’est encore publiée pour vous.')+'</p>';
+    }
+    function shut(){d.removeEventListener('click',on);d.removeEventListener('cancel',shut);if(d.open)d.close();}
+    function on(e){
+      if(e.target===d||e.target.closest('[data-shut]')){shut();return;}
+      var b=e.target.closest('[data-take]');if(b&&!b.disabled){shut();if(b.dataset.take!==st.view)safe(take.bind(null,b.dataset.take));}
+    }
+    d.innerHTML='<div class="datad"><div class="top"><h2 class="grow">Choisir les données</h2><button class="b ghost small icon" data-shut aria-label="Fermer">'+ic('x')+'</button></div>'
+      +'<div class="find">'+ic('find')+'<input class="in" id="d-q" type="search" placeholder="Rechercher un rapport, une requête, un domaine" aria-label="Rechercher des données" value="'+esc(FAC.q)+'"></div>'
+      +'<div class="narrow">'+['domaine','thematique','kind'].map(function(k){return '<select class="in sm" data-facet="'+k+'" hidden aria-label="'+{domaine:'Domaine',thematique:'Thématique',kind:'Connexion'}[k]+'"></select>';}).join('')+'</div>'
+      +'<p class="muted" id="d-n" role="status">Chargement…</p><div id="d-list"></div></div>';
+    d.querySelector('#d-q').addEventListener('input',function(){FAC.q=this.value;paint();});
+    d.querySelector('.narrow').addEventListener('change',function(e){FAC[e.target.dataset.facet]=e.target.value;paint();});
+    d.addEventListener('click',on);d.addEventListener('cancel',shut);d.showModal();d.querySelector('#d-q').focus();
+    (CAT?Promise.resolve():S.api('catalogue').then(function(j){CAT=j.views;
+      CAT.forEach(function(v){v.find=plainly([S.nice(v.label,v.id),v.id,v.description,v.domaine,v.thematique,v.kind].join(' '));});}))
+      .then(paint).catch(function(e){d.querySelector('#d-n').textContent=e.message;});
   }
-  function facets(){
-    var out='';
-    [['domaine','Domaine'],['thematique','Thématique'],['kind','Type de base']].forEach(function(f){
-      var vals=facetValues(f[0]);if(vals.length<2)return;
-      out+='<select class="in sm" data-facet="'+f[0]+'" aria-label="'+esc(f[1])+'"><option value="">'+esc(f[1])+' : tout</option>'
-        +vals.map(function(x){return '<option value="'+esc(x)+'"'+(FAC[f[0]]===x?' selected':'')+'>'+esc(x)+'</option>';}).join('')+'</select>';
-    });
-    $('facets').innerHTML=out;$('facets').hidden=!out;
+  // A query that came from SSRS is not in the short list the page starts with: its columns are asked for when needed.
+  function have(id){
+    return !id||VIEWS[id]?Promise.resolve():S.api('views?seule='+encodeURIComponent(id)).then(function(j){
+      if(j.views.length&&!VIEWS[id]){VIEWS[id]=j.views[0];ORDER.push(id);}});
+  }
+  function take(id){
+    have(id).then(function(){if(!VIEWS[id])throw new Error('Ces données ne sont plus publiées.');start(id);}).catch(function(e){S.note('err',e.message);});
   }
   function panel(){
-    facets();
-    var list=offered();
-    // The view in hand stays selectable even when the facets would hide it, so narrowing the list never
-    // silently swaps the data under a report somebody is in the middle of building.
-    if(st.view&&list.indexOf(st.view)<0)list=[st.view].concat(list);
-    $('view').innerHTML=list.map(function(id){return '<option value="'+esc(id)+'"'+(id===st.view?' selected':'')+'>'
-      +esc(S.nice(VIEWS[id].label,id))+'</option>';}).join('');
+    $('view').innerHTML=ORDER.map(function(id){return '<option value="'+esc(id)+'"'+(id===st.view?' selected':'')+'></option>';}).join('');
     var x=view();
-    if(!x){$('fields').innerHTML='';return;}
+    $('data-name').textContent=x?S.nice(x.label,st.view):'Choisir des données';$('btn-data').title=x?S.nice(x.label,st.view):'';
+    if(!x){$('fields').innerHTML='';$('about').hidden=true;return;}
     $('about').textContent=x.description||'';$('about').hidden=!x.description;
     var q=$('seek').value.trim().toLowerCase(),dims='',meas='';
     x.columns.forEach(function(c){
@@ -435,6 +463,7 @@
     var html='<h2>Cette exécution</h2><ul class="plan">'
       +'<li><b>Lancée</b> le '+(st.ranAt||new Date()).toLocaleDateString('fr-FR')
         +' à '+(st.ranAt||new Date()).toLocaleTimeString('fr-FR')+'</li>'
+      +(L.read_at?'<li><b>Données lues</b> '+esc(S.read(L.read_at))+'</li>':'')
       +'<li><b>Durée</b> '+(L.ms!=null?(L.ms<1000?L.ms+' ms':(L.ms/1000).toFixed(2)+' s'):'—')+'</li>'
       +'<li><b>Lignes</b> '+fmt(n)+(L.truncated?' <span class="tag warn">limité à '+fmt(L.cap||n)+'</span>'
         +' <small class="muted">la source en a davantage ; affinez les filtres ou regroupez</small>':'')+'</li>'
@@ -446,8 +475,8 @@
           +' <small class="muted">'+fmt(p.rows!=null?p.rows:0)+' lignes'
           +(p.ms!=null?' · '+p.ms+' ms':'')+'</small></li>';}).join('')+'</ul></li>';
     }
-    html+='</ul><p class="help">Un rapport ne garde aucune donnée : rouvrir le rapport relance la même '
-      +'requête. Les chiffres ci-dessus sont ceux de cette exécution.</p>';
+    html+='</ul><p class="help">La réponse de la source est gardée jusqu’au prochain passage du matin : la même question '
+      +'n’est pas reposée à la base d’ici là. La durée est celle de la lecture d’origine.</p>';
     S.askRich(html,null);
   }
 
@@ -494,7 +523,7 @@
     var mine=++seq;                                  // only the latest question may draw its answer
     if(!vis().length){
       st.last=null;S.note('');render();$('res').classList.remove('busy');
-      if(!view())blank('Aucune donnée disponible','Votre administrateur n\u2019a encore publié aucune vue.',null,'warn');
+      if(!view())blank('Choisissez les données du rapport','Cherchez par nom de rapport, par domaine ou par connexion.','<button class="b main" data-pick>'+ic('find')+'Choisir des données</button>');
       else blank('Choisissez les colonnes du rapport','Cochez-les dans la liste de gauche. Le tableau se met à jour à chaque changement.','<button class="b main" data-do="all">'+ic('plus')+'Ajouter toutes les colonnes</button>');
       return;
     }
@@ -541,7 +570,7 @@
   function start(v){var b=st.block,t=$('rname').value;st=fresh(v);st.block=b;$('rname').value=b?t:'Nouveau rapport';$('seek').value='';url();S.note('');redraw();}
   function safe(go){                                  // never lose unsaved work without asking
     if(!(st.dirty&&st.cols.length))return go();
-    S.ask('Abandonner les modifications ?','Les modifications de « '+$('rname').value+' » n\u2019ont pas été enregistrées.','Abandonner',true).then(function(y){if(y)go();else panel();});
+    S.leaving($('rname').value).then(function(y){if(y==='save')save(go);else if(y)go();else panel();});
   }
   function url(){if(st.block)return;history.replaceState(history.state,'',S.ROOT+'/'+(st.slug?'?rapport='+encodeURIComponent(st.slug):''));}
 
@@ -551,15 +580,15 @@
   function plainState(){return {view:st.view,group:st.group,pivot:st.pivot,chart:st.chart,columns:st.cols,filters:st.flts.filter(ready),sort:st.sort,limit:st.limit,dens:st.dens,totals:st.totals,name:$('rname').value.trim()||'Rapport'};}
   function listReports(){return S.api('reports').then(function(j){REPORTS=j.reports||[];
     $('reports').innerHTML=REPORTS.slice(0,8).map(function(r){return '<div class="rep"><button class="it" data-openr="'+esc(r.slug)+'"><span class="grow"><b>'+esc(r.name)+'</b><small>'
-      +esc((VIEWS[r.view_id]?S.nice(VIEWS[r.view_id].label,r.view_id):'Données retirées')+(r.mine?'':', de '+r.owner)+', modifié le '+day(r.updated_at))+'</small></span></button>'
+      +esc((VIEWS[r.view_id]?S.nice(VIEWS[r.view_id].label,r.view_id):r.view_label||'Données retirées')+(r.mine?'':', de '+r.owner)+', modifié le '+day(r.updated_at))+'</small></span></button>'
       +(r.mine?'<button class="b ghost small icon" data-killr="'+esc(r.slug)+'" aria-label="Supprimer '+esc(r.name)+'" title="Supprimer">'+ic('bin')+'</button>':'')+'</div>';}).join('')
       ||'<p class="pad muted">Aucun rapport enregistré.</p>';
     $('reports').innerHTML+='<hr><a class="it" href="'+S.ROOT+'/rapports/">'+ic('folder')+'Voir tous les rapports</a>';}).catch(function(e){$('reports').innerHTML='<p class="pad">'+esc(e.message)+'</p>';});}
   // One table of a report of several: only it is sent, and the report page shows the result.
-  function saveBlock(){
+  function saveBlock(then){
     var b=st.block,s=state();
     S.api('reports/'+encodeURIComponent(b.slug)+'/tables',{body:{action:b.at==null?'add':'save',at:b.at,was:b.was,title:$('rname').value,state:s}})
-      .then(function(j){st.dirty=false;var g=S.answers(S.given());location.href=S.ROOT+'/lire/'+encodeURIComponent(b.slug)+(g?'?'+g:'')+'#b'+j.at;})
+      .then(function(j){st.dirty=false;if(then){then();return;}var g=S.answers(S.given());location.href=S.ROOT+'/lire/'+encodeURIComponent(b.slug)+(g?'?'+g:'')+'#b'+j.at;})
       .catch(function(e){chrome();S.note('err',e.message);});
   }
   function openBlock(rep,at){
@@ -576,6 +605,7 @@
       st.limit=[200,1000,5000,10000].indexOf(b.limit)>=0?b.limit:10000;
     }
     $('rname').value=b?b.title:'Nouveau tableau';$('rname').setAttribute('aria-label','Titre du tableau');document.title=$('rname').value;
+    if(b&&VIEWS[b.view])clean();
     redraw();
     function names(l){return l.map(lab).join(', ');}
     if(b&&b.pivot&&VIEWS[b.view]){var p=b.pivot;
@@ -585,20 +615,20 @@
     else if(b&&b.chart&&VIEWS[b.view])S.note('',st.hint='Ce tableau est dessiné en graphique sur la page du rapport. Ici vous modifiez ses données ; le graphique suit.');
     else if(b&&!VIEWS[b.view])S.note('warn','La requête de ce tableau n’a pas pu être reprise. Choisissez des données publiées pour le refaire.');
   }
-  function save(){
+  function save(then){
     $('btn-save').disabled=true;
-    if(st.block){saveBlock();return;}
+    if(st.block){saveBlock(then);return;}
     S.api('reports',{body:{slug:st.slug,name:$('rname').value.trim()||'Rapport',state:state()}})
-      .then(function(j){st.slug=j.slug;st.from=null;st.dirty=false;url();chrome();S.note('');S.toast('Rapport enregistré');listReports();})
+      .then(function(j){st.slug=j.slug;st.from=null;clean();if(then){then();return;}url();chrome();S.note('');S.toast('Rapport enregistré');listReports();})
       .catch(function(e){chrome();S.note('err',e.message);});
   }
   function openReport(slug){
-    S.api('reports/'+encodeURIComponent(slug)).then(function(j){
+    S.api('reports/'+encodeURIComponent(slug)).then(function(j){return j.multi?j:have((j.state||{}).view).then(function(){return j;});}).then(function(j){
       if(j.multi){location.replace(S.ROOT+'/lire/'+encodeURIComponent(slug));return;}
       var s=j.state||{};st=fresh(VIEWS[s.view]?s.view:null);
       st.cols=s.columns||[];st.flts=s.filters||[];st.sort=Array.isArray(s.sort)?s.sort:s.sort?[s.sort]:[];
       st.limit=[200,1000,5000,10000].indexOf(s.limit)>=0?s.limit:1000;st.dens=s.dens==='tight'?'tight':'';st.totals=s.totals!==false;st.slug=j.mine?j.slug:null;st.from=j.mine?null:j.owner;
-      $('rname').value=j.name;if(j.mine)url();
+      $('rname').value=j.name;if(j.mine)url();clean();
       if(!j.stale){redraw();return;}
       if(!st.view){var name=j.name;st=fresh(ORDER[0]||null);url();redraw();$('rname').value='Nouveau rapport';
         S.note('warn','« '+name+' » ne peut plus être ouvert : ses données ne sont plus publiées.');return;}
@@ -606,7 +636,7 @@
       st.cols.forEach(function(c){if(worked(c))ok[c.name]=1;});
       function keep(c){return ok[c.name];}
       var gone=st.cols.filter(function(c){return !ok[c.name];}).map(function(c){return S.nice('',c.name);});
-      st.cols=st.cols.filter(keep);st.flts=st.flts.filter(keep);st.sort=st.sort.filter(keep);st.dirty=true;
+      st.cols=st.cols.filter(keep);st.flts=st.flts.filter(keep);st.sort=st.sort.filter(keep);st.dirty=true;st.was=null;
       var draw=S.note;redraw();
       setTimeout(function(){draw('warn','Colonnes retirées du rapport, car elles ne sont plus publiées : '+gone.join(', ')+'.');},900);
     }).catch(function(e){S.note('err',e.message);if(!st.view)start(ORDER[0]||null);});
@@ -622,7 +652,7 @@
   }
   // ── events ──
   var ACT={'new':function(){safe(function(){start(st.view||ORDER[0]);});},
-    copy:function(){st.slug=null;st.from=null;st.dirty=true;$('rname').value+=' (copie)';url();chrome();S.toast('Copie créée. Enregistrez-la pour la conserver.');},
+    copy:function(){st.slug=null;st.from=null;st.dirty=true;st.was=null;$('rname').value+=' (copie)';url();chrome();S.toast('Copie créée. Enregistrez-la pour la conserver.');},
     sql:function(){st.sql=!st.sql;$('it-sql').querySelector('span').textContent=st.sql?'Afficher le tableau':'Afficher la requête SQL';render();},
     run:run,
     all:function(){st.cols=view().columns.slice(0,25).map(function(c){return {name:c.name,agg:usual(c.name)};});touch();redraw();}};
@@ -644,7 +674,7 @@
     if((a=hit('data-openr'))!==null){safe(openReport.bind(null,a));return;}
     if((a=hit('data-killr'))!==null){var r=REPORTS.filter(function(x){return x.slug===a;})[0];S.closeMenus();
       S.ask('Supprimer ce rapport ?','« '+r.name+' » sera supprimé définitivement.','Supprimer',true).then(function(y){if(!y)return;
-        S.api('reports/'+encodeURIComponent(a),{method:'DELETE'}).then(function(){if(st.slug===a){st.slug=null;st.dirty=true;url();chrome();}S.toast('Rapport supprimé');listReports();})
+        S.api('reports/'+encodeURIComponent(a),{method:'DELETE'}).then(function(){if(st.slug===a){st.slug=null;st.dirty=true;st.was=null;url();chrome();}S.toast('Rapport supprimé');listReports();})
           .catch(function(x){S.note('err',x.message);});});return;}
     if(t.closest('[data-calc]')){calcDialog(null);return;}
     if((a=hit('data-calcedit'))!==null){calcDialog(+a);return;}
@@ -661,6 +691,7 @@
     if(t.closest('[data-close]')){st.sel=null;shelves();inspector();render();return;}
     if((a=hit('data-th'))!==null){sort(st.cols[+a].name,null,e.shiftKey);return;}
     if((a=hit('data-page'))!==null){st.page+= +a;render();$('res').scrollTop=0;return;}
+    if(t.closest('#btn-data')||t.closest('[data-pick]')){pickData();return;}
     if(t.closest('#btn-run')){run();return;}
     if(t.closest('#btn-save')){save();}
   });
@@ -670,13 +701,7 @@
     if((a=t.getAttribute('data-v'))!==null&&fp){var i=fp.value.indexOf(a);if(i<0)fp.value.push(a);else fp.value.splice(i,1);return;}
     if(t.hasAttribute('data-fop')){fp.op=t.value;drawFilter();return;}
     if(t.id==='view'){var v=t.value;safe(function(){start(v);});return;}
-    var fk=t.getAttribute&&t.getAttribute('data-facet');
-    if(fk){FAC[fk]=t.value;
-      var list=offered();
-      // Narrowing to a set the current view is not in moves to the first one that IS, which is what the
-      // reader asked for by choosing the facet.
-      if(list.length&&list.indexOf(st.view)<0){safe(function(){start(list[0]);});return;}
-      panel();return;}
+    if(t.closest('#dlg'))return;
     if(t.id==='lim'){st.limit=+t.value;touch();run();return;}
     if(t.id==='tot'){st.totals=t.checked;touch();run();return;}
     if(t.id==='tight'){st.dens=t.checked?'tight':'';touch();render();return;}
@@ -723,13 +748,24 @@
     var c=e.target.closest('#cols .chip'),at=c?+c.getAttribute('data-chip'):null;
     if(d.chip!=null){if(z.id==='z-cols'){st.sel=null;move(d.chip,at==null?st.cols.length-1:at);}return;}
     if(z.id==='z-cols')add(d.field,at);else addFilter(d.field);});
+  // A link of the page or of Superset's own bar: our question. Closing the tab, reloading and « back » can only be stopped
+  // by the browser's own box, whose words and looks no page may change.
+  window.addEventListener('click',function(e){
+    var a=e.target.closest&&e.target.closest('a[href]');
+    if(!a||e.defaultPrevented||e.button||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||a.target&&a.target!=='_self'||a.hasAttribute('download'))return;
+    var to=new URL(a.href,location.href);
+    if(!/^https?:$/.test(to.protocol)||to.href.split('#')[0]===location.href.split('#')[0]&&to.hash)return;
+    if(!$('ss-atelier')||!(st.dirty&&st.cols.length))return;
+    e.preventDefault();e.stopImmediatePropagation();S.closeMenus();
+    safe(function(){st.dirty=false;location.href=to.href;});
+  },true);
   window.addEventListener('beforeunload',function(e){if($('ss-atelier')&&st.dirty&&st.cols.length)e.preventDefault();});
 
   var q=new URLSearchParams(location.search),slug=q.get('rapport'),vue=q.get('vue'),tab=slug?q.get('tableau'):null,rep=null;
   var at=/^\d+$/.test(tab||'')?+tab:null;
   (tab===null?Promise.resolve(null):S.api('reports/'+encodeURIComponent(slug))).then(function(j){
     rep=j;var b=j&&at!=null?((j.state||{}).blocks||[])[at]:null;
-    return S.api('views'+(b&&b.view?'?avec='+encodeURIComponent(b.view):''));
+    return S.api('views'+(b&&b.view||vue?'?avec='+encodeURIComponent(b&&b.view||vue):''));
   }).then(function(j){
     j.views.forEach(function(x){VIEWS[x.id]=x;ORDER.push(x.id);});
     // Views somebody has named come first; one still showing its technical name is not what to open on.
