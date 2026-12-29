@@ -13,6 +13,8 @@ built and verified on a running kit before it was written down.
   and the answers kept in Redis. Several roles add up. A role that is not named is refused. An administrator is never filtered.
 - **Both leave with the exported files**, by role name, and are applied where they are imported, by an administrator only. The import names the
   roles that do not exist there. A file that says nothing about roles leaves the target's alone.
+- **Rights never arrive without their lines.** If the target keeps its own version of a view and its lines by role differ, the report is imported,
+  its rights are not applied, and the page says which view to save too.
 - Limits: the column has to be one the query returns; a total worked out inside the query's own SQL counts every line; an analyst who may
   write SQL on a connection can read its tables without going through the view.
 - Test: `check_access.py`, on the real routes with PostgreSQL and Redis, Superset's login stood in for. **Not yet run on a running kit, nor on

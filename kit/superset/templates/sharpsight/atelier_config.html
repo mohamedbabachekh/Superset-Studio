@@ -506,6 +506,7 @@
             +'<ul class="plan">'+ready.map(function(r){
               return '<li>'+(r.replacing?'<span class="tag warn">Remplace</span> ':'<span class="tag ok">Nouvelle</span> ')
                 +'<b>'+esc(r.label||r.view_id)+'</b> <code>'+esc(r.view_id)+'</code> — '+r.columns+' colonnes'
+                +(r.rules?' <span class="tag ok">Par rôle : '+esc(r.rules.column)+'</span>':'')
                 +(r.downgraded?' <span class="tag">audience ramenée à « Équipe »</span>':'')
                 +(r.enabled===false?' <span class="tag">reste retirée</span>':'')+'</li>';}).join('')+'</ul>';
         }

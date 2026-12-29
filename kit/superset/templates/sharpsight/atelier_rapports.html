@@ -283,6 +283,7 @@
           +lst(n(mod.length,'vue modifiée dans vos fichiers','vues modifiées dans vos fichiers'),mod.map(vw))
           +(mod.length?'<label class="chk"><input type="checkbox" id="rv"'+(mod.some(function(v){return v.readers;})?'':' checked')+'>Enregistrer aussi '+(mod.length>1?'ces vues':'cette vue')+' (SQL et colonnes)</label>':'')
           +lst(n(bad.length,'élément ne sera pas importé','éléments ne seront pas importés'),bad.map(function(b){return '<li><code>'+esc(b.view_id||'?')+'</code> : '+esc(b.why)+'</li>';}),' bad')
+          +(j.rights_wait_for.length?'<p class="help"><b>Les lignes par rôle de '+n(j.rights_wait_for.length,'vue diffèrent','vues diffèrent')+' ici</b> : '+esc(j.rights_wait_for.slice(0,5).join(', '))+(j.rights_wait_for.length>5?'…':'')+'. Si vous n’enregistrez pas aussi les vues, les droits des rapports qui les lisent ne seront pas appliqués.</p>':'')
           +(j.unknown_roles.length?'<p class="help">Rôles absents de ce Superset : <b>'+esc(j.unknown_roles.join(', '))+'</b>. Ils n’ouvriront rien tant qu’ils n’existent pas ici.</p>':'')
           +(j.rights_ignored?'<p class="help">Les droits écrits dans ces fichiers ne seront pas appliqués : seul un administrateur le peut.</p>':'')
           +(same?'<p class="muted">'+n(same,'élément est déjà à jour.','éléments sont déjà à jour.')+'</p>':'');
@@ -291,7 +292,9 @@
           var rv=!!($('rv')&&$('rv').checked);
           return S.api('reports/import',{body:Object.assign({replace:true,replace_views:rv},what)}).then(function(done){
             S.note('');S.toast(n(done.imported.length,'rapport importé','rapports importés')+(done.imported_views.length?', '+n(done.imported_views.length,'vue enregistrée','vues enregistrées'):''));
-            if(done.refused.length)S.note('err','Non importé : '+done.refused.map(function(b){return b.view_id+' ('+b.why+')';}).join(' ; '));
+            var held=(done.rights_held||[]).length?'Importé sans ses droits, car les lignes par rôle de ses vues diffèrent ici : '+done.rights_held.join(', ')+'. Importez à nouveau en enregistrant aussi les vues.':'';
+            if(done.refused.length)S.note('err','Non importé : '+done.refused.map(function(b){return b.view_id+' ('+b.why+')';}).join(' ; ')+(held?'. '+held:''));
+            else if(held)S.note('warn',held);
             return load();});
         });
       });

@@ -219,6 +219,38 @@ a, b = ask("root", "run", lk), ask("nora", "run", lk)
 ok("a lookup obeys the rule of the view it reads", a[0] == 200 and "Nora" in json.dumps(a[1]["rows"]) and b[0] == 200 and "Nora" not in json.dumps(b[1]["rows"]), (a, b))
 rows(None, ("src.noms",))
 
+print("\n— a query carried over from SSRS, with its parameter —")
+with app.app_context():
+    store.put_imported_view({"view_id": "rdl.q_test", "database_id": 1, "label": "q", "columns": [{"name": n, "type": k, "label": n, "aggs": []} for n, k in COLS["kpi"]],
+                             "sql": "select * from src.kpi where trafic >= {{ PARAMETRE(\"Mini\") }}"}, "root")
+    db.session.commit()
+    store.put_imported_report("ssrs", "SSRS", "root", {"params": [{"name": "Mini", "label": "Mini", "type": "number"}], "blocks": [
+        {"id": "a", "title": "T", "view": "rdl.q_test", "filters": [], "columns": [{"name": "site", "agg": "none"}, {"name": "trafic", "agg": "none"}]}]}, "", {})
+rights({"Nord": "view", "Sud": "view"}, ("ssrs",))
+ok("rule set on it", rows({"column": "region", "roles": {"Nord": ["Nord"], "Sud": ["Sud"]}}, ("rdl.q_test",))[1]["changed"] == 1)
+P = {"of": "ssrs", "given": {"Mini": 15}}
+ok("parameter and rule together", lines("root", "rdl.q_test", **P) == ["E1", "N2", "S1", "S2"] and lines("nora", "rdl.q_test", **P) == ["N2"] and lines("sami", "rdl.q_test", **P) == ["S1", "S2"],
+   (lines("root", "rdl.q_test", **P), lines("nora", "rdl.q_test", **P)))
+ok("its filter values too", sorted(ask("nora", "values", {"view": "rdl.q_test", "column": "site", **P})[1].get("values", [])) == ["N2"], ask("nora", "values", {"view": "rdl.q_test", "column": "site", **P}))
+t = book("nora", {"report": "ssrs", "given": {"Mini": 15}})
+ok("and its Excel file", isinstance(t, str) and "N2" in t and "S1" not in t and "E1" not in t, t)
+
+from sqlalchemy.dialects import mssql, oracle
+from atelier import access
+from atelier.compiler import Refused, compile_query, compile_values
+for name, d, sql in (("Oracle", oracle.dialect(), "with t as (select * from kpi) select region, site from t order by site"),
+                     ("SQL Server", mssql.dialect(), "with t as (select * from kpi) select region, site from t order by site")):
+    v = {"view_id": "rdl.q_x", "definition_sql": sql, "max_rows": 100, "columns": [{"name": "region", "type": "string"}, {"name": "site", "type": "string"}],
+         "rules": {"column": "region", "roles": {"Nord": ["Nord"]}}}
+    e = types.SimpleNamespace(dialect=d)
+    got = [compile_query(access.seen_by(v, {"Nord"}), e, [{"name": "site", "agg": "none"}], []), compile_values(access.seen_by(v, {"Nord"}), e, "site", None)]
+    ok(f"{name}: the rule is in the statement, outside the author's query", all("region in :atlrls" in c.sql.split("ss_src")[1] and c.params["atlrls"] == ["Nord"] and "atlrls" in c.expanding for c in got), got)
+    try:
+        compile_query(v, e, [{"name": "site", "agg": "none"}], [])
+        ok(f"{name}: nobody's roles looked at, nothing compiled", False)
+    except Refused:
+        ok(f"{name}: nobody's roles looked at, nothing compiled", True)
+
 print("\n— changing what others read —")
 code, j = ask("ana", "published", {"database_id": 1, "schema_name": "src", "object_name": "noms", "label": "x", "columns": [{"name": "chef", "type": "string"}]})
 ok("an analyst may not redefine a view roles read", code == 403, (code, j))
@@ -271,6 +303,51 @@ code, j = ask("root", "reports/import", {"yaml": bare.replace("Trafic 2", "Trafi
 with app.app_context():
     now = store.get_report_any(new)
 ok("a file that says nothing about roles leaves them", "access:" not in bare and now["access"] == was and now["name"] == "Trafic 3", (j, now["access"], now["name"]))
+
+print("\n— a deployment never opens more than its file —")
+
+
+def wipe():
+    with main.begin() as c:
+        c.exec_driver_sql("do $$ declare t text; begin for t in select tablename from pg_tables where schemaname='public' and tablename<>'dbs' loop execute 'truncate '||quote_ident(t); end loop; end $$")
+
+
+import yaml
+contracts = ask("root", "published/contracts")[1].decode()
+wipe()
+code, j = ask("root", "published/import", {"yaml": contracts, "dry_run": True})
+ok("Configuration, dry run: says the lines are by role", any((r.get("rules") or {}).get("column") == "region" for r in j["ready"]), j)
+code, j = ask("root", "published/import", {"yaml": contracts, "replace": True})
+with app.app_context():
+    v = store.get_view("src.kpi")
+ok("Configuration, views alone: the lines by role come with them", bool(v and v["enabled"] and v["rules"]), (j, v and v["rules"]))
+rows(None)                                                     # the view is here, WITHOUT its rule
+code, j = ask("root", "reports/import", {"yaml": bundle, "dry_run": True, "replace": True, "replace_views": True})
+ok("dry run names the view the rights wait for", j["rights_wait_for"] == ["src.kpi"], j)
+code, j = ask("root", "reports/import", {"yaml": bundle, "replace": True})
+new = j["written"][0]["slug"]
+ok("views not saved: report imported, rights held, and said", len(j["rights_held"]) == 1 and ask("nora", f"reports/{new}")[0] in (403, 404) and lines("nora")[0] in (400, 403), (j, lines("nora")))
+code, j = ask("root", "reports/import", {"yaml": bundle, "replace": True, "replace_views": True})
+ok("views saved too: rights and lines together", not j["rights_held"] and lines("nora") == ["N1", "N2"] and ask("nora", f"reports/{new}")[0] == 200, (j, lines("nora")))
+
+rights({"sharpsight_bi_developer": "edit", "Nord": "view"}, (new,))
+mine = yaml.safe_load(ask("root", f"reports/{new}/bundle")[1])
+mine["views"] = [dict(yaml.safe_load(ask("root", "published/contracts")[1].decode().split("\n---")[0]))]
+w = mine["views"][0]
+w.pop("rows", None)
+w["source"].update(object="secret", schema="src")
+w["view"].update(id="src.secret", label="secret")
+w["columns"] = [{"name": "paie", "type": "number", "label": "paie"}]
+mine["reports"][0].update(data="src.secret", columns=[{"name": "paie", "agg": "none"}], filters=[], sort=[])
+mine["reports"][0].pop("access", None)
+with main.begin() as c:
+    n = c.exec_driver_sql("select tablename from pg_tables where schemaname='public' and tablename like '%%published_view'").scalar()
+    c.exec_driver_sql(f"delete from {n} where view_id = 'src.secret'")
+code, j = ask("ana", "reports/import", {"yaml": yaml.safe_dump(mine, allow_unicode=True), "replace": True, "replace_views": True})
+with app.app_context():
+    r = store.get_report_any(new)
+ok("an editor cannot bring new data in by file", r["views"] == ["src.kpi"] and "administrateur" in json.dumps(j, ensure_ascii=False), (j, r["views"]))
+ok("the new view itself stays closed to the role", lines("nora", "src.secret", "paie")[0] in (400, 403))
 
 print("\n— taking it back —")
 rights({}, (new,))

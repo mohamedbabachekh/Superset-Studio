@@ -267,8 +267,10 @@ def install(app) -> None:  # noqa: ANN001
         """Whoever changes a report opened to roles would open to them whatever they make it read."""
         if not report or not report.get("access") or may_release():
             return None
-        more = [v for v in store.views_of_state(state) if v not in report["views"]
-                and ((_view(v, include_disabled=True) or {}).get("audience") or "clients") != "clients"]
+        def closed(vid):                       # a view that is not here yet counts: nobody decided who reads it
+            view = _view(vid, include_disabled=True)
+            return not view or (view.get("audience") or "clients") != "clients"
+        more = [v for v in store.views_of_state(state) if v not in report["views"] and closed(v)]
         return ("Ce rapport est ouvert à des rôles. Seul un administrateur peut lui faire lire d’autres données : "
                 + ", ".join(more[:3]) + ".") if more else None
 
@@ -966,7 +968,7 @@ def install(app) -> None:  # noqa: ANN001
             return deny("Ce rapport contient plusieurs tableaux : l’enregistrer ici effacerait les autres.", 409)
         lvl = _level(before) if before else None
         if before and lvl not in ("own", "edit"):
-            return deny("Vous pouvez lire ce rapport, pas le modifier. Enregistrez-le comme un nouveau rapport.", 403)
+            return deny("Vous pouvez lire ce rapport, pas le modifier.", 403)
         if _widens(before, state):
             return deny(_widens(before, state), 403)
         view = _view(state.get("view") or "")
@@ -1636,17 +1638,24 @@ def install(app) -> None:  # noqa: ANN001
                           "shared": bool(mine["shared"]) if mine else False,
                           "name": rec["name"], "data": vid})
 
+        # RIGHTS NEVER ARRIVE WITHOUT THE LINES THAT GO WITH THEM. The file keeps lines apart by role and the view here does
+        # not, or not the same way: opening the report would show the role what the author of the file kept from it.
+        said_rules = {f'{rec["schema_name"]}.{rec["object_name"]}': rec["rules"] for rec in read["views"] if rec.get("rules")}
+
+        def unkept(state: dict) -> list[str]:
+            vids = store.views_of_state(state)
+            vids += [part.get("view") for v in vids for part in ((_view(v, include_disabled=True) or {}).get("compose") or {}).get("parts", [])]
+            return [v for v in dict.fromkeys(vids) if v in said_rules
+                    and (store.get_view(v, include_disabled=True) or {}).get("rules") != access.clean_rows(said_rules[v])]
+        # before anything is written: which existing views the rights depend on, for the tick « save the views too »
+        waits_for = sorted({v for p in rplan if p["record"].get("access") for v in unkept(p["record"]["state"])
+                            if store.get_view(v, include_disabled=True)}) if may_release() else []
+        held = []
         done_views, done_reports, written = [], [], []
         if not dry:
             for item in vplan:
                 try:
-                    # the lines kept apart first: a view must never be readable for a moment without them
-                    fresh_view = not store.get_view(item["view_id"], include_disabled=True)
-                    store.upsert(dict(item["record"], enabled=False) if fresh_view and item["rules"] else item["record"], who)
-                    if item["rules"]:
-                        store.set_rules(item["view_id"], item["rules"])
-                        if fresh_view:
-                            store.set_enabled(item["view_id"], True, who)
+                    _store_planned(item, who)
                     done_views.append(item["view_id"])
                 except PermissionError as exc:
                     vrefused.append({"view_id": item["view_id"], "why": str(exc)})
@@ -1661,7 +1670,9 @@ def install(app) -> None:  # noqa: ANN001
                                        "importé" if not item["replacing"] else "remplacé par import")
                     store.file_report(saved["slug"], rec["state"],
                                       **({"folder": rec["folder"]} if "folder" in rec else {}))
-                    if "access" in rec and may_release():
+                    if rec.get("access") and may_release() and unkept(rec["state"]):
+                        held.append(rec["name"])
+                    elif "access" in rec and may_release():
                         store.set_access(saved["slug"], rec["access"])
                         _open_menu(rec["access"])
                     written.append({"file": rec.get("file"), "slug": saved["slug"], "name": rec["name"]})
@@ -1676,6 +1687,8 @@ def install(app) -> None:  # noqa: ANN001
             "dry_run": dry,
             # a role this Superset does not have opens nothing to anybody, until somebody creates it
             "unknown_roles": sorted(named - here_roles),
+            "rights_wait_for": waits_for,          # their lines by role differ here: without these views, no rights
+            "rights_held": held,                   # …and the reports whose rights were not applied for that reason
             "rights_ignored": 0 if may_release() else sum("access" in p["record"] for p in rplan),
             "views": [{"view_id": p["view_id"], "label": p["record"]["label"],
                        "replacing": p["replacing"], "enabled": p["enabled"], "rules": p["rules"],
@@ -2346,6 +2359,19 @@ def install(app) -> None:  # noqa: ANN001
                                           sorted(views, key=lambda v: v["view_id"]))
         return _as_file(body, f"atelier-contrats-{time.strftime('%Y%m%d')}.yaml")
 
+    def _store_planned(item: dict, who: str) -> None:
+        """Write one planned view, its lines by role first: it must not be readable for a moment without them."""
+        vid, rules = item["view_id"], item["rules"]
+        if not rules:
+            store.upsert(item["record"], who)
+        elif store.get_view(vid, include_disabled=True):
+            store.set_rules(vid, rules)
+            store.upsert(item["record"], who)
+        else:
+            store.upsert(dict(item["record"], enabled=False), who)
+            store.set_rules(vid, rules)
+            store.set_enabled(vid, True, who)
+
     def _plan_views(records: list, replace: bool, offline_ok: bool = False):
         """Decide what each view contract WOULD do, writing nothing.
 
@@ -2506,7 +2532,7 @@ def install(app) -> None:  # noqa: ANN001
         if not dry:
             for item in plan:
                 try:
-                    store.upsert(item["record"], who)
+                    _store_planned(item, who)
                     log.info("atelier: %s imported %s", who, item["view_id"])
                     done.append(item["view_id"])
                 except PermissionError as exc:
@@ -2514,7 +2540,7 @@ def install(app) -> None:  # noqa: ANN001
         return jsonify({
             "dry_run": dry,
             "ready": [{"view_id": p["view_id"], "label": p["record"]["label"], "replacing": p["replacing"],
-                       "columns": len(p["record"]["columns"]), "audience": p["audience"],
+                       "columns": len(p["record"]["columns"]), "audience": p["audience"], "rules": p["rules"],
                        "enabled": p["enabled"],
                        "downgraded": p["asked"] != p["audience"]} for p in plan],
             "refused": refused,
