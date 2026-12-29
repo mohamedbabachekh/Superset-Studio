@@ -19,6 +19,8 @@ from typing import Any
 
 from sqlalchemy import text
 
+from .access import clean_rights, clean_rows
+
 log = logging.getLogger("sharpsight.atelier")
 
 TABLE = "atelier_published_view"
@@ -112,6 +114,9 @@ MIGRATIONS = (
     f"alter table {REPORTS} add column if not exists origin_json text",
     # A query carried over from SSRS stays with its report unless somebody offers it to every report.
     f"alter table {TABLE} add column if not exists listed boolean not null default false",
+    # WHO OPENS A REPORT AND WHICH LINES A VIEW SHOWS THEM, by role (access.py). Null: nothing was decided.
+    f"alter table {REPORTS} add column if not exists access_json text",
+    f"alter table {TABLE} add column if not exists rules_json text",
 )
 
 #: How many entries of a report's history are kept. A report edited every day for a year would
@@ -161,6 +166,7 @@ def _row_to_dict(row: Any) -> dict:
     d["columns"] = json.loads(d.pop("columns_json") or "[]")
     raw = d.pop("compose_json", None)
     d["compose"] = json.loads(raw) if raw else None
+    d["rules"] = json.loads(d.pop("rules_json", None) or "null")
     for key in ("created_at", "updated_at"):
         if d.get(key) is not None:
             d[key] = str(d[key])[:19]
@@ -199,11 +205,12 @@ def catalogue() -> list[dict]:
     for r in _session().execute(text(
             f"""select view_id, database_id, schema_name, object_name, label, description, certified, row_estimate,
                        enabled, exportable, domaine, thematique, audience, created_by, listed, columns_json,
-                       updated_at from {TABLE} order by lower(coalesce(label, view_id))""")):
+                       updated_at, rules_json from {TABLE} order by lower(coalesce(label, view_id))""")):
         d = dict(r._mapping)
         cols = json.loads(d.pop("columns_json") or "[]")
         d["columns"] = sum(1 for c in cols if not c.get("hidden"))
         d["imported"] = d["view_id"].startswith("rdl.q_")
+        d["rules"] = json.loads(d.pop("rules_json") or "null")
         d["updated_at"] = str(d["updated_at"])[:19]
         out.append(d)
     return out
@@ -230,6 +237,37 @@ def change_views(view_ids: list, **fields) -> int:
              "where view_id = any(:ids)"), {**allowed, "ids": list(view_ids)}).rowcount
     session.commit()
     return done
+
+
+def set_rules(view_id: str, rules: dict | None) -> None:
+    """Which lines each role sees in a view. Checked before it comes here (access.clean_rows)."""
+    session = _session()
+    session.execute(text(f"update {TABLE} set rules_json = :r, updated_at = now() where view_id = :v"),
+                    {"r": json.dumps(rules, ensure_ascii=False) if rules else None, "v": view_id})
+    session.commit()
+
+
+def set_access(slug: str, rights: dict | None) -> None:
+    """Which roles open a report. Like sharing, it is not an edit: `updated_at` keeps its meaning."""
+    session = _session()
+    session.execute(text(f"update {REPORTS} set access_json = :a where slug = :s"),
+                    {"a": None if rights is None else json.dumps(rights, ensure_ascii=False), "s": slug})
+    session.commit()
+
+
+def granted() -> list[tuple[dict, list]]:
+    """Every report whose roles were decided: (its rights, the views it reads, down to the parts of a combined one)."""
+    rows = _session().execute(text(
+        f"select access_json, views_json, view_id from {REPORTS} where access_json is not null")).fetchall()
+    if not rows:
+        return []
+    parts = {v: [p["view"] for p in json.loads(c).get("parts") or [] if p.get("view")] for v, c in _session().execute(text(
+        f"select view_id, compose_json from {TABLE} where compose_json is not null"))}
+    out = []
+    for a, v, first in rows:
+        views = json.loads(v or "null") or [first]
+        out.append((json.loads(a), views + [x for y in views for x in parts.get(y, ())]))
+    return out
 
 
 def delete_view(view_id: str) -> bool:
@@ -358,7 +396,9 @@ def views_of_state(state: dict) -> list[str]:
         found += [c["lookup"]["view"] for b in state["blocks"] for c in b.get("columns") or []
                   if isinstance(c.get("lookup"), dict) and c["lookup"].get("view")]
         return list(dict.fromkeys(found + views_of(state.get("params"))))
-    return [state["view"]] if state.get("view") else []
+    found = [state["view"]] if state.get("view") else []
+    return list(dict.fromkeys(found + [c["lookup"]["view"] for c in state.get("columns") or []
+                                       if isinstance(c.get("lookup"), dict) and c["lookup"].get("view")]))
 
 
 def _keep(record: dict, key: str, existing: dict | None):
@@ -586,6 +626,8 @@ def contract_doc(view: dict, connection: str | None = None) -> dict:
     }
     if sql:
         doc["definition_sql"] = LiteralText(tidy_text(sql) + "\n")
+    if view.get("rules"):
+        doc["rows"] = view["rules"]
     if view.get("compose"):
         # A composition has no relation and no SQL of its own: what it IS, is the recipe. Exporting it
         # without this would produce a file that imports as a view reading nothing.
@@ -741,12 +783,16 @@ def change_blocks(slug: str, blocks: list, by: str, was: str, said: str) -> str 
     return get_report_any(slug)["updated_at"]
 
 
+def _rights_doc(report: dict) -> dict:
+    return {} if report.get("access") is None else {"access": report["access"]}
+
+
 def report_doc(report: dict) -> dict:
     """One saved report as named fields. Not the stored state blob: that is an internal shape, and a
     file somebody is expected to open and edit has to say what each line means."""
     st = report.get("state") or {}
     if "blocks" in st:
-        return {"id": report.get("slug"), "name": report.get("name"), "folder": report.get("folder") or None,
+        return {"id": report.get("slug"), "name": report.get("name"), "folder": report.get("folder") or None, **_rights_doc(report),
                 "description": report.get("description") or None, "tags": report.get("tags") or [],
                 **({"parameters": [{k: v for k, v in p.items() if not (k == "label" and v == p["name"])} for p in st["params"]]}
                    if st.get("params") else {}),
@@ -762,6 +808,7 @@ def report_doc(report: dict) -> dict:
         "id": report.get("slug"),
         "name": report.get("name"),
         "folder": report.get("folder") or None,
+        **_rights_doc(report),
         "description": report.get("description") or None,
         "tags": report.get("tags") or [],
         "data": report.get("view_id"),
@@ -779,14 +826,14 @@ def report_doc(report: dict) -> dict:
 def read_report_doc(doc, where: str = "") -> dict:
     """The same fields back, as something `save_report` understands.
 
-    It reads the report and nothing around it: no owner, no sharing, no audience. Those belong to the
-    instance doing the importing, and a file that names them is simply ignored on those points.
+    No owner, no sharing, no audience: those belong to the instance doing the importing. The roles (`access`)
+    are read, because they are decided in the dev kit; the route applies them for an administrator only.
     """
     if not isinstance(doc, dict):
         raise ContractError(f"{where}attendu une section par rapport, pas {type(doc).__name__}.")
     name = " ".join(str(doc.get("name") or "").split())[:200]
     if doc.get("blocks") is not None:
-        return {**_read_blocks_doc(doc, name or "Rapport", where), **_folder_of(doc)}
+        return {**_read_blocks_doc(doc, name or "Rapport", where), **_folder_of(doc), **_access_of(doc, where)}
     view_id = str(doc.get("data") or doc.get("view") or "").strip()
     if not view_id:
         raise ContractError(f"{where}il manque « data » : le rapport ne dit pas quelles données il lit.")
@@ -819,6 +866,7 @@ def read_report_doc(doc, where: str = "") -> dict:
         "view_id": view_id,
         "state": state,
         **_folder_of(doc),
+        **_access_of(doc, where),
     }
 
 
@@ -831,6 +879,19 @@ def clean_folder(value) -> str | None:
 def _folder_of(doc: dict) -> dict:
     """A file that does not mention a folder does not move the report."""
     return {"folder": clean_folder(doc["folder"])} if "folder" in doc else {}
+
+
+def _access_of(doc: dict, where: str = "") -> dict:
+    """A file that says nothing of the roles leaves them as they are."""
+    return {"access": _roles_said(clean_rights, doc["access"], where)} if doc.get("access") is not None else {}
+
+
+def _roles_said(read, raw, where: str):
+    from .compiler import Refused
+    try:
+        return read(raw)
+    except Refused as exc:
+        raise ContractError(f"{where}{exc.message}") from exc
 
 
 def _read_blocks_doc(doc: dict, name: str, where: str) -> dict:
@@ -897,7 +958,9 @@ def to_bundle(reports: list[dict], views: list[dict], connections: dict) -> str:
     """
     doc = {
         # 2 only when a report has several tables: a file an older console can read stays readable there.
-        "bundle": 2 if any((r.get("state") or {}).get("blocks") for r in reports) else BUNDLE_VERSION,
+        # 3 when roles are in it: an older console would drop them in silence, and must refuse the file.
+        "bundle": 3 if any(r.get("access") is not None for r in reports) or any(v.get("rules") for v in views)
+        else 2 if any((r.get("state") or {}).get("blocks") for r in reports) else BUNDLE_VERSION,
         "exported": time.strftime("%Y-%m-%d"),
         "connections": [{"name": n, "type": k}
                         for n, k in sorted({(n, k) for n, k in connections.values()})],
@@ -944,7 +1007,7 @@ def from_docs(docs: list) -> dict:
     views, reports = [], []
     for bundle in bundles:
         version = bundle.get("bundle")
-        if version not in (BUNDLE_VERSION, 2):
+        if version not in (BUNDLE_VERSION, 2, 3):
             raise ContractError(f"Ce fichier est en version {version}, et cette console lit la "
                                 f"version {BUNDLE_VERSION}.")
         raw_views = bundle.get("views") or []
@@ -1033,6 +1096,7 @@ def read_contract_docs(docs: list) -> list[dict]:
             "deny_raw_over": limits.get("deny_raw_over"),
             "exportable": limits.get("exportable"),
             "columns": [c for c in (cols or []) if isinstance(c, dict)],
+            **({"rules": _roles_said(clean_rows, doc["rows"], where)} if doc.get("rows") else {}),
         })
     return out
 
@@ -1050,6 +1114,7 @@ def _report_to_dict(row: Any) -> dict:
     d["origin"] = json.loads(d.pop("origin_json", None) or "null")
     d["views"] = json.loads(d.pop("views_json", None) or "null") or ([d["view_id"]] if d.get("view_id") else [])
     d["tags"] = json.loads(d.pop("tags_json", None) or "[]")
+    d["access"] = json.loads(d.pop("access_json", None) or "null")
     d["history"] = json.loads(d.pop("history_json", None) or "[]")
     d["updated_by"] = d.get("updated_by") or d.get("owner")
     for key in ("created_at", "updated_at"):
@@ -1098,7 +1163,7 @@ def report_heads() -> list[dict]:
     """Every report as a line in a list: no state, no trail. With 756 of them, those two are the weight."""
     rows = _session().execute(text(
         f"""select slug, name, owner, view_id, views_json, description, tags_json, updated_by, created_at,
-                   updated_at, shared, multi, folder, origin_json from {REPORTS} order by updated_at desc"""))
+                   updated_at, shared, multi, folder, origin_json, access_json from {REPORTS} order by updated_at desc"""))
     out = []
     for row in rows:
         d = _report_to_dict(row)
@@ -1118,9 +1183,9 @@ def reports_for(owner: str) -> list[dict]:
     return [_report_to_dict(r) for r in rows]
 
 
-def all_reports() -> list[dict]:
+def all_reports(single: bool = False) -> list[dict]:
     """Everybody's reports. The route checks the caller may publish before asking for this."""
-    rows = _session().execute(text(f"select * from {REPORTS} order by updated_at desc")).fetchall()
+    rows = _session().execute(text(f"select * from {REPORTS}{' where not multi' if single else ''} order by updated_at desc")).fetchall()
     return [_report_to_dict(r) for r in rows]
 
 

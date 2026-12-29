@@ -44,6 +44,7 @@
 <main id="ss-atelier">
   <header class="head"><h1>Rapports</h1><span class="grow"></span>
     {% if may_define %}
+    <button class="b ghost" id="b-acc" hidden><svg class="ic"><use href="#i-share"/></svg>Droits</button>
     <button class="b ghost" id="b-mv" hidden><svg class="ic"><use href="#i-folder"/></svg>Classer</button>
     <button class="b ghost" id="b-exp" disabled></button>
     <button class="b ghost" id="b-imp"><svg class="ic"><use href="#i-up"/></svg>Importer</button>
@@ -80,7 +81,7 @@
   "use strict";
   var S=window.SSA,$=S.$,esc=S.esc,ic=S.ic,ALL=!!$('f-who');
   var MAY_DEFINE={{ 'true' if may_define else 'false' }};
-  var folders=[],rows=[],by='updated_at',dir=-1,PAGE=50,page=0,at='',MAY_SHARE=false,picked={};
+  var folders=[],rows=[],by='updated_at',dir=-1,PAGE=50,page=0,at='',MAY_SHARE=false,MAY_GRANT=false,picked={};
   function fail(e){S.note('err',e.message);}
   function full(slug){return S.api('reports/'+encodeURIComponent(slug));}
   function data(r){return S.nice(r.view_label,r.view_id);}
@@ -92,7 +93,7 @@
       .sort(function(a,b){return a[1].localeCompare(b[1],'fr');}).map(function(p){return '<option value="'+esc(p[0])+'">'+esc(p[1])+'</option>';}).join('');
     e.value=seen[was]?was:'';}
 
-  function load(){return S.api('reports?scope=all&light=1').then(function(j){rows=j.reports;folders=j.folders||[];MAY_SHARE=!!j.may_share;
+  function load(){return S.api('reports?scope=all&light=1').then(function(j){rows=j.reports;folders=j.folders||[];MAY_SHARE=!!j.may_share;MAY_GRANT=!!j.may_grant;
     var tags=[];rows.forEach(function(r){(r.tags||[]).forEach(function(t){tags.push([t,t]);});});
     options('f-view','Toutes les données',rows.filter(function(r){return !r.multi;}).map(function(r){return [r.view_id,data(r)];}));
     options('f-tag','Toutes les étiquettes',tags);
@@ -140,7 +141,7 @@
 
   function count(){
     var n=Object.keys(picked).length,b=$('b-exp');if(!b)return;
-    b.disabled=!n;if($('b-mv'))$('b-mv').hidden=!n;b.innerHTML=ic('down')+(n?'Exporter '+n+(n>1?' rapports':' rapport'):'Exporter la sélection');
+    b.disabled=!n;if($('b-mv'))$('b-mv').hidden=!n;if($('b-acc'))$('b-acc').hidden=!n||!MAY_GRANT;b.innerHTML=ic('down')+(n?'Exporter '+n+(n>1?' rapports':' rapport'):'Exporter la sélection');
   }
 
   function draw(){
@@ -163,23 +164,52 @@
           +(MAY_DEFINE?'<td class="pick"><input type="checkbox" data-pick="'+s+'" aria-label="Sélectionner '+n+'"'+(picked[r.slug]?' checked':'')+'></td>':'')
           +'<td>'+(r.published?'<a class="link" href="'+S.ROOT+(r.multi?'/lire/':'/?rapport=')+encodeURIComponent(r.slug)+'">'+n+'</a>':n+' <span class="tag warn">Données retirées</span>')
           +(r.status==='blocked'?' <span class="tag warn">À reprendre</span>':r.problems?' <span class="tag warn">'+r.problems+' sur '+r.tables+' à reprendre</span>':r.status==='warn'?' <span class="tag">Avec écarts</span>':'')
-          +(r.shared?' <span class="tag ok">Partagé</span>':'')+(!r.mine&&!ALL?' <span class="tag">de '+esc(r.owner)+'</span>':'')
+          +(r.access?opened(r.access):r.shared?' <span class="tag ok">Partagé</span>':'')+(!r.mine&&!ALL?' <span class="tag">de '+esc(r.owner)+'</span>':'')
           +(r.description?'<br><small class="muted">'+esc(r.description)+'</small>':'')
           +((r.tags||[]).length?'<br>'+r.tags.map(function(t){return '<button class="tag pick" data-tag="'+esc(t)+'" title="Filtrer sur cette étiquette">'+esc(t)+'</button>';}).join(' '):'')
           +'</td><td'+(r.multi?' style="white-space:nowrap"':'')+'>'+(r.multi?(r.tables?r.tables+(r.tables>1?' tableaux':' tableau'):'Plusieurs tableaux')+(r.kind?'<br><small class="muted">'+esc(r.kind)+'</small>':''):esc(data(r)))+(r.domaine&&!r.multi?'<br><small class="muted">'+esc(r.domaine)+(r.thematique?' · '+esc(r.thematique):'')+'</small>':'')
           +'</td>'+(ALL?'<td>'+who(r.owner,r.mine)+'</td>':'')
           +'<td>'+who(r.updated_by,r.updated_by===r.owner&&r.mine)+'</td>'
           +'<td>'+when(r.updated_at)+'</td><td style="text-align:right;white-space:nowrap">'
-          +(MAY_SHARE&&r.may_change?'<button class="b ghost small icon'+(r.shared?' on':'')+'" data-share="'+s+'" aria-label="'+(r.shared?'Ne plus partager ':'Partager ')+n+'" title="'+(r.shared?'Ne plus partager':'Partager avec les lecteurs de ces données')+'">'+ic(r.shared?'eye':'share')+'</button>':'')
+          +(MAY_GRANT?'<button class="b ghost small icon'+(r.access||r.shared?' on':'')+'" data-acc="'+s+'" aria-label="Droits de '+n+'" title="Droits par rôle">'+ic('share')+'</button>':MAY_SHARE&&r.may_own?'<button class="b ghost small icon'+(r.shared?' on':'')+'" data-share="'+s+'" aria-label="'+(r.shared?'Ne plus partager ':'Partager ')+n+'" title="'+(r.shared?'Ne plus partager':'Partager avec les lecteurs de ces données')+'">'+ic(r.shared?'eye':'share')+'</button>':'')
           +(r.may_change?act('prop','cog','Propriétés'):'')
           +(MAY_DEFINE?act('yaml','code','Exporter en YAML'):'')
           +act('xlsx','down',r.multi?'Exporter tout en Excel':'Exporter en Excel',!r.published||!r.exportable)
           +(r.multi?'':act('copy','copy','Dupliquer',!r.published))
-          +(r.may_change?act('kill','bin','Supprimer'):'')+'</td></tr>';}).join('')+'</tbody></table>'
+          +(r.may_own?act('kill','bin','Supprimer'):'')+'</td></tr>';}).join('')+'</tbody></table>'
       +(last?'<div class="pager"><span class="muted">'+S.fmt(page*PAGE+1)+' à '+S.fmt(Math.min(total,(page+1)*PAGE))+' sur '+S.fmt(total)+'</span>'
         +'<button class="b small icon" data-page="-1" aria-label="Page précédente"'+(page?'':' disabled')+'>'+ic('left')+'</button>'
         +'<button class="b small icon" data-page="1" aria-label="Page suivante"'+(page<last?'':' disabled')+'>'+ic('right')+'</button></div>':'');
     count();
+  }
+
+  // ── rights: which of Superset's roles open a report, and whether they may change it ──────────────────
+  var SAID={view:'Lecture seule',edit:'Modification'};
+  function roles(a){return Object.keys(a).map(function(k){return k+' ('+SAID[a[k]].toLowerCase()+')';}).join(', ')||'aucun rôle';}
+  function opened(a){var n=Object.keys(a).length;return ' <span class="tag'+(n?' ok':'')+'" title="'+esc(roles(a))+'">'+(n?n+(n>1?' rôles':' rôle'):'Aucun rôle')+'</span>';}
+  function rights(slugs){
+    var one=slugs.length===1?rows.filter(function(r){return r.slug===slugs[0];})[0]:null;
+    S.api('access/roles').then(function(j){
+      var now=Object.assign({},(one&&one.access)||{});
+      Object.keys(now).forEach(function(k){if(j.roles.indexOf(k)<0)j.roles.push(k);});
+      var answer=S.askRich('<h2>'+(one?'Droits de « '+esc(one.name)+' »':'Droits de '+slugs.length+' rapports')+'</h2>'
+        +'<p class="help">Ouvrir un rapport à un rôle ouvre aussi les données qu’il lit. « Lecture seule » permet de consulter, filtrer et exporter ; « Modification » permet aussi d’enregistrer. Supprimer et changer les droits restent à vous.</p>'
+        +(one?'':'<label class="lab" for="g-mode">Rôles déjà désignés</label><select class="in" id="g-mode" style="margin-bottom:12px"><option value="add">Les garder et ajouter ceux-ci</option><option value="set">Les remplacer par ceux-ci</option></select>')
+        +(j.roles.length>8?'<input class="in" id="g-q" type="search" placeholder="Chercher un rôle" aria-label="Chercher un rôle" style="width:100%;box-sizing:border-box;margin-bottom:8px">':'')
+        +'<ul class="plan" id="g-l">'+j.roles.map(function(n){return '<li data-role="'+esc(n)+'" style="display:flex;align-items:center;gap:12px"><span style="flex:1;min-width:0;overflow-wrap:anywhere">'+esc(n)+'</span>'
+          +'<select class="in" data-g style="width:170px" aria-label="Droit de '+esc(n)+'"><option value="">Aucun accès</option>'+Object.keys(SAID).map(function(k){return '<option value="'+k+'"'+(now[n]===k?' selected':'')+'>'+SAID[k]+'</option>';}).join('')+'</select></li>';}).join('')+'</ul>'
+        +(one&&!one.access?'':'<label class="chk"><input type="checkbox" id="g-clear">Oublier les rôles et revenir au partage simple</label>')
+        +'<p class="help">Pour limiter les lignes qu’un rôle voit, ouvrez Configuration, sélectionnez les vues, puis « Lignes par rôle ».</p>','Enregistrer');
+      if($('g-q'))$('g-q').addEventListener('input',function(){var q=this.value.trim().toLowerCase();
+        document.querySelectorAll('#g-l li').forEach(function(l){l.style.display=l.dataset.role.toLowerCase().indexOf(q)>=0?'flex':'none';});});
+      return answer.then(function(y){
+        if(!y)return;var b={reports:slugs,mode:one?'set':$('g-mode').value,roles:{}};
+        if($('g-clear')&&$('g-clear').checked)b.mode='clear';
+        else document.querySelectorAll('#g-l li').forEach(function(l){var v=l.querySelector('[data-g]').value;if(v)b.roles[l.dataset.role]=v;});
+        if(b.mode==='add'&&!Object.keys(b.roles).length)return;
+        return S.api('reports/access',{body:b}).then(function(r){picked={};S.note('');S.toast('Droits enregistrés sur '+r.changed+(r.changed>1?' rapports':' rapport'));return load();});
+      });
+    }).catch(fail);
   }
 
   // ── properties: what Superset asks about a dashboard, asked about a report ──────────────────────────
@@ -198,8 +228,8 @@
       +part('Étiquettes','<label class="lab" for="p-tag">Étiquettes du rapport</label><div class="chips" id="p-chips"></div><div class="sugg" id="p-sugg" aria-label="Étiquettes existantes"></div>'
         +'<p class="help">Les mêmes étiquettes que vos tableaux de bord. Tapez-en une nouvelle puis Entrée. Aucune ne donne un droit d’accès.</p>',true)
       +part('Accès','<p class="help">Propriétaire : <b>'+esc(r.owner)+'</b></p>'
-        +(MAY_SHARE?'<label class="chk"><input type="checkbox" id="p-share"'+(r.shared?' checked':'')+'>Partager avec ceux qui peuvent lire ces données</label>':'')
-        +'<p class="help">'+(!r.reads.length?'Ce rapport ne lit aucune donnée publiée.':off?off+(off>1?' vues sont retirées':' vue est retirée')+' : seule l’équipe peut encore l’ouvrir.'
+        +(r.access?'<p class="help">Ouvert par rôle : <b>'+esc(roles(r.access))+'</b>. Le bouton « Droits » de la liste les change.</p>':MAY_SHARE&&r.may_own?'<label class="chk"><input type="checkbox" id="p-share"'+(r.shared?' checked':'')+'>Partager avec ceux qui peuvent lire ces données</label>':'')
+        +'<p class="help">'+(r.access?'':!r.reads.length?'Ce rapport ne lit aucune donnée publiée.':off?off+(off>1?' vues sont retirées':' vue est retirée')+' : seule l’équipe peut encore l’ouvrir.'
           :team?'Une fois partagé, il s’ouvre pour l’équipe seulement : '+team+(team>1?' de ses vues lui sont réservées.':' de ses vues lui est réservée.')
           :'Une fois partagé, il s’ouvre pour l’équipe et pour les clients.')+'</p>')
       +part('Données ('+r.reads.length+')',r.reads.length?'<ul class="plan">'+r.reads.map(function(v){return '<li><b>'+esc(v.label||v.view_id)+'</b>'+(v.connection?' <span class="tag">'+esc(v.connection)+'</span>':'')
@@ -244,15 +274,17 @@
         var rp=j.reports,bad=j.refused,made=j.views.filter(function(v){return !v.replacing;}),mod=j.views.filter(function(v){return v.replacing;}),same=j.unchanged.reports+j.unchanged.views;
         function lst(title,items,cls){return items.length?'<p>'+title+' :</p><ul class="plan'+(cls||'')+'">'+items.join('')+'</ul>':'';}
         function vw(v){return '<li><b>'+esc(v.label||v.view_id)+'</b> <code>'+esc(v.view_id)+'</code>'+(v.readers?' <span class="tag warn">lue par '+n(v.readers,'autre rapport','autres rapports')+'</span>':'')
-          +(v.downgraded?' <span class="tag">audience ramenée à « Équipe »</span>':'')+(v.enabled===false?' <span class="tag">reste retirée</span>':'')
+          +(v.downgraded?' <span class="tag">audience ramenée à « Équipe »</span>':'')+(v.enabled===false?' <span class="tag">reste retirée</span>':'')+(v.rules?' <span class="tag ok">Lignes par rôle : '+esc(v.rules.column)+'</span>':'')
           +(v.untested?'<br><small class="muted">Requête non essayée. '+esc(v.untested)+'</small>':'')+'</li>';}
         var html='<h2>Importer '+(list.length>1?list.length+' fichiers':esc(list[0].name))+'</h2>'
           +lst(n(rp.length,'rapport','rapports'),rp.map(function(p){return '<li>'+(p.replacing?'<span class="tag warn">Remplace</span> ':'<span class="tag ok">Nouveau</span> ')
-            +'<b>'+esc(p.name)+'</b> <small class="muted">sur '+esc(p.data)+'</small>'+(p.replacing?'':' <span class="tag">privé, à vous</span>')+'</li>';}))
+            +'<b>'+esc(p.name)+'</b> <small class="muted">sur '+esc(p.data)+'</small>'+(p.access?opened(p.access):p.replacing?'':' <span class="tag">privé, à vous</span>')+'</li>';}))
           +lst(n(made.length,'nouvelle vue','nouvelles vues'),made.map(vw))
           +lst(n(mod.length,'vue modifiée dans vos fichiers','vues modifiées dans vos fichiers'),mod.map(vw))
           +(mod.length?'<label class="chk"><input type="checkbox" id="rv"'+(mod.some(function(v){return v.readers;})?'':' checked')+'>Enregistrer aussi '+(mod.length>1?'ces vues':'cette vue')+' (SQL et colonnes)</label>':'')
           +lst(n(bad.length,'élément ne sera pas importé','éléments ne seront pas importés'),bad.map(function(b){return '<li><code>'+esc(b.view_id||'?')+'</code> : '+esc(b.why)+'</li>';}),' bad')
+          +(j.unknown_roles.length?'<p class="help">Rôles absents de ce Superset : <b>'+esc(j.unknown_roles.join(', '))+'</b>. Ils n’ouvriront rien tant qu’ils n’existent pas ici.</p>':'')
+          +(j.rights_ignored?'<p class="help">Les droits écrits dans ces fichiers ne seront pas appliqués : seul un administrateur le peut.</p>':'')
           +(same?'<p class="muted">'+n(same,'élément est déjà à jour.','éléments sont déjà à jour.')+'</p>':'');
         return S.askRich(html,(rp.length||made.length||mod.length)?'Importer':null).then(function(y){
           if(!y)return;
@@ -351,6 +383,8 @@
     if((a=hit('data-tag'))){$('f-tag').hidden=false;$('f-tag').value=a;draw();return;}
     if(e.target.closest('#b-exp')){var sel=Object.keys(picked);
       if(sel.length===1)grab(S.ROOT+'/api/reports/'+encodeURIComponent(sel[0])+'/bundle');else if(sel.length)zip(sel);return;}
+    if(e.target.closest('#b-acc')){rights(Object.keys(picked));return;}
+    if((a=hit('data-acc'))){rights([a]);return;}
     if(e.target.closest('#b-mv')){move(Object.keys(picked));return;}
     if(e.target.closest('#b-imp')){$('pick').click();return;}
     if((a=hit('data-sort'))){dir=by===a?-dir:(a==='updated_at'?-1:1);by=a;draw();return;}

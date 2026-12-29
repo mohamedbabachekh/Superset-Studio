@@ -3,6 +3,21 @@
 Versions are the date a bundle was built (`sharpsight-superset-devkit-<version>.tar.gz`). Everything below was
 built and verified on a running kit before it was written down.
 
+## Not in a bundle yet — who opens a report, and which lines they see (2026-12-29)
+
+- **Rights by role on a report** (« Droits », on one report or a selection): no access, read only, or edit. Once a role is named, only the
+  named roles, the owner and an administrator open it; before that, simple sharing holds as it did. « Edit » saves and renames; deleting,
+  sharing and rights stay with the owner and the administrator. Whoever edits cannot make such a report read other team data.
+- **Lines by role on a view** (Configuration, « Lignes par rôle », on one view or a selection): one column, and for each role its values or every
+  line. It holds in every report that reads the view: screen, totals, filter values, parameter choices, lookups, combined views, Excel, CSV,
+  and the answers kept in Redis. Several roles add up. A role that is not named is refused. An administrator is never filtered.
+- **Both leave with the exported files**, by role name, and are applied where they are imported, by an administrator only. The import names the
+  roles that do not exist there. A file that says nothing about roles leaves the target's alone.
+- Limits: the column has to be one the query returns; a total worked out inside the query's own SQL counts every line; an analyst who may
+  write SQL on a connection can read its tables without going through the view.
+- Test: `check_access.py`, on the real routes with PostgreSQL and Redis, Superset's login stood in for. **Not yet run on a running kit, nor on
+  Oracle, SQL Server or the CEM.**
+
 ## Not in a bundle yet — the reports' cache, the data picker, leaving a report (2026-12-28)
 
 - **What a source answered is kept in Redis for the day** (`atelier/cache.py`). Whoever may open a report opens it at any time: the first

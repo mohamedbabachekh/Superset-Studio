@@ -23,7 +23,7 @@ import time
 
 from sqlalchemy import text
 
-from . import cache, calc, compose, exporters, files, params, sources, store
+from . import access, cache, calc, compose, exporters, files, params, sources, store
 from .compiler import (
     HARD_MAX_ROWS,
     HARD_TIMEOUT_MS,
@@ -143,7 +143,7 @@ def _native(value):
 
 
 def install(app) -> None:  # noqa: ANN001
-    from flask import Blueprint, current_app, jsonify, redirect, render_template, request, send_file
+    from flask import Blueprint, current_app, g, jsonify, redirect, render_template, request, send_file
     from flask_login import current_user
     from superset.extensions import appbuilder
 
@@ -179,7 +179,7 @@ def install(app) -> None:  # noqa: ANN001
         """
         if not signed_in():
             return False
-        if may_publish():
+        if may_publish() or _granted_views():       # a report opened to one of their roles is an invitation
             return True
         try:
             return bool(appbuilder.sm.has_access("menu_access", "Atelier de rapports"))
@@ -224,7 +224,55 @@ def install(app) -> None:  # noqa: ANN001
         except Exception:  # noqa: BLE001
             return False
 
-    def may_see_view(view) -> bool:
+    # ── roles: what was decided report by report, and line by line (access.py) ──
+    def _once(key: str, work):
+        """Worked out once per request."""
+        if key not in g:
+            setattr(g, key, work())
+        return getattr(g, key)
+
+    def _roles() -> frozenset:
+        def ask():
+            try:
+                found = appbuilder.sm.get_user_roles()          # the roles of the person's groups included
+            except Exception:  # noqa: BLE001
+                found = getattr(current_user, "roles", [])
+            return frozenset(r.name for r in found or [])
+        return _once("_atelier_roles", ask)
+
+    def _granted_views() -> set:
+        """The views of the reports opened to one of this person's roles."""
+        return _once("_atelier_granted", lambda: {v for rights, views in store.granted() if access.level(rights, _roles())
+                                                  for v in views} if signed_in() else set())
+
+    def _opened_views() -> set:
+        """The views any role reads through a report: only an administrator changes what they answer."""
+        return _once("_atelier_opened", lambda: {v for rights, views in store.granted() if rights for v in views})
+
+    def _view(view_id: str, include_disabled: bool = False) -> dict | None:
+        """A view as this person may read it. The routes load theirs here, never from the store: a view whose lines
+        are kept apart by role does not compile otherwise."""
+        view = store.get_view(view_id, include_disabled)
+        return access.seen_by(view, _roles(), may_publish()) if view and view.get("rules") else view
+
+    def _level(report: dict, heads: dict | None = None) -> str | None:
+        """What this person may do with a report: « own », « edit », « view », or nothing."""
+        if report["owner"] == getattr(current_user, "username", "?") or may_publish():
+            return "own"
+        if report.get("access") is not None:
+            return access.level(report["access"], _roles())
+        return "view" if report.get("shared") and may_see_all(report["views"], heads) else None
+
+    def _widens(report: dict | None, state: dict) -> str | None:
+        """Whoever changes a report opened to roles would open to them whatever they make it read."""
+        if not report or not report.get("access") or may_release():
+            return None
+        more = [v for v in store.views_of_state(state) if v not in report["views"]
+                and ((_view(v, include_disabled=True) or {}).get("audience") or "clients") != "clients"]
+        return ("Ce rapport est ouvert à des rôles. Seul un administrateur peut lui faire lire d’autres données : "
+                + ", ".join(more[:3]) + ".") if more else None
+
+    def may_see_view(view, through: bool = True) -> bool:
         """THE one answer to « may this person read this view », asked by every route that touches data.
 
         Filtering only the list would be theatre: a client who knows a view_id could still run, page
@@ -235,12 +283,15 @@ def install(app) -> None:  # noqa: ANN001
             return False
         if may_define():                       # the team sees its own work and the released views
             return True
-        return (view.get("audience") or "clients") == "clients"
+        if (view.get("audience") or "clients") == "clients":
+            return True
+        # through a report opened to one of their roles. `through=False`: to start a report of their own, no.
+        return through and view.get("view_id") in _granted_views()
 
     def may_see_all(view_ids: list, heads: dict | None = None) -> bool:
         """A report of several tables opens only for somebody who may read every one of them."""
-        found = [(heads.get(v) if heads is not None else store.get_view(v)) for v in view_ids]
-        return bool(found) and all(v and v.get("enabled") and may_see_view(v) for v in found)
+        found = [(heads.get(v) if heads is not None else _view(v)) for v in view_ids]
+        return bool(found) and all(v and v.get("enabled") and may_see_view(v, through=False) for v in found)
 
     def deny(message: str, status: int = 403):
         return jsonify({"error": message}), status
@@ -315,14 +366,14 @@ def install(app) -> None:  # noqa: ANN001
             return stop
         out = []
         kinds = sources.kinds()
-        one = store.get_view(request.args["seule"]) if request.args.get("seule") else None
+        one = _view(request.args["seule"]) if request.args.get("seule") else None
         listed, more = ([one] if one else []) if request.args.get("seule") else store.all_views(), request.args.get("avec")
         if more and all(v["view_id"] != more for v in listed):
             # the query behind an imported table is not in the catalogue; the table being edited needs it
-            one = store.get_view(more)
+            one = _view(more)
             listed = listed + ([one] if one else [])
         for v in listed:
-            if not may_see_view(v):
+            if not may_see_view(v, through=bool(request.args.get("seule") or v["view_id"] == more)):
                 continue
             out.append({
                 "id": v["view_id"], "label": v["label"], "description": v.get("description"),
@@ -351,7 +402,7 @@ def install(app) -> None:  # noqa: ANN001
         return jsonify({"views": [{
             "id": v["id"], "label": v["label"], "description": v["description"], "certified": v["certified"], "domaine": v["domaine"],
             "thematique": v["thematique"], "kind": names.get(v["database_id"]) or kinds.get(v["database_id"]), "ssrs": v["ssrs"], "asks": v["asks"],
-        } for v in store.offered(may_define()) if may_see_view(v)]})
+        } for v in store.offered(may_define()) if may_see_view(v, through=False)]})
 
     # ── what was already read (see cache.py) ──
     def _how(body: dict, reader: bool | None = None) -> cache.How:
@@ -454,7 +505,7 @@ def install(app) -> None:  # noqa: ANN001
         """
         out = {}
         for part in (view.get("compose") or {}).get("parts", []):
-            src = store.get_view(part.get("view") or "")
+            src = _view(part.get("view") or "")
             if not src or not may_see_view(src):
                 raise Refused("Une des vues combinées n’est plus publiée, ou ne vous est plus ouverte.", 400)
             out[src["view_id"]] = src
@@ -484,7 +535,7 @@ def install(app) -> None:  # noqa: ANN001
         known = {}
 
         def ask(view_id: str, names: list, given) -> list:
-            view = store.get_view(view_id)
+            view = _view(view_id)
             if not may_see_view(view) or compose.is_composed(view):
                 raise Refused("Les choix de ce paramètre viennent de données qui ne sont plus publiées.")
             try:
@@ -512,7 +563,7 @@ def install(app) -> None:  # noqa: ANN001
         """What a table reads in other views, under the same rules as its own: published, allowed, capped.
         Without `how` nothing is sent, the statements are only checked."""
         for other in table.others:
-            view = store.get_view(other.view)
+            view = _view(other.view)
             if not may_see_view(view) or compose.is_composed(view):
                 raise Refused("Ce tableau lit aussi une vue qui n’est plus publiée.")
             if how is None:
@@ -530,7 +581,7 @@ def install(app) -> None:  # noqa: ANN001
         if stop:
             return stop
         body = request.get_json(silent=True) or {}
-        view = store.get_view(body.get("view") or "")
+        view = _view(body.get("view") or "")
         if not may_see_view(view):
             view = None
         if not view:
@@ -633,7 +684,7 @@ def install(app) -> None:  # noqa: ANN001
         if stop:
             return stop
         asked = (request.get_json(silent=True) or {}) if request.method == "POST" else request.args
-        view = store.get_view(asked.get("view") or "")
+        view = _view(asked.get("view") or "")
         if not may_see_view(view):
             view = None
         if not view:
@@ -683,7 +734,7 @@ def install(app) -> None:  # noqa: ANN001
         if payload.get("report"):
             return _export_report(str(payload["report"]), payload.get("given"), _how({}, reader=True))
 
-        view = store.get_view(payload.get("view") or "")
+        view = _view(payload.get("view") or "")
         if not may_see_view(view):
             view = None
         if not view:
@@ -784,7 +835,7 @@ def install(app) -> None:  # noqa: ANN001
         pool, started = ThreadPoolExecutor(EXPORT_AT_ONCE), time.time()
         try:
             for b in blocks:
-                view = store.get_view(b["view"]) if b.get("view") else None
+                view = _view(b["view"]) if b.get("view") else None
                 labels = {c["name"]: c.get("label") for c in (view or {}).get("columns") or []}
                 t = {"title": b.get("title") or "Tableau", "pivot": b.get("pivot"), "chart": b.get("chart"), "rows": [], "truncated": False,
                      "columns": [dict(c, label=c.get("label") or labels.get(c["name"])) for c in b.get("columns") or [] if not c.get("hidden")],
@@ -869,40 +920,36 @@ def install(app) -> None:  # noqa: ANN001
         if request.method == "GET" and request.args.get("light"):
             heads, kinds, out = store.view_heads(), sources.kinds(), []
             for r in store.report_heads():
-                r["mine"] = r["owner"] == who
-                if not r["mine"] and not may_publish():
-                    if not r["shared"] or not may_see_all(r["views"], heads):
-                        continue
+                r["mine"], lvl = r["owner"] == who, _level(r, heads)
+                if not lvl:
+                    continue
                 v = heads.get(r["view_id"]) or {}
                 live = [x for x in r["views"] if (heads.get(x) or {}).get("enabled")]
-                r["may_change"] = r["mine"] or may_publish()
+                r["may_change"], r["may_own"] = lvl != "view", lvl == "own"
+                if not may_release():
+                    r.pop("access")
                 r["view_label"], r["domaine"], r["thematique"] = v.get("label"), v.get("domaine"), v.get("thematique")
                 r["kind"] = " + ".join(sorted({kinds.get(heads[x]["database_id"]) or "?" for x in r["views"] if x in heads}))
                 r["published"] = bool(live) or r["multi"]
                 r["exportable"] = v.get("exportable", True)
                 r.pop("views")
                 out.append(r)
-            return jsonify({"reports": out, "may_share": may_define(),
+            return jsonify({"reports": out, "may_share": may_define(), "may_grant": may_release(),
                             "folders": [x["name"] for x in store.labels()["dossier"]] if may_define() else []})
         if request.method == "GET":
             everyone = request.args.get("scope") == "all" and may_publish()
-            if everyone:
-                reports = store.all_reports()
-            else:
-                # One's own, plus the ones the team shared. A shared report widens nothing: it still
-                # reads its view, and a view this person may not see takes the report with it, below.
-                reports = store.reports_for(who)
-                seen = {r["slug"] for r in reports}
-                reports += [r for r in store.shared_reports() if r["slug"] not in seen]
             views, kinds, out = store.view_heads(), sources.kinds(), []
-            for r in reports:
-                if r["multi"]:              # this answer feeds the one-table builder, which cannot open it
+            for r in store.all_reports(single=True):      # the one-table builder cannot open the others
+                lvl = _level(r, views)
+                if not lvl or (r["owner"] != who and not everyone and not r["shared"] and r["access"] is None):
                     continue
                 v = views.get(r["view_id"]) or {}
                 if r["owner"] != who and not may_see_view(v):
                     continue
                 r["mine"] = r["owner"] == who
-                r["may_change"] = r["owner"] == who or may_publish()
+                r["may_change"], r["may_own"] = lvl != "view", lvl == "own"
+                if not may_release():
+                    r.pop("access")
                 r["view_label"] = v.get("label")
                 r["domaine"] = v.get("domaine")
                 r["thematique"] = v.get("thematique")
@@ -917,8 +964,13 @@ def install(app) -> None:  # noqa: ANN001
         before = store.get_report_any(body.get("slug")) if body.get("slug") else None
         if before and before["multi"]:
             return deny("Ce rapport contient plusieurs tableaux : l’enregistrer ici effacerait les autres.", 409)
-        view = store.get_view(state.get("view") or "")
-        if not may_see_view(view):
+        lvl = _level(before) if before else None
+        if before and lvl not in ("own", "edit"):
+            return deny("Vous pouvez lire ce rapport, pas le modifier. Enregistrez-le comme un nouveau rapport.", 403)
+        if _widens(before, state):
+            return deny(_widens(before, state), 403)
+        view = _view(state.get("view") or "")
+        if not may_see_view(view, through=bool(before)):
             view = None
         if not view:
             return deny("Ces données ne sont plus publiées.", 400)
@@ -942,8 +994,8 @@ def install(app) -> None:  # noqa: ANN001
         try:
             # An administrator editing somebody else's report keeps that person as the author and
             # signs the change themselves. Everyone else owns what they save.
-            existing = store.get_report_any(body.get("slug")) if body.get("slug") else None
-            owner = existing["owner"] if (existing and may_release()) else who
+            existing = before
+            owner = existing["owner"] if existing else who
             saved = store.save_report(body.get("slug"), body.get("name") or "Rapport", owner,
                                       view["view_id"], state,
                                       # the builder does not show these two, so it must not erase them
@@ -960,7 +1012,7 @@ def install(app) -> None:  # noqa: ANN001
         if stop:
             return stop
         body = request.get_json(silent=True) or {}
-        view = store.get_view(body.get("view") or "")
+        view = _view(body.get("view") or "")
         if not may_see_view(view):
             return deny("Ces données ne sont plus publiées.", 400)
         try:
@@ -981,8 +1033,8 @@ def install(app) -> None:  # noqa: ANN001
         who, report = getattr(current_user, "username", "?"), store.get_report_any(slug)
         if not report or not _readable(report):
             return deny("Rapport introuvable.", 404)
-        if report["owner"] != who and not may_publish():
-            return deny("Ce rapport appartient à quelqu’un d’autre.", 403)
+        if _level(report) == "view":
+            return deny("Vous pouvez lire ce rapport, pas le modifier.", 403)
         if not report["multi"]:
             return deny("Ce rapport n’a qu’un tableau : ouvrez-le dans l’atelier.", 400)
         body = request.get_json(silent=True) or {}
@@ -993,7 +1045,7 @@ def install(app) -> None:  # noqa: ANN001
             return deny("Ce tableau n’existe plus.", 404)
         if action in ("save", "add"):
             state, old = body.get("state") or {}, blocks[at] if action == "save" else {}
-            view = store.get_view(state.get("view") or "")
+            view = _view(state.get("view") or "")
             if not may_see_view(view):
                 return deny("Ces données ne sont plus publiées.", 400)
             if action == "add" and len(blocks) >= 200:
@@ -1033,6 +1085,9 @@ def install(app) -> None:  # noqa: ANN001
             said = f"tableau « {blocks[to]['title']} » déplacé"
         else:
             return deny("Action inconnue.", 400)
+        wider = _widens(report, dict(report["state"], blocks=blocks))
+        if wider:
+            return deny(wider, 403)
         after = store.change_blocks(slug, blocks, who, report["updated_at"], said)
         if not after:
             return deny("Ce rapport a été modifié entre-temps. Rechargez la page avant de le changer.", 409)
@@ -1081,18 +1136,16 @@ def install(app) -> None:  # noqa: ANN001
 
         # One's own, or one the team shared, or — for an administrator — anybody's. A shared report is
         # still gated on its view just below: sharing a report never opens the data behind it.
-        report = store.get_report(slug, None if may_publish() else who)
-        if report is None:
-            # A shared report is reachable only through the view it reads. Handing one over because it
-            # was shared, and only then noticing the view is off-limits, still gave away the recipe —
-            # the columns, the filters, the relation somebody chose — to a client who may not see it.
-            candidate = store.get_report_any(slug)
-            if candidate and candidate.get("shared") and may_see_all(candidate["views"]):
-                report = candidate
-        if not report:
+        report = store.get_report_any(slug)
+        lvl = _level(report) if report else None
+        if not lvl:
             return deny("Rapport introuvable.", 404)
-        report["mine"] = report["owner"] == who
-        report["may_change"] = report["owner"] == who or may_publish()
+        report["mine"], report["level"] = report["owner"] == who, lvl
+        report["may_change"], report["may_own"] = lvl != "view", lvl == "own"
+        if not may_release():
+            report.pop("access")
+        if lvl == "view" and not may_define():
+            report["history"] = []                # who changed what is the team's business
 
         heads, named = store.view_heads(), _connection_names() if may_define() else {}
         report["reads"] = [{"view_id": x, "label": heads[x]["label"], "audience": heads[x]["audience"],
@@ -1101,7 +1154,7 @@ def install(app) -> None:  # noqa: ANN001
         if report["multi"]:
             kinds = sources.kinds()
             for b in report["state"].get("blocks") or []:
-                v = store.get_view(b["view"]) if b.get("view") else None
+                v = _view(b["view"]) if b.get("view") else None
                 if b.get("view") and not may_see_view(v):
                     b["problem"], v = "Ces données ne sont plus publiées.", None
                 b["source"] = kinds.get(v["database_id"]) if v else None
@@ -1114,7 +1167,7 @@ def install(app) -> None:  # noqa: ANN001
 
         # Re-check it against what is published TODAY, and say so plainly rather than failing later.
         # This is the answer to "withdrawing a view silently breaks the reports built on it".
-        view = store.get_view(report["view_id"])
+        view = _view(report["view_id"])
         if not may_see_view(view):
             view = None
         report["stale"] = None
@@ -1155,6 +1208,94 @@ def install(app) -> None:  # noqa: ANN001
         log.info("atelier: %s %s report %s", who, "shared" if wanted else "unshared", slug)
         return jsonify({"ok": True, "shared": wanted})
 
+    def _open_menu(names) -> None:
+        """A role that was opened a report also sees « Rapports » in the SharpSight menu, or nobody finds it."""
+        from . import CATEGORY
+        from superset.extensions import db
+
+        for entry in ("Rapports", CATEGORY):
+            grant = appbuilder.sm.add_permission_view_menu("menu_access", entry)
+            for role in filter(None, (appbuilder.sm.find_role(n) for n in names or [])):
+                if grant and grant not in role.permissions:
+                    appbuilder.sm.add_permission_role(role, grant)
+        db.session.commit()
+
+    @bp.route("/api/access/roles")
+    def api_access_roles():
+        """Superset's roles, for whoever decides which of them opens what."""
+        if not may_release():
+            return deny("Réservé aux administrateurs.")
+        return jsonify({"roles": sorted((r.name for r in appbuilder.sm.get_all_roles() if r.name not in access.RESERVED),
+                                        key=str.lower)})
+
+    def _known_roles(names) -> None:
+        missing = sorted(set(names) - {r.name for r in appbuilder.sm.get_all_roles()})
+        if missing:
+            raise Refused("Rôle inconnu dans Superset : " + ", ".join(missing[:5]) + ".")
+
+    @bp.route("/api/reports/access", methods=["POST"])
+    def api_reports_access():
+        """Which roles open these reports, and whether they may change them. `add`: beside what is there; `set`: instead;
+        `clear`: nothing decided any more, the older sharing rule holds again."""
+        if not may_release():
+            return deny("Seul un administrateur ouvre un rapport à un rôle : cela ouvre aussi ses données.")
+        body, who = request.get_json(silent=True) or {}, getattr(current_user, "username", "?")
+        slugs, mode = [str(x) for x in body.get("reports") or []][:2000], body.get("mode") or "set"
+        if mode not in ("set", "add", "clear") or not slugs:
+            return deny("Requête illisible.", 400)
+        try:
+            rights = None if mode == "clear" else access.clean_rights(body.get("roles") or {})
+            _known_roles(rights or {})
+        except Refused as exc:
+            return deny(exc.message, exc.status)
+        done, said = 0, {"view": "lecture", "edit": "modification"}
+        for slug in slugs:
+            report = store.get_report_any(slug)
+            if not report:
+                continue
+            new = dict(report["access"] or {}, **rights) if mode == "add" else rights
+            if new != report["access"]:
+                store.set_access(slug, new)
+                store.note_history(slug, who, "droits modifiés", "aucun rôle désigné" if new is None else
+                                   ", ".join(f"{n} : {said[v]}" for n, v in new.items()) or "aucun rôle")
+            done += 1
+        _open_menu(rights)
+        log.info("atelier: %s set the roles of %d report(s): %s %s", who, done, mode, rights)
+        return jsonify({"changed": done})
+
+    @bp.route("/api/published/rows", methods=["POST"])
+    def api_published_rows():
+        """Which lines of these views each role sees. The views without that column are left as they are, and named."""
+        if not may_release():
+            return deny("Seul un administrateur filtre les données par rôle.")
+        body, who = request.get_json(silent=True) or {}, getattr(current_user, "username", "?")
+        ids, asked, done, left = [str(x) for x in body.get("views") or []][:3000], body.get("rows"), [], []
+        try:
+            if asked:
+                _known_roles((access.clean_rows(asked) or {}).get("roles") or {})
+            for vid in ids:
+                view = store.get_view(vid, include_disabled=True)
+                if not view:
+                    continue
+                rules = None
+                if asked:
+                    want = str(asked["column"]).lower()
+                    name = next((c["name"] for c in view["columns"] if c["name"].lower() == want), None)
+                    if view.get("compose") or not name:
+                        left.append(view.get("label") or vid)
+                        continue
+                    try:
+                        rules = access.clean_rows(dict(asked, column=name), view["columns"])
+                    except Refused:
+                        left.append(view.get("label") or vid)
+                        continue
+                store.set_rules(vid, rules)
+                done.append(vid)
+        except Refused as exc:
+            return deny(exc.message, exc.status)
+        log.info("atelier: %s set the lines by role of %d view(s): %s", who, len(done), asked)
+        return jsonify({"changed": len(done), "left": left})
+
     @bp.route("/api/reports/<slug>/properties", methods=["POST"])
     def api_report_properties(slug: str):
         """The title, the description and the tags, without re-sending the query.
@@ -1170,8 +1311,9 @@ def install(app) -> None:  # noqa: ANN001
         report = store.get_report_any(slug)
         if not report:
             return deny("Rapport introuvable.", 404)
-        if report["owner"] != who and not may_publish():
-            return deny("Ce rapport appartient à quelqu’un d’autre.", 403)
+        if _level(report) not in ("own", "edit"):
+            return deny("Vous pouvez lire ce rapport, pas le modifier." if _readable(report)
+                        else "Ce rapport appartient à quelqu’un d’autre.", 403)
         body = request.get_json(silent=True) or {}
         name = " ".join(str(body.get("name") or report["name"]).split())[:200] or report["name"]
         try:                                       # a field left out is a field left as it is
@@ -1218,7 +1360,7 @@ def install(app) -> None:  # noqa: ANN001
             if not view_id or view_id in seen:
                 return
             seen.add(view_id)
-            view = store.get_view(view_id, include_disabled=True)
+            view = _view(view_id, include_disabled=True)
             if not view:
                 return
             out.append(view)
@@ -1246,10 +1388,7 @@ def install(app) -> None:  # noqa: ANN001
 
     def _readable(report: dict) -> bool:
         """Whether this caller may have this report at all — the same rule the report routes use."""
-        who = getattr(current_user, "username", "?")
-        if report["owner"] == who or may_release():
-            return True
-        return bool(report.get("shared")) and may_see_all(report["views"])
+        return _level(report) is not None
 
     @bp.route("/api/reports/<slug>/bundle")
     def api_report_bundle(slug: str):
@@ -1280,9 +1419,8 @@ def install(app) -> None:  # noqa: ANN001
 
     def _code_reports() -> list[dict]:
         """The reports this person may take out as files, as list lines."""
-        who, heads = getattr(current_user, "username", "?"), store.view_heads()
-        return [r for r in store.report_heads() if r["owner"] == who or may_release()
-                or (r["shared"] and may_see_all(r["views"], heads))]
+        heads = store.view_heads()
+        return [r for r in store.report_heads() if _level(r, heads)]
 
     def _code_files(slugs: set, view_ids: set) -> list[dict]:
         """The chosen reports, and every view they read, as files."""
@@ -1297,7 +1435,7 @@ def install(app) -> None:  # noqa: ANN001
             out.append({"kind": "report", "id": slug, "path": paths[slug],
                         "text": files.report_file(report, {k: files.view_path(v) for k, v in behind.items()})})
         for vid in view_ids - set(views):
-            v = store.get_view(vid, include_disabled=True)
+            v = _view(vid, include_disabled=True)
             if v and may_see_view(v):
                 views[vid] = v
         return out + [{"kind": "view", "id": vid, "path": files.view_path(v),
@@ -1365,7 +1503,7 @@ def install(app) -> None:  # noqa: ANN001
             if vid in twice:
                 return deny(f"La vue « {vid} » est écrite deux fois dans ces fichiers.", 400)
             twice.add(vid)
-            known = store.get_view(vid, include_disabled=True)
+            known = _view(vid, include_disabled=True)
             if known and may_see_view(known) and files.same_view(rec, known, names.get(known["database_id"])):
                 unchanged.append(vid)
             else:
@@ -1388,7 +1526,7 @@ def install(app) -> None:  # noqa: ANN001
         vplan, vrefused, planned = _plan_views(fresh + (differs if replace_views else []), replace_views, True)
         ignored = [] if replace_views else [f'{rec["schema_name"]}.{rec["object_name"]}' for rec in differs]
         untouched = unchanged + ignored
-        here = {vid: store.get_view(vid, include_disabled=True) for vid in untouched}
+        here = {vid: _view(vid, include_disabled=True) for vid in untouched}
         # who else reads a view this import rewrites: the question to ask before rewriting it
         inside, readers = {rec.get("slug") for rec in read["reports"]}, {}
         if differs:
@@ -1406,13 +1544,13 @@ def install(app) -> None:  # noqa: ANN001
             except Refused as exc:
                 return exc.message
             for vid in params.views_of(rec["state"].get("params")):
-                v = planned.get(vid) or store.get_view(vid) or here.get(vid)
+                v = planned.get(vid) or _view(vid) or here.get(vid)
                 if not v or not may_see_view(v):
                     return f"Un paramètre prend ses choix dans « {vid} », qui n’est ni ici ni dans le fichier."
             for b in rec["state"]["blocks"]:
                 if not b.get("view"):
                     continue
-                v = planned.get(b["view"]) or store.get_view(b["view"]) or here.get(b["view"])
+                v = planned.get(b["view"]) or _view(b["view"]) or here.get(b["view"])
                 if not v:
                     return f"« {b['title']} » : la vue « {b['view']} » n’est ni ici ni dans le fichier."
                 if not may_see_view(v):
@@ -1440,8 +1578,9 @@ def install(app) -> None:  # noqa: ANN001
                 mine = store.get_report_any(rec["slug"]) if rec.get("slug") else None
                 if not why and mine and not replace:
                     why = "Ce rapport existe déjà. Cochez « Remplacer »."
-                if not why and mine and mine["owner"] != who and not may_release():
+                if not why and mine and _level(mine) not in ("own", "edit"):
                     why = "Ce rapport appartient à quelqu’un d’autre."
+                why = why or _widens(mine, rec["state"])
                 if why:
                     rrefused.append({"view_id": rec["name"], "why": why})
                     continue
@@ -1449,14 +1588,14 @@ def install(app) -> None:  # noqa: ANN001
                               "shared": bool(mine["shared"]) if mine else False, "name": rec["name"],
                               "data": f"{len(rec['state']['blocks'])} tableaux"})
                 continue
-            view = planned.get(vid) or store.get_view(vid) or here.get(vid)
+            view = planned.get(vid) or _view(vid) or here.get(vid)
             if not view:
-                known = store.get_view(vid, include_disabled=True)
+                known = _view(vid, include_disabled=True)
                 rrefused.append({"view_id": rec["name"], "why": (
                     f"La vue « {vid} » est retirée sur ce Superset." if known else
                     f"La vue « {vid} » n’existe pas ici et le fichier ne la contient pas.")})
                 continue
-            if not may_see_view(view if view.get("audience") else store.get_view(vid)):
+            if not may_see_view(view if view.get("audience") else _view(vid)):
                 rrefused.append({"view_id": rec["name"], "why": f"Vous n’avez pas accès à « {vid} »."})
                 continue
             # A STATE IS CHECKED BY COMPILING IT, not by trusting that a file names real columns. A
@@ -1488,8 +1627,9 @@ def install(app) -> None:  # noqa: ANN001
                 rrefused.append({"view_id": rec["name"],
                                  "why": "Ce rapport existe déjà. Cochez « Remplacer »."})
                 continue
-            if mine and mine["owner"] != who and not may_release():
-                rrefused.append({"view_id": rec["name"], "why": "Ce rapport appartient à quelqu’un d’autre."})
+            why = "Ce rapport appartient à quelqu’un d’autre." if mine and _level(mine) not in ("own", "edit") else _widens(mine, rec["state"])
+            if why:
+                rrefused.append({"view_id": rec["name"], "why": why})
                 continue
             rplan.append({"record": rec, "replacing": bool(mine),
                           "owner": mine["owner"] if mine else who,
@@ -1500,7 +1640,13 @@ def install(app) -> None:  # noqa: ANN001
         if not dry:
             for item in vplan:
                 try:
-                    store.upsert(item["record"], who)
+                    # the lines kept apart first: a view must never be readable for a moment without them
+                    fresh_view = not store.get_view(item["view_id"], include_disabled=True)
+                    store.upsert(dict(item["record"], enabled=False) if fresh_view and item["rules"] else item["record"], who)
+                    if item["rules"]:
+                        store.set_rules(item["view_id"], item["rules"])
+                        if fresh_view:
+                            store.set_enabled(item["view_id"], True, who)
                     done_views.append(item["view_id"])
                 except PermissionError as exc:
                     vrefused.append({"view_id": item["view_id"], "why": str(exc)})
@@ -1515,16 +1661,24 @@ def install(app) -> None:  # noqa: ANN001
                                        "importé" if not item["replacing"] else "remplacé par import")
                     store.file_report(saved["slug"], rec["state"],
                                       **({"folder": rec["folder"]} if "folder" in rec else {}))
+                    if "access" in rec and may_release():
+                        store.set_access(saved["slug"], rec["access"])
+                        _open_menu(rec["access"])
                     written.append({"file": rec.get("file"), "slug": saved["slug"], "name": rec["name"]})
                     done_reports.append(saved["slug"])
                 except PermissionError as exc:
                     rrefused.append({"view_id": item["name"], "why": str(exc)})
             log.info("atelier: %s imported %d report(s), %d view(s)", who,
                      len(done_reports), len(done_views))
+        here_roles = {r.name for r in appbuilder.sm.get_all_roles()}
+        named = {n for p in rplan for n in p["record"].get("access") or {}} | {n for p in vplan for n in (p["rules"] or {}).get("roles") or {}}
         return jsonify({
             "dry_run": dry,
+            # a role this Superset does not have opens nothing to anybody, until somebody creates it
+            "unknown_roles": sorted(named - here_roles),
+            "rights_ignored": 0 if may_release() else sum("access" in p["record"] for p in rplan),
             "views": [{"view_id": p["view_id"], "label": p["record"]["label"],
-                       "replacing": p["replacing"], "enabled": p["enabled"],
+                       "replacing": p["replacing"], "enabled": p["enabled"], "rules": p["rules"],
                        "audience": p["audience"], "downgraded": p["asked"] != p["audience"],
                        "file": p["file"], "readers": readers.get(p["view_id"], 0), "untested": p["untested"]}
                       for p in vplan],
@@ -1533,7 +1687,7 @@ def install(app) -> None:  # noqa: ANN001
             "unchanged": {"reports": len(kept_reports), "views": len(unchanged)},
             "written": written,
             "reports": [{"name": p["name"], "data": p["data"], "replacing": p["replacing"],
-                         "owner": p["owner"], "shared": p["shared"]} for p in rplan],
+                         "owner": p["owner"], "shared": p["shared"], "access": p["record"].get("access")} for p in rplan],
             "refused": vrefused + rrefused,
             "imported": done_reports,
             "imported_views": done_views,
@@ -1599,7 +1753,7 @@ def install(app) -> None:  # noqa: ANN001
                 if not d["problem"]:
                     vid = rdl.view_id(db_id, d["sql"])
                     try:
-                        if not store.get_view(vid, include_disabled=True):
+                        if not _view(vid, include_disabled=True):
                             _check_imported(d["sql"], db_id)
                             if _backend_of(db_id) == "mssql":
                                 hoist_tsql(params.sample(d["sql"].strip().rstrip(";")))
@@ -1726,7 +1880,7 @@ def install(app) -> None:  # noqa: ANN001
         if not _may_use_database(database_id):
             return deny("Cette connexion ne vous est pas ouverte.")
         schema, name = request.args.get("schema", ""), request.args.get("name", "")
-        existing = store.get_view(f"{schema}.{name}", include_disabled=True)
+        existing = _view(f"{schema}.{name}", include_disabled=True)
         try:
             described = sources.describe(database_id, schema, name)
         except Exception as exc:  # noqa: BLE001
@@ -1789,7 +1943,7 @@ def install(app) -> None:  # noqa: ANN001
         released to clients it is the administrator's to maintain, because every client now reads it."""
         if may_release():
             return True
-        if (view.get("audience") or "clients") != "team":
+        if (view.get("audience") or "clients") != "team" or view.get("rules") or view.get("view_id") in _opened_views():
             return False
         return view.get("created_by") == getattr(current_user, "username", "?")
 
@@ -1847,7 +2001,7 @@ def install(app) -> None:  # noqa: ANN001
         if body.get("compose"):
             member = {}
             for part in (body["compose"].get("parts") or []):
-                src = store.get_view(str(part.get("view") or ""), include_disabled=True)
+                src = _view(str(part.get("view") or ""), include_disabled=True)
                 if src and may_see_view(src) and src.get("enabled"):
                     member[src["view_id"]] = src
             try:
@@ -1874,7 +2028,7 @@ def install(app) -> None:  # noqa: ANN001
             columns = [c for c in (body.get("columns") or []) if c.get("name")]
         if not any(not c.get("hidden") for c in columns):
             return deny("Publiez au moins une colonne visible.", 400)
-        known = store.get_view(f'{body["schema_name"]}.{body["object_name"]}', include_disabled=True)
+        known = _view(f'{body["schema_name"]}.{body["object_name"]}', include_disabled=True)
         # « Je crée » is not « je modifie ». The console says which it is, and a name already taken is
         # refused by its name rather than quietly becoming an edit of somebody else's work.
         if known and body.get("creating"):
@@ -1942,7 +2096,7 @@ def install(app) -> None:  # noqa: ANN001
         """One view whole, for the editor: the list carries neither its columns nor its SQL."""
         if not may_define():
             return deny("Réservé à l’équipe analytique et aux administrateurs.")
-        view = store.get_view(request.args.get("id") or "", include_disabled=True)
+        view = _view(request.args.get("id") or "", include_disabled=True)
         if not may_see_view(view):
             return deny("Vue introuvable.", 404)
         view["may_edit"] = _mine(view)
@@ -1977,7 +2131,7 @@ def install(app) -> None:  # noqa: ANN001
         """Remove a withdrawn view nothing reads. The source database is never touched."""
         if not may_define():
             return deny("Réservé à l’équipe analytique et aux administrateurs.")
-        view = store.get_view(view_id, include_disabled=True)
+        view = _view(view_id, include_disabled=True)
         if not view or not _mine(view):
             return deny("Vue introuvable.", 404)
         if view["enabled"]:
@@ -2038,7 +2192,7 @@ def install(app) -> None:  # noqa: ANN001
     def api_enabled(view_id: str):
         if not may_define():
             return deny("Réservé à l’équipe analytique et aux administrateurs.")
-        known = store.get_view(view_id, include_disabled=True)
+        known = _view(view_id, include_disabled=True)
         if not known:
             return deny("Vue inconnue.", 404)
         if not _mine(known):
@@ -2058,7 +2212,7 @@ def install(app) -> None:  # noqa: ANN001
         """
         if not may_define():
             return deny("Réservé à l’équipe analytique et aux administrateurs.")
-        view = store.get_view(view_id, include_disabled=True)
+        view = _view(view_id, include_disabled=True)
         if not view:
             return deny("Vue inconnue.", 404)
         out = []
@@ -2118,7 +2272,7 @@ def install(app) -> None:  # noqa: ANN001
         """The same decision as a registry YAML, so it can be committed beside the governed files."""
         if not may_define():
             return deny("Réservé à l’équipe analytique et aux administrateurs.")
-        view = store.get_view(view_id, include_disabled=True)
+        view = _view(view_id, include_disabled=True)
         if not view:
             return deny("Vue inconnue.", 404)
         name = _connection_names().get(view["database_id"])
@@ -2160,7 +2314,7 @@ def install(app) -> None:  # noqa: ANN001
         body = request.get_json(silent=True) or {}
         member = {}
         for part in ((body.get("compose") or {}).get("parts") or []):
-            src = store.get_view(str(part.get("view") or ""))
+            src = _view(str(part.get("view") or ""))
             if src and may_see_view(src):
                 member[src["view_id"]] = src
         try:
@@ -2224,7 +2378,7 @@ def install(app) -> None:  # noqa: ANN001
             if not _may_use_database(db_id):
                 refused.append({"view_id": vid, "why": "Vous n’avez pas accès à cette connexion."})
                 continue
-            known = store.get_view(vid, include_disabled=True)
+            known = _view(vid, include_disabled=True)
             if known and not _mine(known):
                 refused.append({"view_id": vid, "why": "Cette vue appartient à quelqu’un d’autre, ou elle est déjà ouverte aux clients."})
                 continue
@@ -2238,7 +2392,7 @@ def install(app) -> None:  # noqa: ANN001
                 member = {}
                 for part in (rec["compose"].get("parts") or []):
                     pid = str(part.get("view") or "")
-                    psrc = store.get_view(pid, include_disabled=True)
+                    psrc = _view(pid, include_disabled=True)
                     if psrc and may_see_view(psrc) and psrc.get("enabled"):
                         member[pid] = psrc
                     elif pid in planned:
@@ -2308,8 +2462,17 @@ def install(app) -> None:  # noqa: ANN001
                 if probe and not (offline_ok and probe in OFFLINE):
                     refused.append({"view_id": vid, "why": probe})
                     continue
+            rules = None
+            if rec.get("rules"):
+                try:
+                    if recipe:
+                        raise Refused("Filtrez par rôle les vues combinées, pas leur combinaison.")
+                    rules = access.clean_rows(rec["rules"], record["columns"])
+                except Refused as exc:
+                    refused.append({"view_id": vid, "why": exc.message})
+                    continue
             planned[vid] = dict(record, view_id=vid, enabled=True)
-            plan.append({"record": record, "view_id": vid, "replacing": bool(known),
+            plan.append({"rules": rules, "record": record, "view_id": vid, "replacing": bool(known),
                          "audience": audience, "asked": rec["audience"],
                          "enabled": record["enabled"], "file": rec.get("file"),
                          "untested": probe if not recipe else None})

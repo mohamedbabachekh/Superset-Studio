@@ -286,6 +286,18 @@ def hoist_tsql(sql: str) -> tuple[str, str, tuple]:
     return prefix, tree.sql(dialect="tsql"), tuple(lifted)
 
 
+def _rows(view: dict, engine, where: list, params: dict, expanding: list) -> None:
+    """The lines this reader may see (access.py), beside whatever they asked for. Every statement on a view passes here."""
+    from . import access, sources
+
+    if not view.get("rules"):
+        return
+    more = access.where(view, sources.quote(engine, view["rules"]["column"]))
+    where += more[0]
+    params.update(more[1])
+    expanding += more[2]
+
+
 def relation_of(view: dict, engine) -> str:
     """What a query reads FROM: a quoted schema.object, or an analyst's SELECT as a derived table.
 
@@ -448,6 +460,7 @@ def compile_query(view: dict, engine, columns: list, filters: list, sort=None, l
     # folding them together or sorting them again would show a different report.
     grouped = bool(measures) or (not raw_numbers and not imported)
     where, params, expanding = _where(view, engine, catalog, filters)
+    _rows(view, engine, where, params, expanding)
 
     # A detailed extract over a very large relation is a full scan, asked for politely through a supported
     # interface. Refuse it, and say what to do instead.
@@ -531,6 +544,7 @@ def compile_totals(view: dict, engine, columns: list, filters: list) -> Compiled
         measures.append((idx, name, agg))
 
     where, params, expanding = _where(view, engine, catalog, filters)
+    _rows(view, engine, where, params, expanding)
     sql = "select\n  " + ",\n  ".join(select) + f"\nfrom {relation}"
     if where:
         sql += "\nwhere " + "\n  and ".join(where)
@@ -553,8 +567,9 @@ def compile_values(view: dict, engine, column: str, search: str | None, limit: i
 
     q = sources.quote(engine, column)
     relation = relation_of(view, engine)
-    params: dict = {}
-    sql = f"select distinct {q}\nfrom {relation}\nwhere {q} is not null"
+    where, params, expanding = [f"{q} is not null"], {}, []
+    _rows(view, engine, where, params, expanding)
+    sql = f"select distinct {q}\nfrom {relation}\nwhere " + "\n  and ".join(where)
     if search:
         params["s"] = f"%{search}%"
         sql += f"\n  and {as_text(engine, q)} ilike :s" if \
@@ -568,4 +583,4 @@ def compile_values(view: dict, engine, column: str, search: str | None, limit: i
     if top:                                   # SQL Server puts its cap right after `select`
         sql = sql.replace("select distinct", f"select distinct {top}", 1)
     sql += tail
-    return _answered(view, Compiled(sql=sql, params=params, grouped=False, cap=cap))
+    return _answered(view, Compiled(sql=sql, params=params, grouped=False, cap=cap, expanding=expanding))

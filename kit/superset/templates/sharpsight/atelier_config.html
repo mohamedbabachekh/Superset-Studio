@@ -105,14 +105,14 @@
           +(v.certified?' <span class="tag ok">Certifiée</span>':'')+'<br><small class="muted">'+(v.imported?(v.listed?'Reprise de SSRS, proposée dans l’atelier':'Reprise de SSRS'):'<code>'+id+'</code>')+'</small></td>'
           +'<td>'+(esc(v.domaine)||dash)+'</td><td>'+(esc(v.thematique)||dash)+'</td>'
           +'<td>'+esc(v.database_name||'Connexion supprimée')+'</td><td class="num">'+v.columns+'</td><td class="num">'+v.reports+'</td>'
-          +'<td><span class="tag'+(v.audience==='team'?'">Équipe':' ok">Clients')+'</span></td>'
+          +'<td><span class="tag'+(v.audience==='team'?'">Équipe':' ok">Clients')+'</span>'+(v.rules?' <span class="tag ok" title="'+esc(Object.keys(v.rules.roles).join(', '))+'">Par rôle : '+esc(v.rules.column)+'</span>':'')+'</td>'
           +'<td style="text-align:right;white-space:nowrap">'+(!v.may_edit?'':'<button class="b small ghost" data-toggle="'+id+'">'+(v.enabled?'Retirer':'Republier')+'</button>'
             +(!v.enabled&&!v.reports?'<button class="b small ghost icon" data-kill="'+id+'" aria-label="Supprimer '+n+'" title="Supprimer">'+ic('bin')+'</button>':''))+'</td></tr>';}).join('')+'</tbody></table></div>'
       +(last?'<div style="display:flex;align-items:center;gap:8px;justify-content:flex-end;padding:10px 16px;border-top:1px solid var(--line)"><span class="muted">'+fmt(page*PAGE+1)+' à '+fmt(Math.min(shown.length,(page+1)*PAGE))+' sur '+fmt(shown.length)+'</span>'
         +'<button class="b small icon" data-page="-1" aria-label="Page précédente"'+(page?'':' disabled')+'>'+ic('left')+'</button><button class="b small icon" data-page="1" aria-label="Page suivante"'+(page<last?'':' disabled')+'>'+ic('right')+'</button></div>':'');
   }
   function actions(){var n=Object.keys(picked).length;
-    $('acts').innerHTML=!n?'':'<div class="filters"><b>'+fmt(n)+(n>1?' vues sélectionnées':' vue sélectionnée')+'</b><button class="b tint small" data-bulk>'+ic('cog')+'Modifier la sélection</button><button class="b ghost small" data-none>Désélectionner</button></div>';}
+    $('acts').innerHTML=!n?'':'<div class="filters"><b>'+fmt(n)+(n>1?' vues sélectionnées':' vue sélectionnée')+'</b><button class="b tint small" data-bulk>'+ic('cog')+'Modifier la sélection</button>'+(MAY_RELEASE?'<button class="b tint small" data-lines>'+ic('share')+'Lignes par rôle</button>':'')+'<button class="b ghost small" data-none>Désélectionner</button></div>';}
 
   // The same few decisions for many views. Each field starts on « ne pas changer ».
   function bulk(){
@@ -136,6 +136,47 @@
         if(b.enabled===false&&hit)return S.ask('Retirer ces vues ?',hit+' d’entre elles servent dans des rapports, qui ne pourront plus les lire.','Retirer',true).then(function(o){if(o)return go();});
         return go();
       }).catch(fail);
+  }
+
+  // ── the lines each role sees. One column, and for each role the values it may read (access.py) ──────
+  function lines(){
+    var ids=Object.keys(picked),first=views.filter(function(v){return v.view_id===ids[0];})[0]||{};
+    Promise.all([S.api('view?id='+encodeURIComponent(ids[0])),S.api('access/roles')]).then(function(x){
+      var cols=x[0].columns.filter(function(c){return c.type!=='date';}),all=x[1].roles,had=first.rules||{roles:{}},mine={},known=[];
+      Object.keys(had.roles).forEach(function(r){mine[r]=had.roles[r]==='*'?'*':had.roles[r].join(' ; ');});
+      var answer=S.askRich('<h2>Lignes par rôle</h2><p class="help">Chaque rôle ne voit que les lignes de ses valeurs, dans tous les rapports qui lisent '+(ids.length>1?'ces '+fmt(ids.length)+' vues':'cette vue')
+        +'. Un rôle absent de cette liste ne voit rien. Un administrateur voit tout.</p>'
+        +'<label class="lab" for="l-col">Colonne</label><select class="in" id="l-col">'+cols.map(function(c){return opt(c.name,c.label&&c.label!==c.name?c.label+' ('+c.name+')':c.name,c.name===had.column);}).join('')+'</select>'
+        +(ids.length>1?'<p class="help">Les vues qui n’ont pas cette colonne ne changent pas ; elles vous seront indiquées.</p>':'')
+        +'<label class="lab" style="margin-top:12px" for="l-add">Rôles</label><ul class="plan" id="l-l"></ul>'
+        +'<div style="display:flex;gap:8px;align-items:center"><select class="in" id="l-add" style="flex:1;min-width:0"></select><button type="button" class="b" data-lv>Voir les valeurs</button></div><p class="help" id="l-v" role="status"></p>'
+        +(first.rules||ids.length>1?'<label class="chk"><input type="checkbox" id="l-off">Ne plus filtrer : chaque lecteur voit toutes les lignes</label>':''),'Enregistrer');
+      function draw_(){
+        $('l-l').innerHTML=Object.keys(mine).map(function(r){return '<li data-role="'+esc(r)+'"><div style="display:flex;align-items:center;gap:12px"><b style="flex:1;min-width:0;overflow-wrap:anywhere">'+esc(r)+'</b>'
+          +'<label class="chk"><input type="checkbox" data-la'+(mine[r]==='*'?' checked':'')+'>Toutes les lignes</label>'
+          +'<button type="button" class="b ghost small icon" data-lx aria-label="Retirer '+esc(r)+'" title="Retirer">'+ic('bin')+'</button></div>'
+          +(mine[r]==='*'?'':'<input class="in" data-lt style="width:100%;box-sizing:border-box" placeholder="Valeurs séparées par un point-virgule" aria-label="Valeurs de '+esc(r)+'" value="'+esc(mine[r])+'">')+'</li>';}).join('')||'<li class="muted">Aucun rôle pour l’instant.</li>';
+        $('l-add').innerHTML=opt('','Ajouter un rôle…',true)+all.filter(function(r){return mine[r]===undefined;}).map(function(r){return opt(r,r);}).join('');}
+      draw_();
+      var box=document.querySelector('#dlg .rich');
+      box.addEventListener('input',function(e){if(e.target.hasAttribute('data-lt'))mine[e.target.closest('li').dataset.role]=e.target.value;});
+      box.addEventListener('change',function(e){
+        if(e.target.id==='l-add'&&e.target.value){mine[e.target.value]='';draw_();}
+        else if(e.target.hasAttribute('data-la')){mine[e.target.closest('li').dataset.role]=e.target.checked?'*':'';draw_();}});
+      box.addEventListener('click',function(e){
+        if(e.target.closest('[data-lx]')){delete mine[e.target.closest('li').dataset.role];draw_();}
+        else if(e.target.closest('[data-lv]')){$('l-v').textContent='Lecture de la source…';
+          S.api('values',{body:{view:ids[0],column:$('l-col').value}}).then(function(j){$('l-v').textContent=(j.values.length?j.values.join(' ; '):'Aucune valeur.')+(j.capped?' …':'');}).catch(function(x){$('l-v').textContent=x.message;});}});
+      return answer.then(function(y){
+        if(!y)return;var off=$('l-off')&&$('l-off').checked,r={},empty=[];
+        if(!off){Object.keys(mine).forEach(function(k){r[k]=mine[k]==='*'?'*':mine[k].split(';').map(function(v){return v.trim();}).filter(Boolean);if(!r[k].length)empty.push(k);});
+          if(!Object.keys(r).length)return S.note('err','Rien n’a changé : ajoutez au moins un rôle.');
+          if(empty.length)return S.note('err','Rien n’a changé : aucune valeur pour '+empty.join(', ')+'.');}
+        return S.api('published/rows',{body:{views:ids,rows:off?null:{column:$('l-col').value,roles:r}}}).then(function(j){picked={};S.note('');
+          S.toast('Lignes par rôle enregistrées sur '+fmt(j.changed)+(j.changed>1?' vues':' vue'));
+          if(j.left.length)S.note('warn',fmt(j.left.length)+' vues sans cette colonne n’ont pas changé : '+j.left.slice(0,8).join(', ')+(j.left.length>8?'…':'')+'.');list();});
+      });
+    }).catch(fail);
   }
 
   // ── folders, domains, themes ──────────────────────────────────────────────────────────────────────
@@ -568,6 +609,7 @@
     if((a=t.closest('[data-pick]'))){var pid=a.getAttribute('data-pick');if(a.checked)picked[pid]=1;else delete picked[pid];rows();return;}
     if(t.closest('[data-none]')){picked={};rows();return;}
     if(t.closest('[data-bulk]')){bulk();return;}
+    if(t.closest('[data-lines]')){lines();return;}
     if(t.closest('[data-preview]')){preview();return;}
     if(t.closest('[data-reread]')){describe();return;}
     if((a=t.closest('[data-open]'))){var on=a.getAttribute('data-open');open[on]=!open[on];words();return;}

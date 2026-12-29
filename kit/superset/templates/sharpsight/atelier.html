@@ -645,8 +645,8 @@
       if(j.multi){location.replace(S.ROOT+'/lire/'+encodeURIComponent(slug));return;}
       var s=j.state||{};st=fresh(VIEWS[s.view]?s.view:null);
       st.cols=s.columns||[];st.flts=s.filters||[];st.sort=Array.isArray(s.sort)?s.sort:s.sort?[s.sort]:[];
-      st.limit=[200,1000,5000,10000].indexOf(s.limit)>=0?s.limit:1000;st.dens=s.dens==='tight'?'tight':'';st.totals=s.totals!==false;st.slug=j.mine?j.slug:null;st.from=j.mine?null:j.owner;
-      $('rname').value=j.name;if(j.mine)url();clean();
+      st.limit=[200,1000,5000,10000].indexOf(s.limit)>=0?s.limit:1000;st.dens=s.dens==='tight'?'tight':'';st.totals=s.totals!==false;var keeps=j.mine||j.level==='edit';st.slug=keeps?j.slug:null;st.from=keeps?null:j.owner;
+      $('rname').value=j.name;if(keeps)url();clean();
       if(!j.stale){redraw();return;}
       if(!st.view){var name=j.name;st=fresh(ORDER[0]||null);url();redraw();$('rname').value='Nouveau rapport';
         S.note('warn','« '+name+' » ne peut plus être ouvert : ses données ne sont plus publiées.');return;}

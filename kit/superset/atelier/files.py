@@ -116,11 +116,15 @@ def same_view(rec: dict, known: dict, connection: str | None) -> bool:
         r["columns"] = [{k: v for k, v in c.items() if v not in (None, "", [], False)} for c in r["columns"]]
         r["definition_sql"] = store.tidy_text(r.get("definition_sql")).strip()
         return r
-    return core(rec) == core(store.read_contract_docs([store.contract_doc(known, connection)])[0])
+    now = store.read_contract_docs([store.contract_doc(known, connection)])[0]
+    if "rules" not in rec:
+        now.pop("rules", None)
+    return core(rec) == core(now)
 
 
 def same_report(rec: dict, known: dict) -> bool:
     now = store.read_report_doc(store.report_doc(known))
-    if "folder" not in rec:
-        now.pop("folder", None)
+    for key in ("folder", "access"):               # not in the file: left as it is, so not a change
+        if key not in rec:
+            now.pop(key, None)
     return {k: v for k, v in rec.items() if k != "file"} == now
