@@ -150,6 +150,19 @@ ok("a new report on these data refused", ask("nora", "reports", {"name": "Moi", 
 ok("another view of the team refused", ask("nora", "run", {"view": "src.secret", "columns": [{"name": "paie", "agg": "none"}]})[0] == 400)
 ok("not offered in the builder's lists", not ask("nora", "views")[1]["views"], ask("nora", "views")[1])
 
+ask("root", "published/bulk", {"views": ["src.noms"], "audience": "clients"})
+code, j = ask("root", "reports", {"name": "Pour les clients", "state": {"view": "src.noms", "columns": [{"name": "chef", "agg": "none"}], "filters": []}})
+PUB = j["slug"]
+ask("root", f"reports/{PUB}/shared", {"shared": True})
+with app.app_context():                                    # Multi reads src.noms: take the role off it, so nothing but « clients » could open it
+    store.set_access("multi", {"Radio": "edit"})
+ok("a reader of the Atelier has what is open to clients", PUB in seen("client") and lines("client", "src.noms", "chef") == ["Elie", "Nora", "Sami"], seen("client"))
+ok("a role opened one report does not", seen("nora") == {SLUG} and ask("nora", f"reports/{PUB}")[0] == 404 and lines("nora", "src.noms", "chef")[0] == 400, (seen("nora"), lines("nora", "src.noms", "chef")))
+ok("nor may an editor bring client data to such a report", ask("rado", "reports", {"slug": SLUG, "name": "x", "state": {"view": "src.noms", "columns": [{"name": "chef", "agg": "none"}], "filters": []}})[0] == 403)
+ask("root", f"reports/{PUB}", method="DELETE")
+ask("root", "published/bulk", {"views": ["src.noms"], "audience": "team"})
+rights({"Nord": "view", "Sud": "view", "Direction": "view", "Radio": "edit"})
+
 print("\n— edit —")
 code, j = saves("rado", dict(STATE, limit=1000))
 with app.app_context():

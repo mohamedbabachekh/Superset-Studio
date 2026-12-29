@@ -17,8 +17,9 @@ built and verified on a running kit before it was written down.
   its rights are not applied, and the page says which view to save too.
 - Limits: the column has to be one the query returns; a total worked out inside the query's own SQL counts every line; an analyst who may
   write SQL on a connection can read its tables without going through the view.
-- Test: `check_access.py`, on the real routes with PostgreSQL and Redis, Superset's login stood in for. **Not yet run on a running kit, nor on
-  Oracle, SQL Server or the CEM.**
+- A role that comes in only through a report gets that report's data and nothing else: not what is open to clients at large.
+- Tests: `check_access.py` (real routes, PostgreSQL and Redis, no kit needed) and `check_access_kit.py` (running kit, real roles, users and
+  sign-ins). **Lines by role have not been run on Oracle, SQL Server or the CEM.**
 
 ## Not in a bundle yet — the reports' cache, the data picker, leaving a report (2026-12-28)
 

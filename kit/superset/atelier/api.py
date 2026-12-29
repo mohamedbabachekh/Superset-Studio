@@ -179,12 +179,17 @@ def install(app) -> None:  # noqa: ANN001
         """
         if not signed_in():
             return False
-        if may_publish() or _granted_views():       # a report opened to one of their roles is an invitation
-            return True
-        try:
-            return bool(appbuilder.sm.has_access("menu_access", "Atelier de rapports"))
-        except Exception:  # noqa: BLE001 — if we cannot establish it, the answer is no
-            return False
+        return may_publish() or _invited() or bool(_granted_views())
+
+    def _invited() -> bool:
+        """A reader of the Atelier at large: what is open to clients is open to them. Somebody who comes in only through
+        a report opened to their role is not: that report's data, and nothing else."""
+        def ask():
+            try:
+                return bool(appbuilder.sm.has_access("menu_access", "Atelier de rapports"))
+            except Exception:  # noqa: BLE001 — if we cannot establish it, the answer is no
+                return False
+        return _once("_atelier_invited", ask)
 
     def may_define() -> bool:
         """Whether this person may define views and release reports — the analytics team.
@@ -267,10 +272,8 @@ def install(app) -> None:  # noqa: ANN001
         """Whoever changes a report opened to roles would open to them whatever they make it read."""
         if not report or not report.get("access") or may_release():
             return None
-        def closed(vid):                       # a view that is not here yet counts: nobody decided who reads it
-            view = _view(vid, include_disabled=True)
-            return not view or (view.get("audience") or "clients") != "clients"
-        more = [v for v in store.views_of_state(state) if v not in report["views"] and closed(v)]
+        # Views open to clients count too: these roles may not be readers of the Atelier at large.
+        more = [v for v in store.views_of_state(state) if v not in report["views"]]
         return ("Ce rapport est ouvert à des rôles. Seul un administrateur peut lui faire lire d’autres données : "
                 + ", ".join(more[:3]) + ".") if more else None
 
@@ -285,7 +288,7 @@ def install(app) -> None:  # noqa: ANN001
             return False
         if may_define():                       # the team sees its own work and the released views
             return True
-        if (view.get("audience") or "clients") == "clients":
+        if (view.get("audience") or "clients") == "clients" and _invited():
             return True
         # through a report opened to one of their roles. `through=False`: to start a report of their own, no.
         return through and view.get("view_id") in _granted_views()
